@@ -19,6 +19,7 @@ public final class RequestContext implements OutboundLimiter.Cancellation, AutoC
     SessionAffinity.Key conversationKey;
     SessionAffinity.Lease conversationLease;
     boolean accountConversation;
+    String accountRouteReason = "";
     final Map<String,long[]> conversationRotations=new HashMap<>();
     final Map<String,List<String>> conversationRotationSlots=new HashMap<>();
     ConversationHistory.Context conversationHistory;

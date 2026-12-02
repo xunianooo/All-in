@@ -77,6 +77,73 @@ final class UpstreamCatalog {
         for(Iterator<String> it=staged.keys();it.hasNext();) {String key=it.next();metadata.put(key,staged.opt(key));}
         return ids;
     }
+
+    /**
+     * Extracts image generation/edit models from WorkBuddy /v3/config (models[] and modelPromotions[])
+     * and collects all image/video model IDs that must stay excluded from text chat completions.
+     */
+    static void workbuddyMedia(String providerId, JSONObject data, List<String> imageIds,
+                               JSONObject imageMeta, Set<String> excludedMediaIds) {
+        if (data == null) return;
+        JSONArray rows = data.optJSONArray("models");
+        Map<String, JSONObject> discoveredImages = new LinkedHashMap<>();
+        Set<String> disabled = new java.util.HashSet<>();
+        for (int i = 0; rows != null && i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            String id = row.optString("id", "").trim();
+            if (id.isEmpty()) continue;
+            if (row.optBoolean("disabled", false)) disabled.add(id);
+            JSONArray tags = row.optJSONArray("tags");
+            boolean isImage = WorkBuddyImages.hasImageTag(tags) || WorkBuddyImages.isKnownImageModel(id);
+            boolean isVideo = WorkBuddyImages.hasVideoTag(tags) || WorkBuddyImages.isKnownVideoModel(id);
+            if (isImage || isVideo) {
+                if (excludedMediaIds != null) excludedMediaIds.add(id);
+            }
+            if (isImage && !row.optBoolean("disabled", false) && WorkBuddyImages.allowedForProvider(providerId, id)) {
+                JSONObject copy = new JSONObject(row.toString());
+                copy.put("media_type", "image");
+                String name = copy.optString("name", copy.optString("displayName", copy.optString("display_name", id))).trim();
+                copy.put("name", name.isEmpty() ? id : name);
+                copy.put("display_name", copy.optString("name", id));
+                discoveredImages.put(id, copy);
+            }
+        }
+        JSONArray promos = data.optJSONArray("modelPromotions");
+        for (int i = 0; promos != null && i < promos.length(); i++) {
+            JSONObject promo = promos.optJSONObject(i);
+            if (promo == null) continue;
+            String id = promo.optString("id", "").trim();
+            if (id.isEmpty()) continue;
+            JSONArray tags = promo.optJSONArray("tags");
+            boolean isImage = WorkBuddyImages.hasImageTag(tags) || WorkBuddyImages.isKnownImageModel(id);
+            boolean isVideo = WorkBuddyImages.hasVideoTag(tags) || WorkBuddyImages.isKnownVideoModel(id);
+            if (isImage || isVideo) {
+                if (excludedMediaIds != null) excludedMediaIds.add(id);
+            }
+            if (isImage && !disabled.contains(id) && !promo.optBoolean("disabled", false)
+                    && WorkBuddyImages.allowedForProvider(providerId, id) && !discoveredImages.containsKey(id)) {
+                String name = promo.optString("name", id).trim();
+                JSONObject copy = new JSONObject()
+                        .put("id", id)
+                        .put("name", name.isEmpty() ? id : name)
+                        .put("display_name", name.isEmpty() ? id : name)
+                        .put("media_type", "image");
+                if (tags != null) copy.put("tags", tags);
+                discoveredImages.put(id, copy);
+            }
+        }
+        for (Map.Entry<String, JSONObject> entry : discoveredImages.entrySet()) {
+            if (disabled.contains(entry.getKey())) continue;
+            if (imageIds != null && !imageIds.contains(entry.getKey())) imageIds.add(entry.getKey());
+            if (imageMeta != null && !imageMeta.has(entry.getKey())) imageMeta.put(entry.getKey(), entry.getValue());
+        }
+        if (imageMeta != null) for (String id : disabled) {
+            if (WorkBuddyImages.isKnownImageModel(id) && WorkBuddyImages.allowedForProvider(providerId, id)) {
+                imageMeta.put(id, new JSONObject().put("disabled", true).put("media_type", "image"));
+            }
+        }
+    }
     /** RFC3339 or epoch seconds/milliseconds, as Qoder's pinned when(). */
     static String reset(Object raw) {
         Long t=raw instanceof String?RaccoonAccountService.billTime((String)raw):null;

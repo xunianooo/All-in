@@ -8,8 +8,6 @@
 
 [下载 APK](https://github.com/xunianooo/All-in/releases/latest) · [更新日志](https://github.com/xunianooo/All-in/releases) · [反馈问题](https://github.com/xunianooo/All-in/issues)
 
-当前发布版为 **1.2.158-test（构建 166）**。[查看本版更新](https://github.com/xunianooo/All-in/releases/tag/v1.2.158-test)
-
 ## 界面预览
 
 <table width="100%">
@@ -128,8 +126,8 @@ curl -sS "$BASE_URL/chat/completions" \
 | `POST /v1/chat/completions` | OpenAI Chat Completions |
 | `POST /v1/responses` | OpenAI Responses |
 | `POST /v1/messages` | Anthropic Messages |
-| `POST /v1/images/generations` | 图片生成，适配 MiniMax Code 国区、Codex 和 Loomy |
-| `POST /v1/images/edits` | MiniMax Code 国区参考图生成 |
+| `POST /v1/images/generations` | 图片生成，适配 MiniMax Code 国区、Codex、Loomy、WorkBuddy 和 WorkBuddy AI |
+| `POST /v1/images/edits` | MiniMax Code 国区、WorkBuddy 和 WorkBuddy AI 的参考图生成 |
 | `POST /v1/videos` | 提交 MiniMax Code 国区视频任务 |
 | `GET /v1/videos/{id}` | 查询视频任务 |
 | `GET /v1/videos/{id}/content` | 获取已完成的视频 |

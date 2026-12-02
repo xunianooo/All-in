@@ -595,7 +595,9 @@ public class MainActivity extends Activity {
         public boolean openPermissionSettings(final String target) {
             if (!bridgeAllowed() || !("overlay".equals(target) || "autostart".equals(target)
                     || "powersave".equals(target) || "battery".equals(target)
-                    || "notifications".equals(target) || "app".equals(target))) return false;
+                    || "notifications".equals(target) || "channel".equals(target)
+                    || "datasaver".equals(target) || "accessibility".equals(target)
+                    || "app".equals(target))) return false;
             runOnUiThread(() -> {
                 if (!bridgeAllowed() || isFinishing()) return;
                 if ("notifications".equals(target) && requestNotificationPermission()) return;
@@ -1115,8 +1117,19 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        if (webView != null) {
+            try { webView.onPause(); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        if (webView != null) {
+            try { webView.onResume(); } catch (Throwable ignored) {}
+        }
         if (isGatewayEnabledPref()) {
             if (!GatewayService.isForegroundStarted() || !GatewayService.lastStartError().isEmpty()) {
                 startGatewayService();
@@ -1133,7 +1146,7 @@ public class MainActivity extends Activity {
                 notifySystemTheme(view);
                 view.loadUrl("javascript:window.appUpdateResume&&window.appUpdateResume()");
                 if (GatewayService.isRunning()) {
-                    view.loadUrl("javascript:if(typeof loadConfig==='function'){loadConfig();}");
+                    view.loadUrl("javascript:if(typeof loadConfig==='function'){loadConfig();}if(typeof loadPermissions==='function'){loadPermissions(true);}");
                 }
             });
         }

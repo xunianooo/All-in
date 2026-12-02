@@ -9,11 +9,13 @@ import android.util.Log;
 public class KeepAliveReceiver extends BroadcastReceiver {
     public static final String ACTION_TICK = "com.gaeul.allin.KEEPALIVE_TICK";
     static final String EXTRA_ALARM = "scheduledAlarm";
+    static final String EXTRA_REPAIR = "manualRepair";
 
     @Override public void onReceive(Context context, Intent intent) {
         if (context == null || intent == null || !ACTION_TICK.equals(intent.getAction())) return;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         final boolean alarm = intent.getBooleanExtra(EXTRA_ALARM, false);
+        final boolean repair = intent.getBooleanExtra(EXTRA_REPAIR, false);
         final PendingResult pending = goAsync();
         try {
             new Thread(new Runnable() {
@@ -24,7 +26,8 @@ public class KeepAliveReceiver extends BroadcastReceiver {
                             return;
                         }
                         if (alarm) KeepAliveScheduler.rearmAfterDelivery(app);
-                        GatewayService.requestHealthCheck(app, alarm ? "alarm" : "manual");
+                        if (repair) GatewayService.forceRecover(app);
+                        else GatewayService.requestHealthCheck(app, alarm ? "alarm" : "manual");
                     } catch (Throwable t) {
                         Log.w("Magpie", "Keepalive dispatch: " + t.getClass().getSimpleName());
                     } finally { pending.finish(); }

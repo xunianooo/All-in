@@ -13,7 +13,6 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 
 public class GatewayService extends Service {
-    private static final String CHANNEL_ID = "magpie_pocket_channel";
     private static final int NOTIFICATION_ID = 3425;
 
     public static final String EXTRA_MANUAL_START = "manual_start";
@@ -45,9 +44,17 @@ public class GatewayService extends Service {
     private java.util.concurrent.ScheduledExecutorService worker;
     private final java.util.concurrent.atomic.AtomicBoolean checkQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicBoolean manualFollowupQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private final Object lockGuard = new Object();
+    private java.util.concurrent.ScheduledFuture<?> idleLockReleaseFuture;
+    private long idleReleaseGeneration;
+    private final android.os.Handler networkHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable networkCheck = () -> enqueue("network");
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private BackgroundKeepAlive backgroundKeepAlive;
+    private volatile long lastHeartbeatElapsedMs;
+    private volatile Object networkCallbackRef;
+    private volatile boolean networkAvailable = true;
 
     public static void refreshKeepAlive(Context context) {
         refreshKeepAlive(context, false);
@@ -65,6 +72,7 @@ public class GatewayService extends Service {
 
     private void refreshBackgroundExperiment(boolean fromRetry) {
         if (backgroundKeepAlive == null) backgroundKeepAlive = new BackgroundKeepAlive(this);
+
         final boolean wantsAudio = BackgroundKeepAlive.audioEnabled(this);
         int target = ForegroundServicePolicy.typeForSdk(Build.VERSION.SDK_INT, wantsAudio);
         if (foreground && FOREGROUND_TYPE_MASK != target) {
@@ -78,6 +86,24 @@ public class GatewayService extends Service {
         }
         boolean allowed = foreground && (Build.VERSION.SDK_INT < 29 || (FOREGROUND_TYPE_MASK & ForegroundServicePolicy.MEDIA_PLAYBACK) != 0);
         backgroundKeepAlive.refresh(allowed, fromRetry);
+        updateMediaNotification();
+    }
+
+    static boolean forceRecover(Context context) {
+        if (context == null || !isGatewayEnabled(context)) return false;
+        clearStartErrors();
+        markStartRequested();
+        GatewayService s = current;
+        boolean accepted;
+        if (s != null && !s.disposed) {
+            synchronized (s.lifecycle) { s.recoveryPolicy.resetStartBackoff(); }
+            s.boostLocks(GatewayKeepAlivePolicy.LOCK_IDLE_GRACE_MS);
+            accepted = s.scheduleManualFollowup();
+        } else {
+            accepted = requestHealthCheck(context, "manual");
+        }
+        GatewayTileService.sync(context);
+        return accepted;
     }
 
     public static void setStateListener(Runnable listener) { stateListener = listener; }
@@ -176,6 +202,8 @@ public class GatewayService extends Service {
         return out;
     }
     private static void notifyStateChanged() {
+        GatewayService owner = current;
+        if (owner != null) GatewayTileService.sync(owner);
         final Runnable listener = stateListener;
         if (listener == null) return;
         try {
@@ -221,14 +249,15 @@ public class GatewayService extends Service {
         catch (Throwable t) { return false; }
     }
 
-    public static void requestHealthCheck(Context context, String reason) {
-        if (context == null || !isGatewayEnabled(context)) return;
+    public static boolean requestHealthCheck(Context context, String reason) {
+        if (context == null || !isGatewayEnabled(context)) return false;
         GatewayService instance = current;
         if (instance != null && !instance.disposed) {
             if (!instance.foreground && !foregroundStartError.isEmpty()) {
                 KeepAliveScheduler.recordOutcome(context, "foregroundStartFailed", foregroundStartError);
-            } else instance.enqueue(reason);
-            return;
+                return false;
+            }
+            return instance.enqueue(reason);
         }
         try {
             Intent intent = new Intent(context, GatewayService.class);
@@ -239,11 +268,14 @@ public class GatewayService extends Service {
                 Context.class.getMethod("startForegroundService", Intent.class).invoke(context, intent);
             } else context.startService(intent);
             startError = "";
+            return true;
         } catch (Throwable t) {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
             startError = cause.getClass().getSimpleName();
             KeepAliveScheduler.recordOutcome(context, "startRestricted", startError);
+            KeepAliveScheduler.recordStartRestricted(context);
             Log.w("Magpie", "Foreground service start failed: " + startError);
+            return false;
         }
     }
 
@@ -267,8 +299,11 @@ public class GatewayService extends Service {
             o.put("expectedForegroundTypeMask", ForegroundServicePolicy.typeForSdk(Build.VERSION.SDK_INT, BackgroundKeepAlive.audioEnabled(context)));
             o.put("expectedForegroundTypeName", ForegroundServicePolicy.name(ForegroundServicePolicy.typeForSdk(Build.VERSION.SDK_INT, BackgroundKeepAlive.audioEnabled(context))));
             o.put("foregroundStartError", foregroundStartError);
-            o.put("wakeLockHeld", s != null && s.wakeLock != null && s.wakeLock.isHeld());
-            o.put("wifiLockHeld", s != null && s.wifiLock != null && s.wifiLock.isHeld());
+            o.put("wakeLockHeld", isWakeLockHeld());
+            o.put("wifiLockHeld", isWifiLockHeld());
+            o.put("wakeLockMode", "on_demand");
+            o.put("networkAvailable", s == null || s.networkAvailable);
+            o.put("freeze", KeepAliveScheduler.freezeStatus(context));
             o.put("backgroundKeepAlive", BackgroundKeepAlive.status(context));
             o.put("phase", s == null ? "stopped" : s.phase);
             o.put("healthState", s == null ? "stopped" : s.phase);
@@ -307,30 +342,54 @@ public class GatewayService extends Service {
             stopSelf();
             return;
         }
-        acquireLocks();
+        java.util.concurrent.ScheduledThreadPoolExecutor executor = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+        executor.setRemoveOnCancelPolicy(true);
+        worker = executor;
+        registerNetworkCallback();
+        boostLocks(GatewayKeepAlivePolicy.LOCK_IDLE_GRACE_MS);
         backgroundKeepAlive = new BackgroundKeepAlive(this);
         refreshBackgroundExperiment();
-        worker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+        long intervalSec = Math.max(15L, GatewayKeepAlivePolicy.STEADY_PROBE_INTERVAL_MS / 1000L);
         worker.scheduleWithFixedDelay(new Runnable() {
             public void run() {
                 try { check("periodic"); } catch (Throwable t) { running = false; errorType = t.getClass().getSimpleName(); phase = "checkError"; }
             }
-        }, 2, 12, java.util.concurrent.TimeUnit.SECONDS);
+        }, 2L, intervalSec, java.util.concurrent.TimeUnit.SECONDS);
     }
 
-    private void enqueue(final String reason) {
+    private boolean enqueue(final String reason) {
         java.util.concurrent.ScheduledExecutorService w = worker;
-        if (w == null || disposed || !checkQueued.compareAndSet(false, true)) return;
-        try { w.execute(new Runnable() { public void run() {
-            try { check(reason); } catch (Throwable t) { running = false; errorType = t.getClass().getSimpleName(); phase = "checkError"; }
-            finally { checkQueued.set(false); }
-        } }); } catch (java.util.concurrent.RejectedExecutionException ignored) { checkQueued.set(false); }
+        if (w == null || disposed || w.isShutdown()) return false;
+        if (!checkQueued.compareAndSet(false, true)) return true;
+        try {
+            w.execute(() -> {
+                try { check(reason); } catch (Throwable t) { running = false; errorType = t.getClass().getSimpleName(); phase = "checkError"; }
+                finally { checkQueued.set(false); }
+            });
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            checkQueued.set(false);
+            return false;
+        }
     }
 
     private void check(String reason) {
         if (disposed || !isGatewayEnabled(this)) return;
         lastReason = safeReason(reason);
-        if ("manual".equals(reason)) {
+        long checkElapsed = android.os.SystemClock.uptimeMillis();
+        GatewayKeepAlivePolicy.HeartbeatEvaluation hb = GatewayKeepAlivePolicy.evaluateHeartbeatGap(
+                true, foreground, lastHeartbeatElapsedMs, checkElapsed,
+                GatewayKeepAlivePolicy.STEADY_PROBE_INTERVAL_MS);
+        lastHeartbeatElapsedMs = checkElapsed;
+        if (hb.freezeDetected) {
+            KeepAliveScheduler.recordHeartbeatGap(this, hb.gapSeconds);
+        }
+        if (GatewayServer.selfFreezeFlag(this) == 1) {
+            KeepAliveScheduler.recordHeartbeatGap(this, 60L);
+        }
+        GatewayServer active = server;
+        if (active != null && active.activeForwardRequests() > 0) onGatewayRequestActivity(1);
+        if ("manual".equals(reason) || "accessibility".equals(reason)) {
             synchronized (lifecycle) {
                 recoveryPolicy.resetStartBackoff();
             }
@@ -486,10 +545,12 @@ public class GatewayService extends Service {
             if (disposed || !isGatewayEnabled(this)) return;
             phase = "starting";
             noteStartupStep("plan");
+            boostLocks(GatewayKeepAlivePolicy.LOCK_IDLE_GRACE_MS);
             GatewayServer candidate = null;
             boolean published = false;
             try {
                 candidate = createGatewayServer(this);
+                candidate.setRequestActivityListener(this::onGatewayRequestActivity);
                 if (disposed || !isGatewayEnabled(this)) return;
                 noteStartupStep("bind");
                 candidate.start();
@@ -503,6 +564,7 @@ public class GatewayService extends Service {
                     noteStartupStep("");
                     errorType = "";
                 }
+                onGatewayRequestActivity(candidate.activeForwardRequests());
                 recoveryPolicy.startSucceeded();
                 if (!disposed && isGatewayEnabled(this)) {
                     KeepAliveScheduler.schedule(this);
@@ -562,16 +624,19 @@ public class GatewayService extends Service {
         if (shouldNotify) notifyStateChanged();
     }
 
-    private void scheduleManualFollowup() {
+    private boolean scheduleManualFollowup() {
         java.util.concurrent.ScheduledExecutorService w = worker;
-        if (disposed || w == null || !manualFollowupQueued.compareAndSet(false, true)) return;
+        if (disposed || w == null || w.isShutdown()) return false;
+        if (!manualFollowupQueued.compareAndSet(false, true)) return true;
         try {
             w.execute(() -> {
                 manualFollowupQueued.set(false);
                 enqueue("manual");
             });
+            return true;
         } catch (java.util.concurrent.RejectedExecutionException stopped) {
             manualFollowupQueued.set(false);
+            return false;
         }
     }
 
@@ -586,7 +651,8 @@ public class GatewayService extends Service {
     private static String safeReason(String reason) {
         if (reason == null) return "unknown";
         if ("periodic".equals(reason) || "start".equals(reason) || "alarm".equals(reason)
-                || "boot".equals(reason) || "manual".equals(reason)) return reason;
+                || "boot".equals(reason) || "manual".equals(reason)
+                || "network".equals(reason) || "accessibility".equals(reason)) return reason;
         return "external";
     }
 
@@ -595,13 +661,26 @@ public class GatewayService extends Service {
             try {
                 Class<?> channelClass = Class.forName("android.app.NotificationChannel");
                 Constructor<?> constructor = channelClass.getConstructor(String.class, CharSequence.class, int.class);
-                Object channel = constructor.newInstance(CHANNEL_ID, "All In 网关服务", 2);
+                // IMPORTANCE_DEFAULT(3) + 静音无震动：避开 IMPORTANCE_LOW(2) 在国产 ROM 中被静默折叠或降级冻结
+                Object channel = constructor.newInstance(PermissionCenter.PRIMARY_CHANNEL_ID, "All In 网关服务", 3);
 
                 Method setDesc = channelClass.getMethod("setDescription", String.class);
                 setDesc.invoke(channel, "保持 All In 掌上网关常驻运行与网络畅通");
+                try {
+                    Class<?> aaClass = Class.forName("android.media.AudioAttributes");
+                    Method setSound = channelClass.getMethod("setSound", android.net.Uri.class, aaClass);
+                    setSound.invoke(channel, null, null);
+                } catch (Throwable ignored) {}
+                try {
+                    channelClass.getMethod("enableVibration", boolean.class).invoke(channel, Boolean.FALSE);
+                } catch (Throwable ignored) {}
+                try {
+                    channelClass.getMethod("setShowBadge", boolean.class).invoke(channel, Boolean.FALSE);
+                } catch (Throwable ignored) {}
 
                 NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                 if (manager != null) {
+                    if (PermissionCenter.LEGACY_CHANNEL_ID.equals(PermissionCenter.gatewayChannelId(this))) return;
                     Method createChannel = NotificationManager.class.getMethod("createNotificationChannel", channelClass);
                     createChannel.invoke(manager, channel);
                 }
@@ -610,6 +689,7 @@ public class GatewayService extends Service {
     }
 
     private boolean startForegroundNotification() {
+        createNotificationChannel();
         try {
             Intent notificationIntent = new Intent(this, MainActivity.class);
             int flags = (Build.VERSION.SDK_INT >= 23) ? PendingIntent.FLAG_IMMUTABLE : 0;
@@ -619,6 +699,15 @@ public class GatewayService extends Service {
                 notificationIntent,
                 flags
             );
+            Intent repairIntent = new Intent(this, KeepAliveReceiver.class)
+                    .setAction(KeepAliveReceiver.ACTION_TICK)
+                    .putExtra(KeepAliveReceiver.EXTRA_REPAIR, true);
+            PendingIntent repairPending = PendingIntent.getBroadcast(
+                    this,
+                    3426,
+                    repairIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | flags
+            );
 
             String ip = GatewayServer.getLocalIpAddress();
 
@@ -626,7 +715,7 @@ public class GatewayService extends Service {
             if (Build.VERSION.SDK_INT >= 26) {
                 try {
                     Constructor<Notification.Builder> c = Notification.Builder.class.getConstructor(Context.class, String.class);
-                    builder = c.newInstance(this, CHANNEL_ID);
+                    builder = c.newInstance(this, PermissionCenter.gatewayChannelId(this));
                 } catch (Throwable e) {
                     builder = new Notification.Builder(this);
                 }
@@ -644,12 +733,28 @@ public class GatewayService extends Service {
                 setShowWhen.invoke(builder, Boolean.FALSE);
             } catch (Throwable ignored) {}
 
-            Notification notification = builder
-                .setContentTitle("⚡ All In 网关运行中")
-                .setContentText("监听: " + ip + ":" + effectivePort(this) + " | 隐私脱敏已就绪")
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentIntent(pendingIntent)
-                .build();
+            builder.setContentTitle("⚡ All In 网关运行中")
+                    .setContentText("监听: " + ip + ":" + effectivePort(this) + " | 隐私脱敏已就绪")
+                    .setSmallIcon(R.drawable.ic_tile_gateway)
+                    .setContentIntent(pendingIntent);
+
+            try {
+                Notification.Action repairAction = new Notification.Action.Builder(
+                        R.drawable.ic_tile_gateway, "自检 / 恢复", repairPending).build();
+                builder.addAction(repairAction);
+            } catch (Throwable ignored) {}
+
+            android.media.session.MediaSession.Token mediaToken = BackgroundKeepAlive.activeMediaToken();
+            if (mediaToken != null) {
+                try {
+                    Notification.MediaStyle style = new Notification.MediaStyle()
+                            .setMediaSession(mediaToken)
+                            .setShowActionsInCompactView(0);
+                    builder.setStyle(style);
+                } catch (Throwable ignored) {}
+            }
+
+            Notification notification = builder.build();
 
             startForegroundWithType(notification);
             foregroundStartError = "";
@@ -662,6 +767,7 @@ public class GatewayService extends Service {
             foreground = false;
             TYPED_FOREGROUND_OK = false;
             FOREGROUND_TYPE_MASK = 0;
+            KeepAliveScheduler.recordStartRestricted(this);
             Log.w("Magpie", "Foreground promotion failed: " + foregroundStartError);
             return false;
         }
@@ -689,23 +795,180 @@ public class GatewayService extends Service {
         Log.i("Magpie", "startForeground type=" + ForegroundServicePolicy.name(type));
     }
 
-    private void acquireLocks() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (pm != null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MagpiePocket::WakeLock");
-                wakeLock.setReferenceCounted(false);
-                wakeLock.acquire();
+    private android.media.session.MediaSession.Token notificationMediaToken;
+
+    static void mediaSessionChanged(Context owner) {
+        GatewayService service = current;
+        if (service == owner) service.updateMediaNotification();
+    }
+
+    private void updateMediaNotification() {
+        if (!foreground || disposed) return;
+        android.media.session.MediaSession.Token token = BackgroundKeepAlive.activeMediaToken();
+        if (!java.util.Objects.equals(notificationMediaToken, token) && startForegroundNotification()) {
+            notificationMediaToken = token;
+        }
+    }
+
+    private static boolean isWakeLockHeld() {
+        GatewayService s = current;
+        if (s == null) return false;
+        synchronized (s.lockGuard) {
+            return s.wakeLock != null && s.wakeLock.isHeld();
+        }
+    }
+
+    private static boolean isWifiLockHeld() {
+        GatewayService s = current;
+        if (s == null) return false;
+        synchronized (s.lockGuard) {
+            return s.wifiLock != null && s.wifiLock.isHeld();
+        }
+    }
+
+    private void onGatewayRequestActivity(int observedCount) {
+        synchronized (lockGuard) {
+            if (disposed) return;
+            GatewayServer active = server;
+            if ((active == null ? observedCount : active.activeForwardRequests()) > 0) {
+                cancelIdleLockRelease();
+                acquireLocksNow();
+            } else {
+                scheduleIdleLockRelease(GatewayKeepAlivePolicy.LOCK_IDLE_GRACE_MS);
             }
-        } catch (Throwable t) { Log.w("Magpie", "Wake lock: " + t.getClass().getSimpleName()); }
-        try {
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wm != null) {
-                wifiLock = wm.createWifiLock(Build.VERSION.SDK_INT >= 29 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MagpiePocket::WifiLock");
-                wifiLock.setReferenceCounted(false);
-                wifiLock.acquire();
+        }
+    }
+
+    private void boostLocks(long idleGraceMs) {
+        synchronized (lockGuard) {
+            if (disposed) return;
+            acquireLocksNow();
+            GatewayServer srv = server;
+            if (srv == null || srv.activeForwardRequests() == 0) scheduleIdleLockRelease(idleGraceMs);
+            else cancelIdleLockRelease();
+        }
+    }
+
+    private void acquireLocksNow() {
+        synchronized (lockGuard) {
+            if (disposed) return;
+            try {
+                if (wakeLock == null) {
+                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) {
+                        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MagpiePocket::WakeLock");
+                        wakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (wakeLock != null) {
+                    wakeLock.acquire(GatewayKeepAlivePolicy.LOCK_SAFETY_TIMEOUT_MS);
+                }
+            } catch (Throwable t) { Log.w("Magpie", "Wake lock: " + t.getClass().getSimpleName()); }
+            try {
+                if (wifiLock == null) {
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        wifiLock = wm.createWifiLock(Build.VERSION.SDK_INT >= 29
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                                "MagpiePocket::WifiLock");
+                        wifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (wifiLock != null && !wifiLock.isHeld()) {
+                    wifiLock.acquire();
+                }
+            } catch (Throwable t) { Log.w("Magpie", "Wifi lock: " + t.getClass().getSimpleName()); }
+        }
+    }
+
+    private void cancelIdleLockRelease() {
+        synchronized (lockGuard) {
+            idleReleaseGeneration++;
+            if (idleLockReleaseFuture != null) {
+                idleLockReleaseFuture.cancel(false);
+                idleLockReleaseFuture = null;
             }
-        } catch (Throwable t) { Log.w("Magpie", "Wifi lock: " + t.getClass().getSimpleName()); }
+        }
+    }
+
+    private void scheduleIdleLockRelease(long delayMs) {
+        java.util.concurrent.ScheduledExecutorService w = worker;
+        if (disposed || w == null || w.isShutdown()) return;
+        synchronized (lockGuard) {
+            if (idleLockReleaseFuture != null) {
+                idleLockReleaseFuture.cancel(false);
+            }
+            long generation = ++idleReleaseGeneration;
+            try {
+                idleLockReleaseFuture = w.schedule(() -> releaseLocksIfIdle(generation), Math.max(500L, delayMs),
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException ignored) { }
+        }
+    }
+
+    private void releaseLocksIfIdle(long generation) {
+        synchronized (lockGuard) {
+            if (generation != idleReleaseGeneration || disposed) return;
+            GatewayServer srv = server;
+            if (srv == null || srv.activeForwardRequests() == 0) releaseLocksNow();
+        }
+    }
+
+    private void releaseLocksNow() {
+        synchronized (lockGuard) {
+            idleReleaseGeneration++;
+            if (idleLockReleaseFuture != null) {
+                idleLockReleaseFuture.cancel(false);
+                idleLockReleaseFuture = null;
+            }
+            try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) { }
+            try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private void registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT < 24) return;
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            android.net.ConnectivityManager.NetworkCallback cb = new android.net.ConnectivityManager.NetworkCallback() {
+                private android.net.Network latest;
+                @Override
+                public synchronized void onAvailable(android.net.Network network) {
+                    if (disposed) return;
+                    latest = network;
+                    networkAvailable = true;
+                    networkHandler.removeCallbacks(networkCheck);
+                    networkHandler.postDelayed(networkCheck, 750L);
+                }
+
+                @Override
+                public synchronized void onLost(android.net.Network network) {
+                    if (disposed || !network.equals(latest)) return;
+                    latest = null;
+                    networkAvailable = false;
+                    networkHandler.removeCallbacks(networkCheck);
+                }
+            };
+            cm.registerDefaultNetworkCallback(cb);
+            networkCallbackRef = cb;
+        } catch (Throwable t) {
+            Log.w("Magpie", "NetworkCallback: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        Object ref = networkCallbackRef;
+        networkCallbackRef = null;
+        if (ref == null || Build.VERSION.SDK_INT < 24) return;
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && ref instanceof android.net.ConnectivityManager.NetworkCallback) {
+                cm.unregisterNetworkCallback((android.net.ConnectivityManager.NetworkCallback) ref);
+            }
+        } catch (Throwable ignored) { }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -844,6 +1107,7 @@ public class GatewayService extends Service {
                             // The next instance reads the newly durable config after ENGINE_SERIAL is released.
                             if (!enabled || owner.disposed || current != owner || !isGatewayEnabled(app)) return;
                             GatewayServer candidate = createGatewayServer(owner);
+                            candidate.setRequestActivityListener(owner::onGatewayRequestActivity);
                             boolean published = false;
                             synchronized (owner.lifecycle) { owner.server = candidate; }
                             try {
@@ -892,13 +1156,14 @@ public class GatewayService extends Service {
         disposed = true;
         if (current == this) current = null;
         new Thread(this::stopEngineAfterDestroy, "gateway-stop").start();
+        unregisterNetworkCallback();
+        networkHandler.removeCallbacks(networkCheck);
         if (backgroundKeepAlive != null) backgroundKeepAlive.close();
         TYPED_FOREGROUND_OK = false;
         FOREGROUND_TYPE_MASK = 0;
         foreground = false;
         try { stopForeground(true); } catch (Throwable ignored) { }
-        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) { }
-        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) { }
+        releaseLocksNow();
         if (!isGatewayEnabled(this)) KeepAliveScheduler.cancel(this);
         notifyStateChanged();
         super.onDestroy();

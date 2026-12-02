@@ -37,5 +37,22 @@ assert.equal(ctx.providerCounts(codex).models,2);
 const drawTag=ctx.buildModelTag('codex','gpt-image-2',codexCard.meta['gpt-image-2']);
 assert.equal(drawTag.textContent,'GPT Image');drawTag.onclick();assert.equal(sent,'codex/gpt-image-2');
 console.log('Codex card adds one image model and copies its ID PASS');
+const wbCn={id:'workbuddy',models:['glm-5','hunyuan-image-alpha'],accounts:[{access:'fixture'}]};
+const wbAi={id:'workbuddy-ai',models:['gpt-5.4','kling-video-v3'],accounts:[{access:'fixture'}]};
+ctx.appConfig.workBuddyImageModels=[
+ {id:'workbuddy/hunyuan-image-alpha',name:'Hunyuan Image Alpha',media_type:'image'},
+ {id:'workbuddy/hunyuan-image-alpha-edit',name:'Hunyuan Image Alpha Edit',media_type:'image'},
+ {id:'workbuddy-ai/hy-image-3.5',name:'HY-Image-3.5',media_type:'image'},
+];
+const wbCnCard=ctx.providerModelCardCatalog(wbCn,ctx.mediaModelsFor('workbuddy'));
+assert.deepEqual(Array.from(wbCnCard.models),['glm-5','hunyuan-image-alpha','hunyuan-image-alpha-edit']);
+assert.equal(ctx.providerCounts(wbCn).models,3);
+const wbEditTag=ctx.buildModelTag('workbuddy','hunyuan-image-alpha-edit',wbCnCard.meta['hunyuan-image-alpha-edit']);
+assert.equal(wbEditTag.textContent,'Hunyuan Image Alpha Edit');wbEditTag.onclick();assert.equal(sent,'workbuddy/hunyuan-image-alpha-edit');
+const wbAiCard=ctx.providerModelCardCatalog(wbAi,ctx.mediaModelsFor('workbuddy-ai'));
+assert.deepEqual(Array.from(wbAiCard.models),['gpt-5.4','kling-video-v3','hy-image-3.5']);
+const wbAiTag=ctx.buildModelTag('workbuddy-ai','hy-image-3.5',wbAiCard.meta['hy-image-3.5']);
+assert.equal(wbAiTag.textContent,'HY-Image-3.5');wbAiTag.onclick();assert.equal(sent,'workbuddy-ai/hy-image-3.5');
+console.log('WorkBuddy & WorkBuddy AI image cards deduplicate and copy IDs PASS');
 console.log('MiniMax card includes six models, deduplicates media and copies their IDs PASS');
 console.log('model names: 12 official labels, unchanged request IDs, safe text, fallback and selector PASS');

@@ -50,12 +50,25 @@ public class KeepAliveScheduler {
             AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
             if (am == null) { recordOutcome(c, "scheduleFailed", "AlarmManagerUnavailable"); return false; }
             long target = now + INTERVAL_MS;
-            if (Build.VERSION.SDK_INT >= 23) am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pending(c));
-            else am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pending(c));
+            boolean usedExact = false;
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    java.lang.reflect.Method canExact = AlarmManager.class.getMethod("canScheduleExactAlarms");
+                    Object allowed = canExact.invoke(am);
+                    if (Boolean.TRUE.equals(allowed)) {
+                        am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pending(c));
+                        usedExact = true;
+                    }
+                } catch (Throwable ignored) { }
+            }
+            if (!usedExact) {
+                if (Build.VERSION.SDK_INT >= 23) am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pending(c));
+                else am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pending(c));
+            }
             long wall = System.currentTimeMillis();
             prefs(c).edit().putLong("scheduledAt", wall).putLong("scheduledElapsed", now)
                     .putLong("nextElapsed", target).putLong("nextRequestedAt", wall + INTERVAL_MS)
-                    .putString("mode", "inexactOneShot").apply();
+                    .putString("mode", usedExact ? "exactAllowIdle" : "inexactOneShot").apply();
             return true;
         } catch (Throwable t) {
             recordOutcome(c, "scheduleFailed", t.getClass().getSimpleName());
@@ -89,6 +102,73 @@ public class KeepAliveScheduler {
     static void recordRevive(Context c) {
         SharedPreferences p = prefs(c);
         p.edit().putInt("reviveCount", p.getInt("reviveCount", 0) + 1).apply();
+    }
+
+    static synchronized void recordHeartbeatGap(Context c, long gapSeconds) {
+        if (c == null || gapSeconds <= 0L) return;
+        try {
+            SharedPreferences p = prefs(c);
+            long now = System.currentTimeMillis();
+            long lastAt = p.getLong("freezeLastAt", 0L);
+            if (lastAt > 0L && now >= lastAt && now - lastAt < 120_000L) return;
+            int prevCount = p.getInt("freezeSuspectedCount", 0);
+            if (lastAt > now || (lastAt > 0L && now - lastAt >= 7L * 24L * 3600_000L)) prevCount = 0;
+            p.edit()
+                    .putInt("freezeSuspectedCount", prevCount + 1)
+                    .putLong("freezeLastAt", now)
+                    .putLong("freezeLastGapSeconds", gapSeconds)
+                    .apply();
+        } catch (Throwable ignored) { }
+    }
+
+    static synchronized void recordStartRestricted(Context c) {
+        if (c == null) return;
+        try {
+            SharedPreferences p = prefs(c);
+            long now = System.currentTimeMillis();
+            long lastAt = p.getLong("startRestrictedLastAt", 0L);
+            if (lastAt > 0L && (now - lastAt) < 60_000L) return;
+            p.edit()
+                    .putInt("startRestrictedCount", p.getInt("startRestrictedCount", 0) + 1)
+                    .putLong("startRestrictedLastAt", now)
+                    .apply();
+        } catch (Throwable ignored) { }
+    }
+
+    static synchronized boolean dismissUpgradePrompt(Context c, int incidentCount) {
+        if (c == null) return false;
+        try {
+            return prefs(c).edit()
+                    .putLong("promptDismissedAt", System.currentTimeMillis())
+                    .putInt("promptDismissedEventCount", Math.max(0, incidentCount))
+                    .commit();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static JSONObject freezeStatus(Context c) {
+        JSONObject out = new JSONObject();
+        if (c == null) return out;
+        try {
+            SharedPreferences p = prefs(c);
+            long now = System.currentTimeMillis();
+            long lastFreezeAt = p.getLong("freezeLastAt", 0L);
+            int count = p.getInt("freezeSuspectedCount", 0);
+            if (lastFreezeAt > now || (lastFreezeAt > 0L && now - lastFreezeAt >= 7L * 24L * 3600_000L)) {
+                count = 0;
+                lastFreezeAt = 0L;
+            }
+            out.put("suspectedCount", count);
+            out.put("lastFreezeAt", lastFreezeAt);
+            out.put("lastFreezeGapSeconds", lastFreezeAt == 0L ? 0L : p.getLong("freezeLastGapSeconds", 0L));
+            out.put("lastFreezeAgeSeconds", lastFreezeAt > 0L ? Math.max(0L, (now - lastFreezeAt) / 1000L) : -1L);
+            out.put("startRestrictedCount", p.getInt("startRestrictedCount", 0));
+            out.put("lastStartRestrictedAt", p.getLong("startRestrictedLastAt", 0L));
+            out.put("dismissedAt", p.getLong("promptDismissedAt", 0L));
+            out.put("dismissedEventCount", p.getInt("promptDismissedEventCount", 0));
+        } catch (Throwable ignored) { }
+        return out;
     }
     public static JSONObject status(Context c) {
         JSONObject o = new JSONObject();

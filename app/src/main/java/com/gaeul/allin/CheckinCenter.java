@@ -382,7 +382,7 @@ final class CheckinCenter implements AutoCloseable {
     }
     synchronized void start() {
         if(started||closed)return;started=true;
-        worker.scheduleWithFixedDelay(() -> {try { synchronized(host.lock()){if(!options(host.config()).optBoolean("autoEnabled",true))return;}enqueue("","",true);}catch(Exception ignored){}},2,300,TimeUnit.SECONDS);
+        worker.scheduleWithFixedDelay(() -> {try { synchronized(host.lock()){if(!options(host.config()).optBoolean("autoEnabled",true)||candidates().isEmpty())return;}enqueue("","",true);}catch(Exception ignored){}},15,1800,TimeUnit.SECONDS);
     }
     @Override public void close(){closed=true;worker.shutdownNow();}
 }

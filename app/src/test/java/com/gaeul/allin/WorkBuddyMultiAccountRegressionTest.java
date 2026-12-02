@@ -47,8 +47,8 @@ public final class WorkBuddyMultiAccountRegressionTest {
         final List<Official> calls=Collections.synchronizedList(new ArrayList<>());
         JSONObject answer(Official connection) {
             String path=connection.getURL().getPath(), q=connection.getURL().getQuery();JSONObject data=new JSONObject();
-            if(path.endsWith("/auth/state")){int n=++states;data.put("state","state-"+n).put("authUrl","https://copilot.tencent.com/login?state=state-"+n);}
-            else if(path.endsWith("/auth/token")){boolean team=q.contains("state-2");data.put("accessToken",team?"fixture-team":"fixture-personal").put("refreshToken",team?"refresh-team":"refresh-personal").put("expiresIn",3600).put("refreshExpiresIn",86400).put("domain","copilot.tencent.com").put("tokenType","Bearer");}
+            if(path.endsWith("/auth/state")){int n=++states;data.put("state","state-"+n).put("authUrl","https://"+connection.getURL().getHost()+"/login?state=state-"+n);}
+            else if(path.endsWith("/auth/token")){boolean team=q.contains("state-2");data.put("accessToken",team?"fixture-team":"fixture-personal").put("refreshToken",team?"refresh-team":"refresh-personal").put("expiresIn",3600).put("refreshExpiresIn",86400).put("domain",connection.getURL().getHost()).put("tokenType","Bearer");}
             else if(path.endsWith("/login/account")){
                 if(failIdentityAfterDelete && q.contains("state-2"))return new JSONObject().put("code",777);
                 boolean team=q.contains("state-2");data.put("uid","verified-user").put("nickname","同名用户").put("type",team?"enterprise":"personal");if(team)data.put("enterpriseId","team-1").put("enterpriseName","测试团队");}
@@ -59,7 +59,10 @@ public final class WorkBuddyMultiAccountRegressionTest {
                     catch(InterruptedException cancelled){Thread.currentThread().interrupt();throw new RuntimeException(cancelled);}
                 }
                 String own="team-1".equals(connection.getRequestProperty("X-Enterprise-Id"))?"team-only":"personal-only";data.put("agents",new JSONArray().put(new JSONObject().put("name","cli").put("models",new JSONArray().put("shared").put(own))))
-                    .put("models",new JSONArray().put(new JSONObject().put("id","shared").put("credits","x1")).put(new JSONObject().put("id",own).put("credits","x2")));}
+                    .put("models",new JSONArray().put(new JSONObject().put("id","shared").put("credits","x1")).put(new JSONObject().put("id",own).put("credits","x2")));
+                if ("www.workbuddy.ai".equals(connection.getURL().getHost()))
+                    data.getJSONArray("models").put(new JSONObject().put("id","hy-image-3.5"));
+            }
             else throw new AssertionError("Unexpected official fixture path: "+path);
             return new JSONObject().put("code",0).put("data",data);
         }
@@ -82,6 +85,10 @@ public final class WorkBuddyMultiAccountRegressionTest {
         check(accounts.length()==2,"Two verified accounts survive serialization/restart");
         for(int i=0;i<2;i++){JSONObject account=accounts.getJSONObject(i);check(account.has("refresh") && account.getLong("expires")>System.currentTimeMillis() && account.getLong("refreshExpiresAt")>account.getLong("expires"),"OAuth refresh and both expiry clocks persisted");check(account.getString("uid").equals("verified-user") && account.getString("domain").equals("copilot.tencent.com"),"Verified uid and domain persisted");}
         awaitCatalog(file,2);
+        check(api.count("/v3/config")==2,"Each successful login schedules one catalog call even when polled repeatedly");
+        JSONObject current = ask(gateway,"/api/config",Collections.emptyMap()).getJSONArray("providers").getJSONObject(0);
+        check(current.getJSONArray("models").toString().equals("[\"shared\",\"personal-only\",\"team-only\"]"),
+                "The dashboard receives both account catalogs before any manual sync");
         JSONObject synced=MultiAccountGatewayOfflineTest.post(gateway,"/api/auth/workbuddy/sync-models",new JSONObject());check(synced.optBoolean("ok"),"Scoped model catalog synchronizes");
         accounts=MultiAccountGatewayOfflineTest.live(gateway).getJSONArray("providers").getJSONObject(0).getJSONArray("accounts");
         check(accounts.getJSONObject(0).getJSONArray("models").toString().contains("personal-only") && !accounts.getJSONObject(0).getJSONArray("models").toString().contains("team-only"),"Personal model cache remains personal");
@@ -214,9 +221,68 @@ public final class WorkBuddyMultiAccountRegressionTest {
             check(upstream.requests.size()==1 && "/v1/messages".equals(upstream.requests.get(0).path) && "team-1".equals(upstream.requests.get(0).headers.get("X-Enterprise-Id")) && "team-1".equals(upstream.requests.get(0).headers.get("X-Tenant-Id")),"Actual native transport carries selected enterprise identity");
         }
     }
+    private static void internationalLogin(Path root) throws Exception {
+        Path file = root.resolve("login-global.json");
+        JSONObject cfg = MultiAccountGatewayOfflineTest.config(new JSONArray()
+                .put(provider("workbuddy", new JSONArray(), "shared"))
+                .put(provider("workbuddy-ai", new JSONArray(), "shared")));
+        GatewayServer gateway = MultiAccountGatewayOfflineTest.gateway(cfg, file);
+        FakeApi api = new FakeApi();
+        gateway.setVendorConnectionsForTests(url -> {
+            try {
+                Official request = new Official(url, api);
+                if (!"www.workbuddy.ai".equals(request.getURL().getHost())) throw new AssertionError("Global sign-in must stay on the global API");
+                return request;
+            } catch (Exception failure) {
+                throw new IOException(failure);
+            }
+        });
+        String initPath = "/api/auth/workbuddy-ai/init-login";
+        String pollPath = "/api/auth/workbuddy-ai/poll-login";
+        JSONObject init = ask(gateway, initPath, Collections.emptyMap());
+        check(init.optBoolean("ok") && "https://www.workbuddy.ai".equals(init.optString("baseUrl")),
+                "Android international login starts on the international gateway route");
+        check("platform=workbuddy-ai".equals(api.calls.get(0).getURL().getQuery()),
+                "International browser authorization uses the international platform");
+        Map<String, List<String>> state = query("state", init.getString("state"));
+        JSONObject saved = ask(gateway, pollPath, state);
+        check(saved.optBoolean("ok") && "success".equals(saved.optString("status")) && saved.has("id"),
+                "International account login returns a confirmed saved slot");
+        JSONObject repeated = ask(gateway, pollPath, state);
+        check(saved.getString("id").equals(repeated.optString("id"))
+                && api.count("/v2/plugin/auth/token") == 1 && api.count("/v2/plugin/login/account") == 1,
+                "Repeat confirmation neither exchanges credentials nor creates another account");
+        JSONArray rows = new JSONObject(Files.readString(file, StandardCharsets.UTF_8)).getJSONArray("providers");
+        check(rows.getJSONObject(0).getJSONArray("accounts").length() == 0
+                && rows.getJSONObject(1).getJSONArray("accounts").length() == 1,
+                "International login persists exactly one account in the international pool only");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        JSONObject global;
+        do {
+            global = new JSONObject(Files.readString(file, StandardCharsets.UTF_8)).getJSONArray("providers").getJSONObject(1);
+            if (global.getJSONArray("models").length() == 2) break;
+            Thread.sleep(25);
+        } while (System.nanoTime() < deadline);
+        check(global.getJSONArray("models").toString().equals("[\"shared\",\"personal-only\"]")
+                && global.getJSONObject("modelMeta").has("personal-only")
+                && global.optBoolean("accessAccountCatalogScoped")
+                && GatewayAccessCatalog.poolFingerprint(global).equals(global.optString("accessCatalogPool")),
+                "International login publishes durable models, metadata and pool scope without manual sync");
+        check(global.getJSONArray("imageModels").toString().equals("[\"hy-image-3.5\"]")
+                && global.getJSONArray("accounts").getJSONObject(0).getJSONArray("imageModels").toString().equals("[\"hy-image-3.5\"]"),
+                "Image catalog is published alongside text without another upstream request");
+        check(api.count("/v3/config") == 1, "International login and its repeated poll fetch the catalog once");
+        JSONObject published = ask(gateway, "/v1/models", Collections.emptyMap());
+        check(published.getInt("_http") == 200 && published.getJSONArray("data").toString().contains("workbuddy-ai/personal-only"),
+                "The newly discovered international model is exposed to clients automatically");
+        JSONObject desktop = ask(gateway, "/api/auth/workbuddy/init-login", query("region", "global"));
+        check(desktop.optBoolean("ok") && "https://www.workbuddy.ai".equals(desktop.optString("baseUrl")),
+                "Desktop global region resolves to the same international API");
+    }
+
     public static void main(String[] args)throws Exception {
         Path root=Files.createTempDirectory("workbuddy-multi-regression-");
-        try {loginAndCatalog(root);deletedIdentityCanRejoin(root);refresh(root);headersAndHttp();check(IngressMemoryBudget.usedBytes()==0,"HTTP resources and body budgets released");System.out.println("WorkBuddyMultiAccountRegressionTest PASS checks="+checks);}
+        try {loginAndCatalog(root);internationalLogin(root);deletedIdentityCanRejoin(root);refresh(root);headersAndHttp();check(IngressMemoryBudget.usedBytes()==0,"HTTP resources and body budgets released");System.out.println("WorkBuddyMultiAccountRegressionTest PASS checks="+checks);}
         finally{NetworkPolicy.configure(null);MultiAccountGatewayOfflineTest.clean(root);}
     }
 }

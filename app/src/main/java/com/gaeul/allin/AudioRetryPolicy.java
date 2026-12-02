@@ -9,6 +9,8 @@ package com.gaeul.allin;
  */
 final class AudioRetryPolicy {
     static final long[] DELAYS_MS = { 2_000L, 4_000L, 8_000L, 16_000L, 32_000L };
+    static final long CALL_RESUME_DELAY_MS = 15_000L;
+    static final long EXTENDED_RECOVERY_DELAY_MS = 60_000L;
 
     private int attempts;
 
@@ -17,11 +19,21 @@ final class AudioRetryPolicy {
         return DELAYS_MS[attempts++];
     }
 
+    /** After exhausting fast exponential retries, allow slow background re-check rather than dying forever. */
+    long nextDelayWithExtendedMs() {
+        long fast = nextDelayMs();
+        return fast > 0L ? fast : EXTENDED_RECOVERY_DELAY_MS;
+    }
+
     void onPlaying() {
         attempts = 0;
     }
 
     void onExternalRefresh() {
+        attempts = 0;
+    }
+
+    void onCallOrFocusResumed() {
         attempts = 0;
     }
 

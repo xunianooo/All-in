@@ -72,19 +72,34 @@ public final class WorkBuddyPolicy {
     /** Native Messages authentication is restricted to the fixed CN origin and exact path. */
     public static Map<String, String> nativeHeaders(String provider, String url, String credential,
             JSONObject account, String explicitSession, JSONObject outboundPayload) {
-        return endpointHeaders(provider, url, credential, account, explicitSession, outboundPayload, true);
+        return endpointHeaders(provider, url, credential, account, explicitSession, outboundPayload, true, false);
+    }
+
+    /** Image generation/edit authentication is restricted to the fixed WorkBuddy image endpoints. */
+    public static Map<String, String> imageHeaders(String provider, String url, String credential,
+            JSONObject account) {
+        return endpointHeaders(provider, url, credential, account, null, null, false, true);
     }
 
     private static Map<String, String> endpointHeaders(String provider, String url, String credential,
             JSONObject account, String explicitSession, JSONObject outboundPayload, boolean nativeMessages) {
+        return endpointHeaders(provider, url, credential, account, explicitSession, outboundPayload, nativeMessages, false);
+    }
+
+    private static Map<String, String> endpointHeaders(String provider, String url, String credential,
+            JSONObject account, String explicitSession, JSONObject outboundPayload, boolean nativeMessages, boolean imageRoute) {
         boolean ai = "workbuddy-ai".equals(provider);
         if ((!ai && !"workbuddy".equals(provider)) || (nativeMessages && ai)) return Collections.emptyMap();
+        String expectedHost = ai ? "www.workbuddy.ai" : "copilot.tencent.com";
         try {
             URI u = new URI(url);
-            String host = ai ? "www.workbuddy.ai" : "copilot.tencent.com";
-            if (!"https".equalsIgnoreCase(u.getScheme()) || !host.equalsIgnoreCase(u.getHost())
+            String path = u.getRawPath();
+            boolean validPath = imageRoute
+                    ? (WorkBuddyImages.GENERATIONS_PATH.equals(path) || WorkBuddyImages.EDITS_PATH.equals(path))
+                    : (nativeMessages ? "/v1/messages" : "/v2/chat/completions").equals(path);
+            if (!"https".equalsIgnoreCase(u.getScheme()) || !expectedHost.equalsIgnoreCase(u.getHost())
                     || u.getRawUserInfo() != null || u.getPort() != -1 || u.getRawQuery() != null
-                    || u.getRawFragment() != null || !(nativeMessages ? "/v1/messages" : "/v2/chat/completions").equals(u.getRawPath()))
+                    || u.getRawFragment() != null || !validPath)
                 return Collections.emptyMap();
         } catch (Exception e) { return Collections.emptyMap(); }
         String key = credential == null ? "" : credential.trim();
@@ -109,7 +124,11 @@ public final class WorkBuddyPolicy {
         if (apiKey) {
             h.put("X-API-Key", key);
             if (uid.isEmpty()) uid = "anonymous_" + key.substring(Math.max(0, key.length() - 8));
-        } else if (!domain.isEmpty()) h.put("X-Domain", domain);
+        } else if (!domain.isEmpty()) {
+            h.put("X-Domain", domain);
+        } else if (imageRoute) {
+            h.put("X-Domain", expectedHost);
+        }
         if (!uid.isEmpty()) h.put("X-User-Id", uid);
         h.put("User-Agent", "WorkBuddy/5.9.3 " + (ai ? "workbuddy-ai" : "WorkBuddy") + "/5.9.3 CLI/2.165.0");
         h.put("X-Requested-With", "XMLHttpRequest");

@@ -47,7 +47,11 @@ public final class AccountConversationHttpTest {
                 .put("privacy",new JSONObject().put("enabled",false)).put("providers",new JSONArray().put(provider));
     }
     static String post(AccountRoutingHttpTest.Gateway gateway,String session,boolean stream,boolean tools,boolean metadata) throws Exception {
+        return post(gateway,session,stream,tools,metadata,null,null);
+    }
+    static String post(AccountRoutingHttpTest.Gateway gateway,String session,boolean stream,boolean tools,boolean metadata,String headerThread,String bodyThread) throws Exception {
         JSONObject input=new JSONObject().put("model","fixture-pool/m").put("stream",stream);
+        if(bodyThread!=null)input.put("thread_id",bodyThread);
         JSONArray messages=new JSONArray().put(new JSONObject().put("role","user").put("content","same first message"));
         if(tools) {
             JSONObject function=new JSONObject().put("name","calculate").put("arguments","{}");
@@ -59,6 +63,7 @@ public final class AccountConversationHttpTest {
         HttpURLConnection c=(HttpURLConnection)new URL("http://127.0.0.1:"+gateway.getListeningPort()+"/v1/chat/completions").openConnection();
         c.setConnectTimeout(3000);c.setReadTimeout(15000);c.setRequestMethod("POST");c.setDoOutput(true);
         c.setRequestProperty("Authorization","Bearer fixture-auth");c.setRequestProperty("Content-Type","application/json");
+        if(headerThread!=null)c.setRequestProperty("x-thread-id",headerThread);
         if(!metadata && session!=null)c.setRequestProperty("x-session-id",session);
         try(OutputStream out=c.getOutputStream()){out.write(input.toString().getBytes(StandardCharsets.UTF_8));}
         int status=c.getResponseCode();String text=ResponsesGatewayOfflineTest.read(status<400?c.getInputStream():c.getErrorStream());c.disconnect();
@@ -145,6 +150,17 @@ public final class AccountConversationHttpTest {
         check(slow.acquire(slowKey).preferred.equals(target),"slow successful owner is retained");
     }
     public static void main(String[] args) throws Exception {
+        try(Upstream up=new Upstream(); AccountRoutingHttpTest.Gateway gateway=new AccountRoutingHttpTest.Gateway(config(up,"rotate",3))) {
+            check(post(gateway,"parent",false,false,false).contains("account=A"),"parent starts on A");
+            check(post(gateway,"parent",false,false,false,null,"one").contains("account=B"),"body child one starts on B");
+            check(post(gateway,"parent",false,true,false).contains("account=A"),"parent keeps A");
+            check(post(gateway,"parent",false,false,false,null,"two").contains("account=C"),"body child two starts on C");
+            check(post(gateway,"parent",false,true,false,"one",null).contains("account=B"),"child tool return using header keeps B");
+            check(post(gateway,"fresh",false,false,false).contains("account=A"),"new session wraps to A");
+            check(up.count("A")==3 && up.count("B")==2 && up.count("C")==1,"six actual upstream sends");
+            for(int i=0;i<30;i++)check(post(gateway,"isolated-"+i,false,false,false).contains("account="+"BCA".charAt(i%3)),"new conversation "+i);
+            check(up.count("A")==13 && up.count("B")==12 && up.count("C")==11,"thirty new sessions add ten actual calls per account");
+        }
         identities();for(String mode:new String[]{"rotate","usage","pace"})refusedThenSticky(mode);identityAndNewSession();rotationAfterFallback();independentKeysStayBound();
         System.out.println("AccountConversationHttpTest PASS: "+checks+" checks; actual upstream sends counted");
     }

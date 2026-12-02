@@ -15,11 +15,14 @@ const card = part('      <section class="card home-quota"', '      <div class="g
 assert(html.indexOf(card) > html.indexOf('<div class="grid-stats">'));
 const script = part('    // A home refresh only reads billing;', '    const providerBillingCache =');
 const helpers = part('    function billingNumber(', '    function billingFreshness(');
+const logos = part('    const PROVIDER_ICON_FILES = Object.freeze({', '    document.querySelectorAll(\'[data-provider-logo]\')');
+const assetsBase = require('url').pathToFileURL(path.join(root, 'app/src/main/assets') + path.sep).href;
 const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
 const test = String.raw`
 let checks=0;
 const node=id=>document.getElementById(id);
 const verify=(value,message)=>{checks++;if(!value)throw new Error(message);};
+const esc=x=>{const n=document.createElement('div');n.textContent=String(x??'');return n.innerHTML.replaceAll('"','&quot;').replaceAll("'",'&#39;');};
 const money=(remaining,windows=[])=>({scope:'account',unit:'credits',remaining,windows});
 const wb={id:'workbuddy',name:'WorkBuddy',accounts:[{id:'a',name:'主账号'},{id:'off',enabled:false}]};
 const trae={id:'trae-cn',name:'Trae CN',accounts:[{id:'a',name:'工作账号'}]};
@@ -55,7 +58,10 @@ const assertions = String.raw`
  verify(node('home-quota-total').textContent==='7,759.47','expected total ignores repeating windows and disabled accounts');
  verify(node('home-quota-status').textContent.includes('4/5')&&node('home-quota-status').textContent.includes('最近更新'),'actual coverage and timestamp');
  verify(node('home-quota-list').textContent.includes('80%'),'percentage visible in details');
- verify(!node('home-quota-list').querySelector('img')&&node('home-quota-list').textContent.includes('<img src=x'),'account name rendered as text');
+ verify(!node('home-quota-list').querySelector('img[src="x"],.hq-acc img,.hq-single-a img')&&node('home-quota-list').textContent.includes('<img src=x'),'account name rendered as text');
+ verify(node('home-quota-list').querySelectorAll('.hq-single .hq-icon,.hq-group .hq-icon').length===5,'each displayed account/provider shows a circular icon');
+ verify(node('home-quota-list').querySelector('.hq-single .provider-logo')?.dataset.providerLogoId==='workbuddy','single row uses provider icon');
+ verify(node('home-quota-list').querySelector('.hq-group .provider-logo')?.dataset.providerLogoId==='codex','window group uses provider icon');
  verify(peak===3&&requests.length===5&&requests.every(r=>r.method==='GET'&&r.url.startsWith('/api/providers/billing?')),'three-way read-only batching');
  for(let i=0;i<5;i++)await refreshHomeQuota();
  verify(requests.length===5,'poll does not refetch unchanged accounts');
@@ -89,12 +95,17 @@ const assertions = String.raw`
  verify(homeQuotaCredits('loomy',money(undefined,[{name:'daily',remaining:4,unit:'credits'}]))===null,'partial wallet excluded');
  verify(homeQuotaCredits('zcode',{scope:'account',unit:'gift_units',remaining:200})===null,'gift units excluded');
  verify(homeQuotaCredits('trae-cn',money(undefined,[{name:'Credits',remaining:20,unit:'credits',scope:'model'}]))===null,'model windows excluded');
+ data['trae-cn']=[account('a',money(0)),account('b',money(12))];
+ appConfig={providers:[{id:'trae-cn',name:'Trae CN',accounts:[{id:'a',name:'A'},{id:'b',name:'B'}]},{id:'unknown_vendor',name:'FutureAI',accounts:[{id:'u1',name:'f1@demo'}]}]};
+ await refreshHomeQuota();
+ verify(node('home-quota-list').querySelector('.hq-group .hq-gname .hq-icon.provider-logo')?.dataset.providerLogoId==='trae-cn','multi-account group renders circular provider icon');
+ verify(node('home-quota-list').querySelector('.hq-single .hq-icon .provider-logo-fallback')?.textContent==='F','unknown future provider renders circular initial fallback');
  node('result').textContent='PASS '+checks;
 })().catch(e=>node('result').textContent='FAIL '+e.message);
 `;
-const harness = `<!doctype html><html lang="zh-CN" class="glass-ui" data-theme="dark"><meta charset="utf-8"><style>${css}</style>
+const harness = `<!doctype html><html lang="zh-CN" class="glass-ui" data-theme="dark"><meta charset="utf-8"><base href="${assetsBase}"><style>${css}</style>
 <body class="liquid-glass"><section id="tab-overview" class="active"><div id="overview-main-view" style="width:360px;max-width:100%;margin:0 auto">${card}</div></section>
-<pre id="result">WAIT</pre><script>${test}${helpers}${script}${assertions}</script></body></html>`;
+<pre id="result">WAIT</pre><script>${test}${logos}${helpers}${script}${assertions}</script></body></html>`;
 process.env.ALLIN_TEST_TMP ||= path.join(root,'build');
 const output = dom(harness, 3000, {windowSize:[390,900]});
 const result = output.match(/<pre id="result">([^<]+)<\/pre>/)?.[1];

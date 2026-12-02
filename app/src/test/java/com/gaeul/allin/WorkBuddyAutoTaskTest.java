@@ -32,15 +32,18 @@ public class WorkBuddyAutoTaskTest {
         }
     }
 
-    private static final class FakeConn extends HttpURLConnection {
+    private static class FakeConn extends HttpURLConnection {
         private final int status;
         private final byte[] respBytes;
         final ByteArrayOutputStream written = new ByteArrayOutputStream();
+        final java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
         FakeConn(String url, int status, String body) throws IOException {
             super(new URL(url));
             this.status = status;
             this.respBytes = body.getBytes(StandardCharsets.UTF_8);
         }
+        @Override public void setRequestProperty(String key, String value) { if (key != null) headers.put(key, value); }
+        @Override public String getRequestProperty(String key) { return headers.get(key); }
         @Override public void disconnect() {}
         @Override public boolean usingProxy() { return false; }
         @Override public void connect() {}
@@ -578,6 +581,126 @@ public class WorkBuddyAutoTaskTest {
         mgr.shutdown();
     }
 
+    public void verifiedTaskScopeClientHeadersAndProtocolAlignment() throws Exception {
+        // 1. Verified permanent catalog coverage; unverified/unusable placeholders & expired campaigns excluded
+        for (String code : new String[]{"Sequential_Tasks_1", "Sequential_Tasks_2", "Sequential_Tasks_3"}) {
+            WorkBuddyAutoTask.TaskSpec spec = WorkBuddyAutoTask.specOf(code);
+            check(spec != null && spec.tier == 1 && spec.mp, "verified MP Tier 1 spec registered: " + code);
+        }
+        for (String removed : new String[]{
+                "Sequential_Tasks_4", "Sequential_Tasks_5", "Sequential_Tasks_6", "Sequential_Tasks_7",
+                "Expert_Philanthropy", "WorkBuddy_Valorant", "expert_use_maidehao",
+                "expert_use_douyinyin", "expert_use_shangjia_xuanchuan", "expert_use_bowangwang"}) {
+            check(WorkBuddyAutoTask.specOf(removed) == null, "unusable/unverified/limited task excluded: " + removed);
+        }
+
+        JSONArray retired = new JSONArray().put(new JSONObject().put("task_code", "Sequential_Tasks_4")
+                .put("current", 1).put("target", 1).put("accept_status", "completed"));
+        check(WorkBuddyAutoTask.Client.parseTaskList(retired, true).isEmpty(),
+                "retired claimable task is filtered from the remote list");
+        List<String> writes = new ArrayList<>();
+        WorkBuddyAutoTask.Client delayed = new WorkBuddyAutoTask.Client(url -> {
+            writes.add(url);
+            if (url.contains("/tasks/accept")) return new FakeConn(url, 200, "{\"code\":0}");
+            return new FakeConn(url, 200, "{\"code\":0,\"data\":{\"tasks\":[{\"task_code\":\"Sequential_Tasks_1\",\"accept_status\":\"not_accepted\"}]}}");
+        });
+        delayed.mpActionGapMs = 0;
+        try {
+            WorkBuddyAutoTask.runSingleTask(delayed, new JSONObject().put("type", "oauth").put("access", "tok").put("uid", "u1"),
+                    new JSONObject().put("task_code", "Sequential_Tasks_1").put("accept_status", "not_accepted"), false, false);
+            throw new AssertionError("unconfirmed acceptance must not report completion");
+        } catch (IOException expected) {
+            check(writes.stream().filter(url -> url.contains("/tasks/accept")).count() == 1
+                            && writes.stream().noneMatch(url -> url.contains("/report")),
+                    "stale list performs one accept and no progress write");
+        }
+
+        // 2. Desktop vs MP header separation on listTasks
+        List<FakeConn> conns = new ArrayList<>();
+        WorkBuddyAutoTask.Client hdrClient = new WorkBuddyAutoTask.Client(url -> {
+            FakeConn c = new FakeConn(url, 200, "{\"code\":0,\"data\":{\"tasks\":[]}}");
+            conns.add(c);
+            return c;
+        });
+        JSONObject acc = new JSONObject().put("type", "oauth").put("access", "tok").put("uid", "u1");
+        hdrClient.listTasks(acc, false);
+        hdrClient.listTasks(acc, true);
+        checkEq(2, conns.size(), "two list requests");
+        checkEq("5.11.3", conns.get(0).getRequestProperty("X-Client-Version"), "desktop X-Client-Version");
+        checkEq("windows", conns.get(0).getRequestProperty("X-Client-Platform"), "desktop X-Client-Platform");
+        checkEq("WorkBuddy", conns.get(0).getRequestProperty("X-Client-Product"), "desktop X-Client-Product");
+        checkEq("miniprogram", conns.get(1).getRequestProperty("X-Client-Platform"), "mp X-Client-Platform");
+        check(conns.get(1).getRequestProperty("X-Client-Version") == null && conns.get(1).getRequestProperty("X-Client-Product") == null,
+                "mp list must not mix desktop X-Client-* headers");
+
+        // 3. Sequential_Tasks_3 unaccepted -> accept verifies -> 5 MP chats to www.workbuddy.cn -> claim
+        final boolean[] accepted3 = {false};
+        final int[] mpChats3 = {0};
+        final List<String> reportUrls3 = new ArrayList<>();
+        final List<String> claimed3 = new ArrayList<>();
+        WorkBuddyAutoTask.Client c3 = new WorkBuddyAutoTask.Client(reqUrl -> new FakeConn(reqUrl, 200, "{}") {
+            @Override public InputStream getInputStream() {
+                if (reqUrl.contains("/v2/activity/growth/tasks/accept")) {
+                    accepted3[0] = true;
+                } else if (reqUrl.contains("/v2/activity/growth/tasks")) {
+                    String st = accepted3[0] ? "accepted" : "not_accepted";
+                    long tgt = accepted3[0] ? 5 : 0;
+                    String body = "{\"code\":0,\"data\":{\"tasks\":[{\"task_code\":\"Sequential_Tasks_3\",\"title\":\"小程序 5 次对话\",\"accept_status\":\""
+                            + st + "\",\"current\":" + mpChats3[0] + ",\"target\":" + tgt + ",\"reward_credit\":300}]}}";
+                    return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+                } else if (reqUrl.contains("/v2/report")) {
+                    reportUrls3.add(reqUrl);
+                    if (new String(written.toByteArray(), StandardCharsets.UTF_8).contains("chat_request_send")) {
+                        mpChats3[0]++;
+                    }
+                } else if (reqUrl.contains("/claim")) {
+                    claimed3.add(reqUrl);
+                    return new ByteArrayInputStream("{\"code\":0,\"data\":{\"already_claimed\":false,\"credit\":300,\"energy\":5}}".getBytes(StandardCharsets.UTF_8));
+                }
+                return new ByteArrayInputStream("{\"code\":0,\"data\":{}}".getBytes(StandardCharsets.UTF_8));
+            }
+        });
+        c3.mpActionGapMs = 0; c3.mpChatGapMs = 0; c3.mpChatJitterMs = 0; c3.pollGapMs = 0;
+        JSONObject task3 = new JSONObject().put("task_code", "Sequential_Tasks_3").put("title", "小程序 5 次对话")
+                .put("accept_status", "not_accepted").put("current", 0).put("target", 0);
+        JSONObject res3 = WorkBuddyAutoTask.runSingleTask(c3, acc, task3, false, false);
+        checkEq("done", res3.optString("status"), "Sequential_Tasks_3 done");
+        checkEq(5, mpChats3[0], "Sequential_Tasks_3 sent all 5 MP chat events");
+        check(reportUrls3.size() == 5 && reportUrls3.stream().allMatch(u -> u.startsWith("https://www.workbuddy.cn/v2/report")),
+                "MP reports post to www.workbuddy.cn instead of legacy codebuddy.cn");
+        checkEq(1, claimed3.size(), "Sequential_Tasks_3 claimed");
+
+        // 4. Sequential_Tasks_2 uses bare host X-Domain + X-Client-* on marketExpertList and MP report on workbuddy.cn
+        final List<FakeConn> expertConns = new ArrayList<>();
+        final int[] s2Polls = {0};
+        WorkBuddyAutoTask.Client c2 = new WorkBuddyAutoTask.Client(reqUrl -> {
+            FakeConn fc = new FakeConn(reqUrl, 200, "{}") {
+                @Override public InputStream getInputStream() {
+                    if (reqUrl.contains("/market/expert/list")) {
+                        return new ByteArrayInputStream("{\"code\":0,\"data\":{\"experts\":[{\"expert_id\":\"ex_demo\",\"expert_type\":\"agent\",\"display_name_zh\":\"专家\",\"profession_zh\":\"职业\",\"version\":\"1.0.0\"}]}}".getBytes(StandardCharsets.UTF_8));
+                    }
+                    if (reqUrl.contains("/v2/activity/growth/tasks") && !reqUrl.contains("/accept")) {
+                        s2Polls[0]++;
+                        return new ByteArrayInputStream(("{\"code\":0,\"data\":{\"tasks\":[{\"task_code\":\"Sequential_Tasks_2\",\"accept_status\":\"accepted\",\"current\":" + (s2Polls[0] > 0 ? 1 : 0) + ",\"target\":1,\"reward_credit\":200}]}}").getBytes(StandardCharsets.UTF_8));
+                    }
+                    if (reqUrl.contains("/claim")) {
+                        return new ByteArrayInputStream("{\"code\":0,\"data\":{\"already_claimed\":false,\"credit\":200,\"energy\":5}}".getBytes(StandardCharsets.UTF_8));
+                    }
+                    return new ByteArrayInputStream("{\"code\":0,\"data\":{}}".getBytes(StandardCharsets.UTF_8));
+                }
+            };
+            if (reqUrl.contains("/market/expert/list")) expertConns.add(fc);
+            return fc;
+        });
+        c2.mpActionGapMs = 0; c2.pollGapMs = 0;
+        JSONObject task2 = new JSONObject().put("task_code", "Sequential_Tasks_2").put("accept_status", "accepted").put("current", 0).put("target", 1);
+        JSONObject res2 = WorkBuddyAutoTask.runSingleTask(c2, acc, task2, false, false);
+        checkEq("done", res2.optString("status"), "Sequential_Tasks_2 completes");
+        checkEq(1, expertConns.size(), "marketExpertList called once");
+        checkEq("copilot.tencent.com", expertConns.get(0).getRequestProperty("X-Domain"), "marketExpertList uses bare X-Domain hostname");
+        checkEq("5.11.3", expertConns.get(0).getRequestProperty("X-Client-Version"), "marketExpertList sends X-Client-Version");
+    }
+
     public static void main(String[] args) throws Exception {
         WorkBuddyAutoTaskTest t = new WorkBuddyAutoTaskTest();
         t.eligibilityFiltersProviderDisabledAccountDisabledGlobalEnterpriseApiKey();
@@ -594,6 +717,7 @@ public class WorkBuddyAutoTaskTest {
         t.multiAccountDisablingFirstAccountStillRunsSecondAccount();
         t.concurrentRefreshDuringBlockedClaimDoesNotHijackStop();
         t.socketTimeoutOnFirstClaimMarksUnknownAndContinuesSecondTask();
+        t.verifiedTaskScopeClientHeadersAndProtocolAlignment();
         System.out.println("WorkBuddyAutoTaskTest PASS checks=" + checks + " failures=0");
     }
 }

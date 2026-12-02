@@ -120,6 +120,7 @@ final class AccountPoolPolicy {
             JSONObject catalog=catalogs==null?null:catalogs.optJSONObject(id);
             if(catalog!=null && catalog.optJSONArray("models")!=null) {
                 slot.put("models",catalog.get("models"));
+                if(catalog.has("imageModels"))slot.put("imageModels",catalog.get("imageModels"));
                 if(catalog.has("modelMeta"))slot.put("modelMeta",catalog.get("modelMeta"));
             }
             result.add(slot);

@@ -27,10 +27,28 @@ public class PermissionCenter {
 
     /** 系统设置页的 action 常量（精简 android.jar 里没有 Settings 类，直接用字符串） */
     private static final String ACTION_APP_NOTIFICATION_SETTINGS = "android.settings.APP_NOTIFICATION_SETTINGS";
+    private static final String ACTION_CHANNEL_NOTIFICATION_SETTINGS = "android.settings.CHANNEL_NOTIFICATION_SETTINGS";
     private static final String ACTION_APPLICATION_DETAILS_SETTINGS = "android.settings.APPLICATION_DETAILS_SETTINGS";
     private static final String ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS = "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS";
     private static final String ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS = "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS";
+    private static final String ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS = "android.settings.IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS";
     private static final String EXTRA_APP_PACKAGE = "android.provider.extra.APP_PACKAGE";
+    private static final String EXTRA_CHANNEL_ID = "android.provider.extra.CHANNEL_ID";
+    static final String PRIMARY_CHANNEL_ID = "magpie_pocket_channel_v2";
+    static final String LEGACY_CHANNEL_ID = "magpie_pocket_channel";
+
+    static String gatewayChannelId(Context context) {
+        if (context != null && Build.VERSION.SDK_INT >= 26) {
+            try {
+                android.app.NotificationManager nm = context.getSystemService(android.app.NotificationManager.class);
+                if (nm != null && nm.getNotificationChannel(PRIMARY_CHANNEL_ID) == null) {
+                    android.app.NotificationChannel old = nm.getNotificationChannel(LEGACY_CHANNEL_ID);
+                    if (old != null && old.getImportance() == android.app.NotificationManager.IMPORTANCE_NONE) return LEGACY_CHANNEL_ID;
+                }
+            } catch (RuntimeException ignored) { }
+        }
+        return PRIMARY_CHANNEL_ID;
+    }
 
     /**
      * 采集当前权限状态。
@@ -47,12 +65,15 @@ public class PermissionCenter {
         if (ctx == null) return out;
         String pkg = ctx.getPackageName();
 
-        // ---------- 通知 ----------
+        // ---------- 通知（含具体网关通知渠道检查） ----------
         JSONObject noti = new JSONObject();
         boolean granted = false;
         boolean notificationKnown = false;
         boolean runtime = true;
         int importance = -1;
+        int channelImportance = -1;
+        boolean channelBlocked = false;
+        String activeChannelId = gatewayChannelId(ctx);
         try {
             Object nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
@@ -68,6 +89,24 @@ public class PermissionCenter {
                     if (r instanceof Integer) importance = ((Integer) r).intValue();
                 } catch (Throwable ignored) {
                 }
+                if (Build.VERSION.SDK_INT >= 26) {
+                    try {
+                        Method getChannel = nm.getClass().getMethod("getNotificationChannel", String.class);
+                        Object ch = getChannel.invoke(nm, activeChannelId);
+                        if (ch == null) {
+                            ch = getChannel.invoke(nm, LEGACY_CHANNEL_ID);
+                            if (ch != null) activeChannelId = LEGACY_CHANNEL_ID;
+                        }
+                        if (ch != null) {
+                            Object imp = ch.getClass().getMethod("getImportance").invoke(ch);
+                            if (imp instanceof Integer) {
+                                channelImportance = ((Integer) imp).intValue();
+                                if (channelImportance == 0) channelBlocked = true;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
             // Android 13+ 的运行时权限，未授予时通知一律被丢弃
             if (Build.VERSION.SDK_INT >= 33) {
@@ -77,11 +116,15 @@ public class PermissionCenter {
             }
         } catch (Throwable ignored) {
         }
+        if (channelBlocked) { granted = false; notificationKnown = true; }
         put(noti, "known", notificationKnown);
         put(noti, "granted", granted);
         put(noti, "runtime", runtime);
         put(noti, "importance", importance);
-        put(noti, "ok", notificationKnown && granted);
+        put(noti, "channelImportance", channelImportance);
+        put(noti, "channelBlocked", channelBlocked);
+        put(noti, "channelId", activeChannelId);
+        put(noti, "ok", notificationKnown && granted && !channelBlocked);
         put(out, "notifications", noti);
 
         // ---------- 电池优化白名单 ----------
@@ -104,6 +147,84 @@ public class PermissionCenter {
         put(battery, "known", known);
         put(battery, "ok", known && ignored);
         put(out, "battery", battery);
+
+        // ---------- 系统后台运行限制 (API 28+ isBackgroundRestricted) ----------
+        JSONObject bgRestricted = new JSONObject();
+        boolean bgKnown = false;
+        boolean restricted = false;
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                Object am = ctx.getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    Method m = am.getClass().getMethod("isBackgroundRestricted");
+                    Object r = m.invoke(am);
+                    if (r instanceof Boolean) {
+                        restricted = ((Boolean) r).booleanValue();
+                        bgKnown = true;
+                    }
+                }
+            } catch (Throwable ignored3) {
+            }
+        }
+        put(bgRestricted, "known", bgKnown);
+        put(bgRestricted, "restricted", restricted);
+        put(bgRestricted, "ok", bgKnown && !restricted);
+        put(out, "backgroundRestricted", bgRestricted);
+
+        // ---------- 流量节省程序 / 后台流量限制 (API 24+) ----------
+        JSONObject dataSaver = new JSONObject();
+        boolean dsKnown = false;
+        int dsStatus = -1;
+        boolean dsRestricted = false;
+        if (Build.VERSION.SDK_INT >= 24) {
+            try {
+                Object cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    Method m = cm.getClass().getMethod("getRestrictBackgroundStatus");
+                    Object r = m.invoke(cm);
+                    if (r instanceof Integer) {
+                        dsStatus = ((Integer) r).intValue();
+                        dsKnown = true;
+                        dsRestricted = (dsStatus == 3); // ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+                    }
+                }
+            } catch (Throwable ignored4) {
+            }
+        }
+        put(dataSaver, "known", dsKnown);
+        put(dataSaver, "status", dsStatus);
+        put(dataSaver, "restricted", dsRestricted);
+        put(dataSaver, "ok", dsKnown && !dsRestricted);
+        put(out, "dataSaver", dataSaver);
+
+        // ---------- 全局省电模式 ----------
+        JSONObject powerSave = new JSONObject();
+        boolean psKnown = false;
+        boolean psActive = false;
+        try {
+            Object pm = ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                Method m = pm.getClass().getMethod("isPowerSaveMode");
+                Object r = m.invoke(pm);
+                if (r instanceof Boolean) {
+                    psActive = ((Boolean) r).booleanValue();
+                    psKnown = true;
+                }
+            }
+        } catch (Throwable ignored5) {
+        }
+        put(powerSave, "known", psKnown);
+        put(powerSave, "active", psActive);
+        put(out, "powerSave", powerSave);
+
+        // ---------- 可选无障碍防冻结通道 ----------
+        JSONObject acc = new JSONObject();
+        boolean accEnabled = KeepAliveAccessibilityService.isEnabledInSettings(ctx);
+        boolean accRunning = KeepAliveAccessibilityService.isConnected();
+        put(acc, "enabled", accEnabled);
+        put(acc, "running", accRunning);
+        put(acc, "ok", accEnabled);
+        put(out, "accessibility", acc);
 
         // ---------- 前台服务类型 ----------
         // 说明：该 ROM 的 ServiceInfo 只暴露 FOREGROUND_SERVICE_TYPE_* 常量，
@@ -233,11 +354,63 @@ public class PermissionCenter {
         String pkg = ctx.getPackageName();
         String t = (target == null) ? "" : target.trim().toLowerCase();
 
+        if ("channel".equals(t)) {
+            if (Build.VERSION.SDK_INT >= 26) {
+                try {
+                    Intent i = new Intent(ACTION_CHANNEL_NOTIFICATION_SETTINGS);
+                    i.putExtra(EXTRA_APP_PACKAGE, pkg);
+                    i.putExtra(EXTRA_CHANNEL_ID, gatewayChannelId(ctx));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(i);
+                    return true;
+                } catch (Throwable ignored) {
+                }
+            }
+            t = "notifications";
+        }
+
         if ("notifications".equals(t) || "notification".equals(t)) {
             // 先尝试直接跳到本应用的"通知"子页，失败再退到应用详情
             try {
                 Intent i = new Intent(ACTION_APP_NOTIFICATION_SETTINGS);
                 i.putExtra(EXTRA_APP_PACKAGE, pkg);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+                return true;
+            } catch (Throwable ignored) {
+            }
+            return openAppDetails(ctx);
+        }
+
+        if ("datasaver".equals(t)) {
+            if (Build.VERSION.SDK_INT >= 24) {
+                try {
+                    Intent i = new Intent(ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS);
+                    i.setData(Uri.parse("package:" + pkg));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(i);
+                    return true;
+                } catch (Throwable ignored) {
+                }
+            }
+            return openAppDetails(ctx);
+        }
+
+        if ("accessibility".equals(t)) {
+            try {
+                Intent i = new Intent("android.settings.ACCESSIBILITY_SETTINGS");
+                String component = pkg + "/" + KeepAliveAccessibilityService.class.getName();
+                i.putExtra(":settings:fragment_args_key", component);
+                android.os.Bundle bundle = new android.os.Bundle();
+                bundle.putString(":settings:fragment_args_key", component);
+                i.putExtra(":settings:show_fragment_args", bundle);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+                return true;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Intent i = new Intent("android.settings.ACCESSIBILITY_SETTINGS");
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 ctx.startActivity(i);
                 return true;
@@ -284,9 +457,11 @@ public class PermissionCenter {
             if ("miui".equals(rom)) candidates = auto ? new String[][] {
                     {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"}
             } : new String[][] {
-                    {"com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"}
+                    {"com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"},
+                    {"com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsContainerManagementActivity"}
             };
             else if ("coloros".equals(rom)) candidates = auto ? new String[][] {
+                    {"com.oplus.battery", "com.oplus.powermanager.fuelgaue.StartupAppListActivity"},
                     {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
                     {"com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"},
                     {"com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"}
@@ -300,15 +475,22 @@ public class PermissionCenter {
                     {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
                     {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"}
             } : new String[][] {
-                    {"com.vivo.abe", "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity"}
+                    {"com.vivo.abe", "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity"},
+                    {"com.iqoo.powersaving", "com.iqoo.powersaving.PowerSavingManagerActivity"}
             };
             else if ("huawei".equals(rom) || "honor".equals(rom)) candidates = auto ? new String[][] {
                     {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
                     {"com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
                     {"com.hihonor.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"}
             } : new String[][] {
+                    {"com.huawei.systemmanager", "com.huawei.systemmanager.power.ui.HwPowerManagerActivity"},
                     {"com.huawei.systemmanager", "com.huawei.systemmanager.power.ui.PowerSettingsActivity"},
+                    {"com.hihonor.systemmanager", "com.hihonor.systemmanager.power.ui.HwPowerManagerActivity"},
                     {"com.hihonor.systemmanager", "com.huawei.systemmanager.power.ui.PowerSettingsActivity"}
+            };
+            else if ("samsung".equals(rom)) candidates = new String[][] {
+                    {"com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity"},
+                    {"com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"}
             };
             for (String[] c : candidates) {
                 try {

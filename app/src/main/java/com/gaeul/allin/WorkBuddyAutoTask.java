@@ -32,12 +32,11 @@ import java.util.regex.Pattern;
 /**
  * Pure-Java Android mobile gateway runner for WorkBuddy (CN personal OAuth) growth tasks.
  * Isolated from chat/routing paths; strictly manual-triggered, single-thread sequential,
- * cancellable, and host-allowlisted (copilot.tencent.com / www.workbuddy.cn / www.codebuddy.cn).
+ * cancellable, and host-allowlisted (copilot.tencent.com / www.workbuddy.cn).
  */
 final class WorkBuddyAutoTask {
     static final String ORIGIN_CHAT = "https://copilot.tencent.com";
     static final String ORIGIN_WEB = "https://www.workbuddy.cn";
-    static final String ORIGIN_BILLING = "https://www.codebuddy.cn";
 
     private static final String TASKS_LIST_PATH = "/v2/activity/growth/tasks";
     private static final String TASKS_ACCEPT_PATH = "/v2/activity/growth/tasks/accept";
@@ -52,21 +51,19 @@ final class WorkBuddyAutoTask {
     private static final String DESKTOP_COMMIT_CN = "ecace0f7028166695994300182295329b8b95449";
     private static final long DESKTOP_RELEASE_DATE_CN = 1794502169764L;
     private static final String DESKTOP_UA_CN = "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0";
+    private static final String DESKTOP_CLIENT_PLATFORM = "windows";
+    private static final String DESKTOP_CLIENT_PRODUCT = "WorkBuddy";
     private static final String MP_PLATFORM = "miniprogram";
     private static final String LIGHTHOUSE_EXPERT_ID = "ex_2cvvUZQhDyeJ";
 
     private static final Pattern SERVER_REQUEST_ID = Pattern.compile("^(cmb-)?[0-9a-f]{32}$");
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Set<String> ALLOWED_HOSTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "copilot.tencent.com", "www.workbuddy.cn", "www.codebuddy.cn")));
+            "copilot.tencent.com", "www.workbuddy.cn")));
 
     private static final Set<String> MP_TASK_CODES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "Sequential_Tasks_1", "Sequential_Tasks_2", "Sequential_Tasks_3",
-            "Sequential_Tasks_4", "Sequential_Tasks_5", "Sequential_Tasks_6", "Sequential_Tasks_7",
             "wb_wechat_oa_subscribe_task")));
-
-    private static final Set<String> MANUAL_ONLY_CODES = Collections.unmodifiableSet(new HashSet<>(Collections.singletonList(
-            "Expert_Philanthropy")));
 
     static final class TaskSpec {
         final String code;
@@ -118,12 +115,13 @@ final class WorkBuddyAutoTask {
         return code == null ? null : CATALOG_MAP.get(code.trim());
     }
 
-    static boolean isMPTask(String code) {
-        return code != null && MP_TASK_CODES.contains(code.trim());
+    private static boolean retiredTask(String code) {
+        return code.matches("Sequential_Tasks_[4-7]") || "Expert_Philanthropy".equals(code)
+                || "WorkBuddy_Valorant".equals(code);
     }
 
-    static boolean isManualOnly(String code) {
-        return code != null && MANUAL_ONLY_CODES.contains(code.trim());
+    static boolean isMPTask(String code) {
+        return code != null && MP_TASK_CODES.contains(code.trim());
     }
 
     /** Returns empty string if eligible, or a Chinese reason if ineligible. */
@@ -239,7 +237,9 @@ final class WorkBuddyAutoTask {
         long templateGapMs = 300L;
         long appearanceGapMs = 1500L;
         long expertGapMs = 4000L;
-        long mpChatGapMs = 15000L;
+        long mpActionGapMs = 2000L;
+        long mpChatGapMs = 45000L;
+        long mpChatJitterMs = 10000L;
         long pollGapMs = 2500L;
 
         Client(WorkBuddyLogin.ConnectionFactory factory) {
@@ -355,6 +355,10 @@ final class WorkBuddyAutoTask {
             if (!uid.isEmpty()) conn.setRequestProperty("X-User-Id", uid);
             if (mp) {
                 conn.setRequestProperty("X-Client-Platform", MP_PLATFORM);
+            } else {
+                conn.setRequestProperty("X-Client-Version", DESKTOP_VERSION_CN);
+                conn.setRequestProperty("X-Client-Platform", DESKTOP_CLIENT_PLATFORM);
+                conn.setRequestProperty("X-Client-Product", DESKTOP_CLIENT_PRODUCT);
             }
         }
 
@@ -465,7 +469,7 @@ final class WorkBuddyAutoTask {
             }
             for (JSONObject t : mpList) {
                 String code = t.optString("task_code", "");
-                if (!code.isEmpty() && !merged.containsKey(code)) {
+                if (!code.isEmpty() && (isMPTask(code) || !merged.containsKey(code))) {
                     merged.put(code, t);
                 }
             }
@@ -609,6 +613,9 @@ final class WorkBuddyAutoTask {
             conn.setRequestProperty("User-Agent", DESKTOP_UA_CN);
             conn.setRequestProperty("X-Domain", domainOf(account));
             conn.setRequestProperty("X-Product", "SaaS");
+            conn.setRequestProperty("X-Client-Version", DESKTOP_VERSION_CN);
+            conn.setRequestProperty("X-Client-Platform", DESKTOP_CLIENT_PLATFORM);
+            conn.setRequestProperty("X-Client-Product", DESKTOP_CLIENT_PRODUCT);
             conn.setRequestProperty("X-Request-ID", newHex32());
             if (!uid.isEmpty()) conn.setRequestProperty("X-User-Id", uid);
             doJson(conn, "POST", payload, 10000);
@@ -712,7 +719,7 @@ final class WorkBuddyAutoTask {
                 arr.put(merged);
             }
             byte[] payload = arr.toString().getBytes(StandardCharsets.UTF_8);
-            HttpURLConnection conn = openCheckedForWrite(ORIGIN_BILLING + REPORT_PATH);
+            HttpURLConnection conn = openCheckedForWrite(ORIGIN_WEB + REPORT_PATH);
             conn.setRequestProperty("Authorization", "Bearer " + tokenOf(account));
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Accept", "application/json");
@@ -742,8 +749,11 @@ final class WorkBuddyAutoTask {
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Accept-Encoding", "identity");
             conn.setRequestProperty("User-Agent", DESKTOP_UA_CN);
-            conn.setRequestProperty("X-Domain", ORIGIN_CHAT);
+            conn.setRequestProperty("X-Domain", domainOf(account));
             conn.setRequestProperty("X-Product", "SaaS");
+            conn.setRequestProperty("X-Client-Version", DESKTOP_VERSION_CN);
+            conn.setRequestProperty("X-Client-Platform", DESKTOP_CLIENT_PLATFORM);
+            conn.setRequestProperty("X-Client-Product", DESKTOP_CLIENT_PRODUCT);
             if (!uid.isEmpty()) conn.setRequestProperty("X-User-Id", uid);
             JSONObject env = doJson(conn, "POST", payload, 10000, false);
             JSONObject data = env.optJSONObject("data");
@@ -906,7 +916,7 @@ final class WorkBuddyAutoTask {
                 if (row == null) continue;
                 String code = row.optString("task_code", "").trim();
                 if (code.isEmpty()) code = row.optString("code", "").trim();
-                if (code.isEmpty()) continue;
+                if (code.isEmpty() || retiredTask(code)) continue;
                 long cur = row.optLong("current", 0);
                 long tgt = row.optLong("target", 0);
                 JSONObject progress = row.optJSONObject("progress");
@@ -945,7 +955,6 @@ final class WorkBuddyAutoTask {
                         .put("claimable", claimable)
                         .put("mp", mp || isMPTask(code))
                         .put("tier", spec != null ? spec.tier : 0)
-                        .put("manual_only", isManualOnly(code))
                         .put("automated", spec != null);
                 out.add(item);
             }
@@ -1206,6 +1215,7 @@ final class WorkBuddyAutoTask {
             String code = taskObj.optString("task_code", "");
             String title = taskObj.optString("title", code);
             JSONObject out = new JSONObject().put("task_code", code).put("title", title);
+            if (retiredTask(code)) return out.put("status", "skipped").put("message", "该任务已停用");
             if (!check.mayContinue()) {
                 throw new PreDispatchAbortException("stopped_or_account_changed");
             }
@@ -1215,12 +1225,9 @@ final class WorkBuddyAutoTask {
             if (taskObj.optBoolean("claimed", false)) {
                 return out.put("status", "done").put("claimed", true).put("message", "已领取");
             }
-            if (isManualOnly(code)) {
-                return out.put("status", "skipped").put("message", "需人工操作，不自动执行");
-            }
             // Claim immediately if already reached (except first_buddy which grants via buddy/first)
             if (taskObj.optBoolean("claimable", false) && !"first_buddy".equals(code)) {
-                return claimAndConfirm(client, account, code, out, "", check);
+                return claimAndConfirm(client, account, code, taskObj.optBoolean("mp", false) || isMPTask(code), out, "", check);
             }
             if (claimOnly) {
                 return out.put("status", "skipped").put("message", "未达标（仅领奖模式跳过）");
@@ -1262,7 +1269,7 @@ final class WorkBuddyAutoTask {
                 return out.put("status", "done").put("claimed", true).put("message", actionMsg + " · 已入账");
             }
             if (after != null && after.optBoolean("claimable", false)) {
-                return claimAndConfirm(client, account, code, out, actionMsg, check);
+                return claimAndConfirm(client, account, code, mp, out, actionMsg, check);
             }
             return out.put("status", "awaiting").put("claimed", false).put("message", actionMsg + " · 等待上游计分");
         } finally {
@@ -1270,12 +1277,12 @@ final class WorkBuddyAutoTask {
         }
     }
 
-    private static JSONObject claimAndConfirm(Client client, JSONObject account, String code,
+    private static JSONObject claimAndConfirm(Client client, JSONObject account, String code, boolean mp,
                                               JSONObject out, String prefix, ContinueCheck check) throws Exception {
         if (!check.mayContinue()) throw new PreDispatchAbortException("stopped_or_account_changed");
         String sep = (prefix == null || prefix.isEmpty()) ? "" : (prefix + " · ");
         try {
-            ClaimResult cr = client.claimReward(account, code);
+            ClaimResult cr = mp ? client.claimRewardMP(account, code) : client.claimRewardWeb(account, code);
             String msg = cr.credit > 0
                     ? (sep + "已领奖 +" + cr.credit + " 积分")
                     : (cr.alreadyClaimed ? (sep + "已重复领取确认") : (sep + "已确认领奖"));
@@ -1286,7 +1293,7 @@ final class WorkBuddyAutoTask {
             // Re-read upstream state once if allowed; only mark claimed=true if upstream confirms it.
             if (check.mayContinue()) {
                 try {
-                    JSONObject after = findTask(client.listTasks(account, isMPTask(code)), code);
+                    JSONObject after = findTask(client.listTasks(account, mp), code);
                     if (after != null && after.optBoolean("claimed", false)) {
                         return out.put("status", "done").put("claimed", true)
                                 .put("credit", 0).put("energy", 0)
@@ -1376,27 +1383,29 @@ final class WorkBuddyAutoTask {
                         .put("id", themeKey).put("vipLevel", 0).put("series", "").put("type", "unknown")));
                 return "已切换主题并上报皮肤生效";
             }
-            case "Sequential_Tasks_1": {
-                client.acceptTasks(account, Collections.singletonList(code), true);
-                client.reportMPEvents(account, Collections.singletonList(miniChatSendEvent(UUID.randomUUID().toString())));
-                return "已上报小程序首次对话";
+            case "Sequential_Tasks_1":
+            case "Sequential_Tasks_3": {
+                JSONObject cur = ensureAcceptedMP(client, account, code, taskObj);
+                if (cur.optBoolean("claimed") || cur.optBoolean("claimable")) return "上游进度已达标";
+                long target = mpChatTarget(code, cur.optLong("target", 0));
+                long current = Math.max(0, cur.optLong("current", 0));
+                long need = Math.max(0, target - current);
+                for (long i = 0; i < need; i++) {
+                    if (i > 0) {
+                        long jitter = client.mpChatJitterMs > 0 ? RANDOM.nextInt((int) client.mpChatJitterMs) : 0L;
+                        sleepCancelable(client.mpChatGapMs + jitter);
+                    }
+                    client.reportMPEvents(account, Collections.singletonList(miniChatSendEvent(UUID.randomUUID().toString())));
+                }
+                return need == 0 ? "进度已达标，准备领奖" : ("已上报小程序对话 " + need + " 次");
             }
             case "Sequential_Tasks_2": {
                 List<MarketExpert> experts = client.marketExpertList(account, "");
                 if (experts.isEmpty()) throw new IOException("专家市场列表为空");
-                client.acceptTasks(account, Collections.singletonList(code), true);
+                JSONObject cur = ensureAcceptedMP(client, account, code, taskObj);
+                if (cur.optBoolean("claimed") || cur.optBoolean("claimable")) return "上游进度已达标";
                 client.reportMPEvents(account, Collections.singletonList(miniExpertUseEvent(experts.get(0))));
                 return "已上报小程序专家对话";
-            }
-            case "Sequential_Tasks_3": {
-                client.acceptTasks(account, Collections.singletonList(code), true);
-                long target = Math.max(1, taskObj.optLong("target", 5));
-                long need = Math.max(1, target - taskObj.optLong("current", 0));
-                for (long i = 0; i < need; i++) {
-                    client.reportMPEvents(account, Collections.singletonList(miniChatSendEvent(UUID.randomUUID().toString())));
-                    if (i < need - 1) sleepCancelable(client.mpChatGapMs);
-                }
-                return "已上报小程序对话 " + need + " 次";
             }
             case "expert_5": {
                 return runExpertBatch(client, account, "agent", 5);
@@ -1454,6 +1463,33 @@ final class WorkBuddyAutoTask {
             default:
                 throw new IOException("不支持的自动任务: " + code);
         }
+    }
+
+    private static long mpChatTarget(String code, long reported) {
+        long limit = "Sequential_Tasks_3".equals(code) ? 5L : 1L;
+        return reported > 0 ? Math.min(reported, limit) : limit;
+    }
+
+    private static JSONObject ensureAcceptedMP(Client client, JSONObject account, String code, JSONObject taskObj) throws Exception {
+        String status = taskObj == null ? "" : taskObj.optString("accept_status", "").trim();
+        if (mpHasAccepted(taskObj)) {
+            return taskObj;
+        }
+        if (!status.isEmpty() && !"not_accepted".equalsIgnoreCase(status))
+            throw new IOException("无法确认小程序任务状态");
+        client.acceptTasks(account, Collections.singletonList(code), true);
+        for (int poll = 0; poll < 2; poll++) {
+            sleepCancelable(client.mpActionGapMs);
+            JSONObject refreshed = findTask(client.listTasks(account, true), code);
+            if (mpHasAccepted(refreshed)) return refreshed;
+        }
+        throw new IOException("accept 未登记生效，任务可能处于每日锁定窗口");
+    }
+
+    private static boolean mpHasAccepted(JSONObject task) {
+        if (task == null || task.optBoolean("locked")) return false;
+        String state = task.optString("accept_status", "").trim();
+        return "accepted".equalsIgnoreCase(state) || "completed".equalsIgnoreCase(state) || "claimed".equalsIgnoreCase(state);
     }
 
     private static String runExpertBatch(Client client, JSONObject account, String expertType, int count) throws Exception {
@@ -1698,7 +1734,7 @@ final class WorkBuddyAutoTask {
                         claimableCount++;
                         claimableCredit += credit;
                     }
-                    if (!t.optBoolean("manual_only", false) && (claimable || t.optBoolean("automated", false))) {
+                    if (claimable || t.optBoolean("automated", false)) {
                         potentialCredit += credit;
                     }
                 }
@@ -1892,19 +1928,23 @@ final class WorkBuddyAutoTask {
                         try {
                             if (!claimOnly) {
                                 List<String> pendingNormal = new ArrayList<>();
-                                List<String> pendingMp = new ArrayList<>();
                                 for (JSONObject t : tasks) {
                                     if (t.optBoolean("locked", false) || t.optBoolean("claimed", false)) continue;
                                     String st = t.optString("accept_status", "");
                                     if (st.isEmpty() || "not_accepted".equalsIgnoreCase(st)) {
                                         String c = t.optString("task_code", "");
-                                        if (isMPTask(c)) pendingMp.add(c);
-                                        else pendingNormal.add(c);
+                                        if (!t.optBoolean("mp", false) && !isMPTask(c)) pendingNormal.add(c);
                                     }
                                 }
                                 try {
-                                    if (!pendingNormal.isEmpty() && accountGuard.mayContinue()) client.acceptTasks(fresh, pendingNormal, false);
-                                    if (!pendingMp.isEmpty() && accountGuard.mayContinue()) client.acceptTasks(fresh, pendingMp, true);
+                                    boolean acceptedAny = false;
+                                    if (!pendingNormal.isEmpty() && accountGuard.mayContinue()) {
+                                        client.acceptTasks(fresh, pendingNormal, false);
+                                        acceptedAny = true;
+                                    }
+                                    if (acceptedAny && accountGuard.mayContinue()) {
+                                        try { tasks = client.listMergedTasks(fresh); } catch (Exception ignored) { }
+                                    }
                                 } catch (PreDispatchAbortException pre) {
                                     if (isCancelled()) break;
                                     appendLog(entry.displayName + "：账号已停用、删除或换号，已跳过当前账号");
@@ -1938,7 +1978,7 @@ final class WorkBuddyAutoTask {
                                 }
                                 String code = t.optString("task_code", "");
                                 String title = t.optString("title", code);
-                                if (t.optBoolean("claimed", false) || t.optBoolean("locked", false) || isManualOnly(code)) {
+                                if (t.optBoolean("claimed", false) || t.optBoolean("locked", false)) {
                                     continue;
                                 }
                                 if (claimOnly && !t.optBoolean("claimable", false)) continue;

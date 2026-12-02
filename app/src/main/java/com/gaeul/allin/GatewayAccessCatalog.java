@@ -200,6 +200,10 @@ final class GatewayAccessCatalog {
         }
     }
 
+    static java.util.List<JSONObject> workBuddyImages(JSONObject config) {
+        return WorkBuddyImages.catalogEntries(config, System.currentTimeMillis(), true);
+    }
+
     static JSONObject build(JSONObject cfg, long now, GiftSnapshot gift) throws com.gaeul.allin.json.JSONException {
         CustomModelNames customNames=new CustomModelNames(cfg);
         JSONObject exposed=cfg.optJSONObject("exposed"); boolean filtered=exposed!=null && exposed.optBoolean("enabled",false);
@@ -232,6 +236,7 @@ final class GatewayAccessCatalog {
             QoderModelIdentity identities=QoderModelIdentity.of(p);
             for (String m:candidates) {
                 if (CodexImages.PROVIDER.equals(id) && CodexImages.matches(m)) continue;
+                if (WorkBuddyImages.isProvider(id) && (WorkBuddyImages.isKnownImageModel(m) || WorkBuddyImages.hasImageMetadata(p, m))) continue;
                 boolean usable="zcode".equals(id) ? (gifts.contains(m) || (!giftOnly && accountUsable(p,m,now))) : accountUsable(p,m,now);
                 if (!usable) continue;
                 String full=id+"/"+m;
@@ -244,6 +249,7 @@ final class GatewayAccessCatalog {
         for (JSONObject media : miniMaxMedia(cfg)) result.put(media);
         JSONObject codex = codexImage(cfg, now, true);
         if (codex != null) result.put(codex);
+        for (JSONObject wbImage : WorkBuddyImages.catalogEntries(cfg, now, true)) result.put(wbImage);
         JSONObject routing=cfg.optJSONObject("routing"); JSONArray groups=cfg.optJSONArray("groups");
         if(routing!=null && routing.optBoolean("groupsEnabled",false)) for(int i=0; groups!=null && i<groups.length(); i++) {
             JSONObject g=groups.optJSONObject(i); if(g==null || !g.optBoolean("enabled",true)) continue;

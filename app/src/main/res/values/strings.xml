@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="keepalive_accessibility_desc">仅用于为 All In 本地 HTTP 网关维持系统级防冻结保护；不会读取任何屏幕文字、窗口内容或输入操作。</string>
+    <string name="tile_gateway_label">All In 网关</string>
+</resources>

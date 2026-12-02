@@ -42,6 +42,8 @@ final class CallEvidence {
                     .put("entry","/api/test-model".equals(path)?"panel-test":"model-api");
             for(String k:new String[]{"requestId","cooldownOriginRequestId"})safe.put(k,nullable(id(input.optString(k,null))));
             String ref=input.optString("accountRef","");safe.put("accountRef",ref.matches("acct-[a-f0-9]{24}")?ref:JSONObject.NULL);
+            String route=input.optString("accountRoute","");
+            if(Arrays.asList("allocate","bound","fallback").contains(route)) safe.put("accountRoute",route);
             String model=input.optString("sentModel","");
             boolean modelSafe=model.matches("[a-zA-Z0-9][a-zA-Z0-9_.:/+-]{0,159}")&&!model.startsWith("eyJ")&&!model.startsWith("sk-");
             safe.put("sentModel",modelSafe?model:JSONObject.NULL);
@@ -73,6 +75,7 @@ final class CallEvidence {
         private Snapshot frozen;
         Builder(Entry entry,String provider,JSONObject account){facts=new JSONObject().put("schemaVersion",1).put("path",entry.path).put("method",entry.method)
                 .put("requestId",entry.requestId).put("accountRef",nullable(accountRef(provider,account))).put("physicalSends",0).put("source","not_sent");}
+        synchronized void routing(String reason){if(frozen==null && !reason.isEmpty())facts.put("accountRoute",reason);}
         synchronized void shape(JSONObject payload,boolean stream){
             if(frozen!=null)return;
             JSONArray messages=payload.optJSONArray("messages"),tools=payload.optJSONArray("tools");boolean system=payload.has("system");

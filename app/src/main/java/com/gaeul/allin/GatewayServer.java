@@ -6159,6 +6159,24 @@ public class GatewayServer extends NanoHTTPD {
         return port > 0 && isAlive() && !stopping ? new LocalBridge.Endpoint(port, bridgeSocketIdentity) : null;
     }
 
+    interface RequestActivityListener {
+        void onRequestActivityChanged(int activeCount);
+    }
+
+    private volatile RequestActivityListener requestActivityListener;
+
+    void setRequestActivityListener(RequestActivityListener listener) {
+        this.requestActivityListener = listener;
+    }
+
+    private void notifyRequestActivity() {
+        RequestActivityListener listener = requestActivityListener;
+        if (listener != null) {
+            try { listener.onRequestActivityChanged(requestGate().active()); }
+            catch (Throwable ignored) { }
+        }
+    }
+
     // Lazy initialisation also supports the existing isolated JVM fixtures.
     private ForwardRequestGate forwardGate;
     private String healthId;
@@ -6172,6 +6190,8 @@ public class GatewayServer extends NanoHTTPD {
     }
     public int activeForwardRequests() { return requestGate().active(); }
     public boolean beginIdleRecovery() { return requestGate().beginRecovery(); }
+    private static final java.util.concurrent.Semaphore IMAGE_MEMORY_SLOTS = new java.util.concurrent.Semaphore(2);
+
     private static boolean isModelRequest(IHTTPSession session) {
         String uri = session.getUri();
         // Cover every currently accepted forwarding route, including native and
@@ -6234,16 +6254,40 @@ public class GatewayServer extends NanoHTTPD {
         final ForwardRequestGate gate = requestGate();
         if (!gate.enter()) return newFixedLengthResponse(Status.SERVICE_UNAVAILABLE, "application/json",
                 "{\"error\":{\"message\":\"Gateway listener is recovering; retry shortly\"}}");
-        JSONObject failover=failoverJson();
-        RequestContext request=new RequestContext(session.getUri(),NetworkPolicy.capture(),
-                RequestTiming.requestMillis(failover), currentQuirksSnapshot(), affinity().fingerprint(pickSession(session.getHeaders())), affinity().fingerprint(presentedKey(session).isEmpty()?"local-anonymous":presentedKey(session)), affinityEpoch);
-        if(!registerContext(request)) { gate.leave(); return errorResponse(503,"Gateway request capacity exhausted or stopping"); }
+        notifyRequestActivity();
+        final RequestContext request;
+        try {
+            JSONObject failover=failoverJson();
+            request=new RequestContext(session.getUri(),NetworkPolicy.capture(),
+                    RequestTiming.requestMillis(failover), currentQuirksSnapshot(), affinity().fingerprint(pickSession(session.getHeaders())), affinity().fingerprint(presentedKey(session).isEmpty()?"local-anonymous":presentedKey(session)), affinityEpoch);
+        } catch (RuntimeException | Error failed) {
+            gate.leave();
+            notifyRequestActivity();
+            throw failed;
+        }
+        boolean registered = false;
+        try {
+            registered = registerContext(request);
+            if (!registered) return errorResponse(503,"Gateway request capacity exhausted or stopping");
+        } finally {
+            if (!registered) {
+                try { finishContext(request); } finally { gate.leave(); notifyRequestActivity(); }
+            }
+        }
         request.ownerServer = this;
         REQUEST_CONTEXT.set(request);
         ACTIVE_SERVER.set(this);
         boolean heldDelivery=false;
         boolean handedOff = false;
+        final boolean imagePost = session.getMethod() == Method.POST && ("/v1/images/edits".equals(session.getUri())
+                || "/v1/images/generations".equals(session.getUri()));
+        final boolean imageSlot = imagePost && IMAGE_MEMORY_SLOTS.tryAcquire();
         try {
+            if (imagePost && !imageSlot) {
+                Response busy = errorResponse(503,"Image request capacity exhausted");
+                busy.closeConnection(true);
+                return busy;
+            }
             Response response;
             PatiencePolicy resilience;
             try { resilience=resiliencePolicy(); } catch(IllegalArgumentException invalid) { return errorResponse(503,"Invalid resilience settings"); }
@@ -6292,7 +6336,11 @@ public class GatewayServer extends NanoHTTPD {
             }
             final boolean observesHeldBusiness=heldDelivery;
             Response tracked = new fi.iki.elonen.AllInTrackedResponse(response, new Runnable() {
-                @Override public void run() { try { finishContext(request); } finally { gate.leave(); } }
+                @Override public void run() { try { finishContext(request); } finally {
+                    if (imageSlot) IMAGE_MEMORY_SLOTS.release();
+                    gate.leave();
+                    notifyRequestActivity();
+                } }
             },new fi.iki.elonen.AllInTrackedResponse.DeliveryObserver() {
                 public void headers() { request.headersWritten(); }
                 public void body() { if(!observesHeldBusiness) request.businessWritten(); }
@@ -6300,7 +6348,16 @@ public class GatewayServer extends NanoHTTPD {
             });
             handedOff = true;
             return tracked;
-        } finally { ACTIVE_SERVER.remove(); REQUEST_CONTEXT.remove(); PREPARED_BODY.remove(); BODY_ERROR.remove(); RESILIENCE_SCOPE.remove(); if (!handedOff) { finishContext(request); gate.leave(); } }
+        } finally {
+            ACTIVE_SERVER.remove(); REQUEST_CONTEXT.remove(); PREPARED_BODY.remove(); BODY_ERROR.remove(); RESILIENCE_SCOPE.remove();
+            if (!handedOff) {
+                try { finishContext(request); } finally {
+                    if (imageSlot) IMAGE_MEMORY_SLOTS.release();
+                    gate.leave();
+                    notifyRequestActivity();
+                }
+            }
+        }
     }
 
     private static void warnOnResponsesProjection(JSONObject original) {
@@ -6652,7 +6709,7 @@ public class GatewayServer extends NanoHTTPD {
                 return jsonResponse(ret);
             }
 
-            // 2.4.1 权限与保活状态（供后台"权限管理"卡片展示）
+            // 2.4.1 权限与保活状态（供后台"权限管理"卡片及主动冻结升级弹窗展示）
             if ("/api/permissions".equals(uri)) {
                 JSONObject ret = new JSONObject();
                 ret.put("ok", true);
@@ -6667,14 +6724,43 @@ public class GatewayServer extends NanoHTTPD {
                 JSONObject svc = new JSONObject();
                 svc.put("running", GatewayService.isRunning());
                 svc.put("port", getListeningPort());
-                svc.put("health", GatewayService.healthStatus(context));
+                JSONObject health = GatewayService.healthStatus(context);
+                svc.put("health", health);
                 ret.put("service", svc);
-                ret.put("watchdog", buildWatchdogStatus());
+                JSONObject watchdog = buildWatchdogStatus();
+                ret.put("watchdog", watchdog);
                 // 非 root 保活的真实状态：闹钟排了没、上次自检什么时候、重启过几次
                 try {
                     ret.put("keepalive", KeepAliveScheduler.status(context));
                 } catch (Throwable ignored) {
                 }
+                JSONObject freeze = KeepAliveScheduler.freezeStatus(context);
+                ret.put("freeze", freeze);
+                try {
+                    ret.put("upgradePrompt", GatewayKeepAlivePolicy.evaluateUpgradePrompt(
+                            GatewayKeepAlivePolicy.snapshotFrom(perm, health, watchdog, freeze, System.currentTimeMillis())));
+                } catch (Throwable ignored) {
+                }
+                return jsonResponse(ret);
+            }
+
+            if ("/api/permissions/prompt-dismiss".equals(uri) && "POST".equalsIgnoreCase(method)) {
+                JSONObject req;
+                try {
+                    req = new JSONObject(rawBody == null || rawBody.isEmpty() ? "{}" : rawBody);
+                } catch (Exception e) {
+                    return errorResponse(400, "请求体不是合法 JSON");
+                }
+                JSONObject currentPrompt = GatewayKeepAlivePolicy.evaluateUpgradePrompt(
+                        GatewayKeepAlivePolicy.snapshotFrom(PermissionCenter.status(context), GatewayService.healthStatus(context),
+                                buildWatchdogStatus(), KeepAliveScheduler.freezeStatus(context), System.currentTimeMillis()));
+                int totalIncidents = Math.max(0, Math.min(currentPrompt.optInt("totalIncidents"), req.optInt("totalIncidents", 0)));
+                if (!KeepAliveScheduler.dismissUpgradePrompt(context, totalIncidents))
+                    return errorResponse(500,"无法保存保活提醒设置");
+                boolean ok = true;
+                JSONObject ret = new JSONObject();
+                ret.put("ok", ok);
+                ret.put("freeze", KeepAliveScheduler.freezeStatus(context));
                 return jsonResponse(ret);
             }
 
@@ -7113,6 +7199,7 @@ public class GatewayServer extends NanoHTTPD {
                     newConf.remove("providerStateTokens");
                     newConf.remove("miniMaxMediaModels");
                     newConf.remove("codexImageModels");
+                    newConf.remove("workBuddyImageModels");
                     newConf.remove("codexIndependentKeyCount");
                     if(configJson.has("checkin")) newConf.put("checkin",new JSONObject(configJson.getJSONObject("checkin").toString())); else newConf.remove("checkin");
                     if(configJson.has("affinity")) newConf.put("affinity",configJson.opt("affinity")); else newConf.remove("affinity");
@@ -7171,6 +7258,9 @@ public class GatewayServer extends NanoHTTPD {
                         snapshot.put("miniMaxMediaModels", miniMaxMediaModels);
                         JSONObject codexImage = GatewayAccessCatalog.codexImage(configJson, System.currentTimeMillis(), true);
                         snapshot.put("codexImageModels", codexImage == null ? new JSONArray() : new JSONArray().put(codexImage));
+                        JSONArray wbImageModels = new JSONArray();
+                        for (JSONObject media : WorkBuddyImages.catalogEntries(configJson, System.currentTimeMillis(), true)) wbImageModels.put(media);
+                        snapshot.put("workBuddyImageModels", wbImageModels);
                         JSONObject codex = findProviderById(providers, "codex");
                         if (codex != null) snapshot.put("codexIndependentKeyCount", AccountPoolPolicy.routingAccounts(codex).stream()
                                 .filter(account -> "legacy-key".equals(account.optString("source"))).count());
@@ -7220,6 +7310,10 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     if (GatewayAccessCatalog.codexImage(configJson, System.currentTimeMillis(), false) != null)
                         known.add(CodexImages.REF);
+                    for (JSONObject wbImg : WorkBuddyImages.catalogEntries(configJson, System.currentTimeMillis(), false)) {
+                        String wbRef = wbImg.optString("id", "");
+                        if (!wbRef.isEmpty()) known.add(wbRef);
+                    }
                     JSONArray gs = configJson.optJSONArray("groups");
                     for (int i = 0; gs != null && i < gs.length(); i++) {
                         JSONObject g = gs.optJSONObject(i);
@@ -7263,19 +7357,33 @@ public class GatewayServer extends NanoHTTPD {
                     JSONObject p = ps.optJSONObject(i);
                     if (p == null) continue;
                     JSONArray ms = p.optJSONArray("models");
-                    boolean codexProvider = CodexImages.PROVIDER.equals(p.optString("id"));
+                    String pid = p.optString("id", "");
+                    boolean codexProvider = CodexImages.PROVIDER.equals(pid);
                     boolean showCodexImage = codexProvider && CodexImages.pick(p, System.currentTimeMillis()) != null;
-                    if ((ms == null || ms.length() == 0) && !showCodexImage) continue;
+                    java.util.List<String> wbImageBareIds = new java.util.ArrayList<>();
+                    if (WorkBuddyImages.isProvider(pid)) {
+                        for (JSONObject wbImg : WorkBuddyImages.catalogEntries(configJson, System.currentTimeMillis(), false)) {
+                            if (pid.equals(wbImg.optString("provider"))) {
+                                String full = wbImg.optString("id", "");
+                                String bare = full.startsWith(pid + "/") ? full.substring(pid.length() + 1) : full;
+                                if (!bare.isEmpty() && !wbImageBareIds.contains(bare)) wbImageBareIds.add(bare);
+                            }
+                        }
+                    }
+                    if ((ms == null || ms.length() == 0) && !showCodexImage && wbImageBareIds.isEmpty()) continue;
                     JSONObject one = new JSONObject();
-                    one.put("id", p.optString("id", ""));
-                    one.put("name", p.optString("name", p.optString("id", "")));
+                    one.put("id", pid);
+                    one.put("name", p.optString("name", pid));
                     one.put("live", providerHasCredential(p));
                     JSONArray list = new JSONArray();
                     for (int j = 0; ms != null && j < ms.length(); j++) {
                         String model = ms.optString(j, "");
-                        if (!codexProvider || !CodexImages.matches(model)) list.put(model);
+                        if (codexProvider && CodexImages.matches(model)) continue;
+                        if (WorkBuddyImages.isProvider(pid) && (WorkBuddyImages.isKnownImageModel(model) || WorkBuddyImages.hasImageMetadata(p, model))) continue;
+                        list.put(model);
                     }
                     if (showCodexImage) list.put(CodexImages.MODEL);
+                    for (String wbBare : wbImageBareIds) list.put(wbBare);
                     one.put("models", list);
                     provs.put(one);
                 }
@@ -7477,6 +7585,16 @@ public class GatewayServer extends NanoHTTPD {
                 ret.put("ok", true);
                 ret.put("triggeredAt", System.currentTimeMillis());
                 ret.put("hint", "自检广播已发出，1~2 秒后刷新看 lastCheckAt 与 lastAlive");
+                return jsonResponse(ret);
+            }
+
+            if ("/api/keepalive/repair".equals(uri) && "POST".equalsIgnoreCase(method)) {
+                if (!GatewayService.isGatewayEnabled(context)) return errorResponse(409, "Gateway is disabled");
+                if (!GatewayService.forceRecover(context)) return errorResponse(503, "Gateway repair could not be queued");
+                JSONObject ret = new JSONObject();
+                ret.put("ok", true);
+                ret.put("triggeredAt", System.currentTimeMillis());
+                ret.put("health", GatewayService.healthStatus(context));
                 return jsonResponse(ret);
             }
 
@@ -9297,8 +9415,8 @@ public class GatewayServer extends NanoHTTPD {
                         String model = key.next();
                         modelMeta.put(model, zcodeMeta.opt(model));
                     }
-                } else if ("workbuddy".equals(provId)) {
-                    fetched = fetchOfficialModels(token, modelMeta);
+                } else if ("workbuddy".equals(provId) || "workbuddy-ai".equals(provId)) {
+                    fetched = fetchOfficialModels(provId, token, null, modelMeta);
                 } else if (isStandardProvider(provId)) {
                     fetched = fetchStandardModels(provId, prov.optString("baseUrl", ""), token, modelMeta);
                 } else {
@@ -9626,6 +9744,7 @@ public class GatewayServer extends NanoHTTPD {
                             for (int j = 0; j < models.length(); j++) {
                                 String mName = models.getString(j);
                                 if (CodexImages.PROVIDER.equals(pid) && CodexImages.matches(mName)) continue;
+                                if (WorkBuddyImages.isProvider(pid) && (WorkBuddyImages.isKnownImageModel(mName) || WorkBuddyImages.hasImageMetadata(p, mName))) continue;
                                 if (loomyAvailable != null) {
                                     JSONArray available=loomyAvailable; boolean found=false;
                                     for (int k=0; available!=null && k<available.length(); k++)
@@ -9657,6 +9776,10 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 JSONObject codexImage = GatewayAccessCatalog.codexImage(configJson, System.currentTimeMillis(), true);
                 if (codexImage != null) arr.put(codexImage.put("object", "model").put("owned_by", CodexImages.PROVIDER));
+                for (JSONObject wbImage : WorkBuddyImages.catalogEntries(configJson, System.currentTimeMillis(), true)) {
+                    wbImage.put("object", "model").put("owned_by", wbImage.optString("provider", WorkBuddyImages.CN_PROVIDER));
+                    arr.put(wbImage);
+                }
                 res.put("data", arr);
                 if (!listAll) {
                     res.put("total_available", arr.length());
@@ -9670,19 +9793,37 @@ public class GatewayServer extends NanoHTTPD {
                 return jsonResponse(res);
             }
 
-            // 9b. Loomy 绘图：Magpie 的 drawImages 把绘图请求交给同一网关的 /images/generations。
-            // 治理与其它模型路由一致：隐私开关、模型与账号可用性、取消、出站节流都在下面复用现成实现。
+            // 9b. 图像 / 视频媒体入口：WorkBuddy / Codex / MiniMax / Loomy 统一按模型或协议分发
+            if ("/v1/images/edits".equals(uri)) {
+                if (!"POST".equals(method)) return errorResponse(405, "POST required");
+                String ct = session.getHeaders().get("content-type");
+                String peekModel = WorkBuddyImages.peekEditModel(rawBody, ct);
+                if (WorkBuddyImages.matchesRequestModel(configJson, peekModel)) {
+                    try {
+                        return workBuddyImageResponse(method, true, WorkBuddyImages.parseRequest(rawBody, ct, true));
+                    } catch (WorkBuddyImages.Failure bad) {
+                        return errorResponse(bad.status, bad.getMessage());
+                    }
+                }
+                return miniMaxMediaResponse(session, rawBody);
+            }
             if (GatewayAccessPolicy.miniMaxMedia(uri)) return miniMaxMediaResponse(session, rawBody);
             if ("/v1/images/generations".equals(uri)) {
+                if (!"POST".equals(method)) return errorResponse(405, "POST required");
                 if (MiniMaxMediaInput.multipart(session.getHeaders().get("content-type"))) return miniMaxMediaResponse(session, rawBody);
                 try {
+                    new BoundedStrictJson(rawBody).run();
                     JSONObject image = new JSONObject(rawBody);
                     String model = image.optString("model").trim();
                     if (CodexImages.matches(model) || model.startsWith(CodexImages.PROVIDER + "/"))
                         return codexImageResponse(method, image);
+                    if (WorkBuddyImages.matchesRequestModel(configJson, model))
+                        return workBuddyImageResponse(method, false, image);
                     if (MiniMaxMedia.IMAGE.equals(MiniMaxMedia.rawModel(model)) || model.startsWith("minimax-code/"))
                         return miniMaxMediaResponse(session, rawBody);
-                } catch (com.gaeul.allin.json.JSONException invalid) { }
+                } catch (com.gaeul.allin.json.JSONException | IllegalArgumentException invalid) {
+                    return errorResponse(400,"Invalid image request JSON");
+                }
                 return loomyImageResponse(method, rawBody);
             }
 
@@ -9929,7 +10070,7 @@ public class GatewayServer extends NanoHTTPD {
                 // 用第一个候选直到它答不出来，再换下一个；
                 // 且只在「还没有把任何回复字节写给客户端」之前换，
                 // 所以客户端永远不会拿到半段 A、半段 B 的回复。
-                beginAccountConversation(requestedModel, payload);
+                beginAccountConversation(requestedModel, payload, session.getHeaders());
                 GATEWAY_EVENT_STAGE.set("routing");
                 List<RouteTarget> candidates = resolveCandidates(requestedModel);
                 if (candidates.isEmpty()) {
@@ -10498,10 +10639,6 @@ public class GatewayServer extends NanoHTTPD {
                         .put("error","官方身份已确认，但未能保存账号；可重试本次保存"));
             }
             flow.token=null;flow.account=null;
-            // A slow, unavailable or incomplete model catalog is not an authorization failure.
-            // Publish the already committed account independently of catalog transport.
-            try { scheduleWorkBuddyLoginCatalog(flow.provider,flow.savedId,storedAccess(account)); }
-            catch(RuntimeException unavailable) { /* The committed account still returns success. */ }
             return workBuddyLoginSaved(flow.savedId,account);
         }
     }
@@ -10512,6 +10649,8 @@ public class GatewayServer extends NanoHTTPD {
     private java.util.concurrent.ThreadPoolExecutor workBuddyCatalogWorker;
     private synchronized void scheduleWorkBuddyLoginCatalog(String provider,String id,String access) {
         if(stopping || backupRetired)return;
+        JSONObject target = getProviderById(provider);
+        if (target == null || !target.optBoolean("enabled", true)) return;
         JSONObject current=storedTokenAccount(configJson,provider,"id:"+id);
         if(current==null || !access.equals(storedAccess(current)))return;
         JSONObject snapshot=new JSONObject(current.toString());
@@ -10528,18 +10667,15 @@ public class GatewayServer extends NanoHTTPD {
             synchronized(this) {
                 if(stopping || backupRetired || !jsonEquivalent(storedTokenAccount(configJson,provider,"id:"+id),snapshot))return;
             }
-            JSONObject meta=new JSONObject();
-            List<String> found=fetchOfficialModels(provider,storedAccess(snapshot),snapshot,meta);
-            if(found.isEmpty())return;
-            JSONArray models=new JSONArray();for(String model:found)models.put(model);
-            stampCatalog(meta);normalizeCatalog(provider,meta);
+            JSONObject catalog = fetchWorkBuddyAccountCatalog(provider, snapshot);
             synchronized(this) {
                 if(stopping || backupRetired || !jsonEquivalent(storedTokenAccount(configJson,provider,"id:"+id),snapshot))return;
-                JSONObject staged=new JSONObject(configJson.toString());
-                JSONObject dest=storedTokenAccount(staged,provider,"id:"+id);
-                if(dest==null)return;
-                dest.put("models",models).put("modelMeta",meta);
-                GatewayAccessCatalog.preserveAccountScope(configJson,staged);
+                JSONObject staged = new JSONObject(configJson.toString());
+                JSONObject target = findProviderById(staged.optJSONArray("providers"), provider);
+                if (target == null || !target.optBoolean("enabled", true)) return;
+                JSONObject dest = storedTokenAccount(staged, provider, "id:"+id);
+                applyWorkBuddyAccountCatalog(dest, catalog);
+                publishWorkBuddyCatalog(target);
                 persistConfigStrict(staged);
             }
         } catch(Exception ignored) { /* Account is already durable; a failed catalog never rolls it back. */ }
@@ -10585,6 +10721,11 @@ public class GatewayServer extends NanoHTTPD {
         invalidateBillingDisplayName(provider, savedId);
         String refresh=saved.optString("refresh","");
         if(!refresh.isEmpty())try{resolveRefreshFence(provider,refresh);}catch(Exception ignored){}
+        // A slow or unavailable catalog does not change the committed account receipt.
+        if ("oauth".equals(incoming.optString("type"))) {
+            try { scheduleWorkBuddyLoginCatalog(provider, savedId, storedAccess(saved)); }
+            catch (RuntimeException unavailable) { /* Manual sync remains available. */ }
+        }
         return savedId;
     }
 
@@ -12201,6 +12342,7 @@ public class GatewayServer extends NanoHTTPD {
         if (entry != null) {
             if (logical == null) r.requestId = entry.requestId;
             r.callObservation = new CallEvidence.Builder(entry, prov, account);
+            if(account!=null && routingRequest!=null) r.callObservation.routing(routingRequest.accountRouteReason);
         }
         GATEWAY_EVENT_LEDGERED.set(Boolean.TRUE);
         r.prov = prov == null ? "" : prov;
@@ -13251,7 +13393,7 @@ public class GatewayServer extends NanoHTTPD {
         return lease;
     }
     /** Acquire before rotation or refresh, so concurrent first turns share a successful answerer. */
-    private void beginAccountConversation(String model, JSONObject payload) throws IOException,InterruptedException {
+    private void beginAccountConversation(String model, JSONObject payload, Map<String,String> headers) throws IOException,InterruptedException {
         RequestContext request=REQUEST_CONTEXT.get();
         if(request==null || isManualGroup(model) || request.affinityEpoch!=affinityEpoch) return;
         boolean accounts=false;
@@ -13265,11 +13407,9 @@ public class GatewayServer extends NanoHTTPD {
             }
         } else accounts=hasConversationAccounts(providerIdOf(model));
         if(!accounts) return;
-        String identity=request.explicitSession;
-        if(identity.isEmpty()) {
-            JSONObject original=RESP_REQUEST.get()!=null?RESP_REQUEST.get():NATIVE_REQUEST.get();
-            identity=affinity().fingerprint(ConversationSession.body(original==null?payload:original));
-        }
+        JSONObject original=RESP_REQUEST.get()!=null?RESP_REQUEST.get():NATIVE_REQUEST.get();
+        String explicit=ConversationSession.identity(headers,original==null?payload:original);
+        String identity=explicit.isEmpty()?"":affinity().fingerprintBytes(explicit.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         if(identity.isEmpty()) {
             String scope=request.authScope+":"+request.affinityEpoch+":"+request.protocol+":"+model;
             request.conversationHistory=historyAffinity().start(payload.optJSONArray("messages"),scope);
@@ -13284,16 +13424,32 @@ public class GatewayServer extends NanoHTTPD {
             if(linked.matchedPending && request.conversationLease.state!=SessionAffinity.State.BOUND){request.conversationLease.close();throw new IOException("Previous conversation reply did not complete; account replay refused");}
         }
     }
-    private static boolean confirmedAccountRefusal(int status,String body) {
-        if(status!=401 && status!=402 && status!=429)return false;
+    private static boolean workBuddyPoolAccount(RouteTarget target) {
+        return target.account != null && WorkBuddyImages.isProvider(target.providerId);
+    }
+
+    private static boolean confirmedWorkBuddyAccountRefusal(RouteTarget target, RequestContext request, int status, String body) {
+        if (!workBuddyPoolAccount(target) || request == null || !request.mayContinueAfterRejection()
+                || (status != 401 && status != 402 && status != 429)
+                || body == null || body.length() > 65536) return false;
         try {
-            JSONObject root=new JSONObject(body),error=root.optJSONObject("error");
-            if(error==null || body.contains("unavailable or truncated"))return false;
-            if(status==401)return true;
-            String code=error.optString("code",root.optString("code","")),type=error.optString("type","");
-            return java.util.Arrays.asList("rate_limit_error","rate_limit","rate_limit_exceeded","quota_exceeded","insufficient_quota","credits_exhausted","14018").contains(code)
-                    || java.util.Arrays.asList("rate_limit_error","rate_limit","rate_limit_exceeded","quota_exceeded","insufficient_quota","credits_exhausted").contains(type);
-        } catch(Exception malformed){return false;}
+            new BoundedStrictJson(body).run();
+            JSONObject root = new JSONObject(body);
+            JSONObject error = root.optJSONObject("error");
+            if (status == 401) return request.accountConversation && error != null;
+            String code = error == null ? root.optString("code", "") : error.optString("code", root.optString("code", ""));
+            String type = error == null ? root.optString("type", "") : error.optString("type", "");
+            return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type);
+        } catch (RuntimeException malformed) { return false; }
+    }
+
+    private static boolean workBuddyRateOrQuotaCode(String code) {
+        switch (code) {
+            case "rate_limit": case "rate_limit_error": case "rate_limit_exceeded": case "requests_rate_limited":
+            case "quota_exceeded": case "insufficient_quota": case "credits_exhausted":
+                return true;
+            default: return false;
+        }
     }
     private static boolean accountSwitchAllowed(Attempt attempt) {
         if(attempt==null || attempt.executionUnknown || attempt.protocolFailure || attempt.stopFallback)return false;
@@ -14051,6 +14207,7 @@ public class GatewayServer extends NanoHTTPD {
         RouteTarget earliestWorkBuddyTarget = null;
         boolean cooled = false, exhausted = false, success = false;
         SessionAffinity.Key affinityKey=null; SessionAffinity.Lease affinityLease=null;
+        boolean hadAccountBinding=request!=null && request.conversationLease!=null && request.conversationLease.state==SessionAffinity.State.BOUND;
         SessionAffinity.Target preferred=null; boolean affinityTransferred=false;
         if(request!=null && request.accountConversation && request.conversationLease!=null) {
             affinityKey=request.conversationKey;affinityLease=request.conversationLease;
@@ -14087,7 +14244,7 @@ public class GatewayServer extends NanoHTTPD {
                 for (java.util.Iterator<RouteTarget> it = remaining.iterator(); it.hasNext();) {
                     RouteTarget candidate = it.next();
                     if(candidate.account!=null && !AccountGenerations.enabled(candidate.account)) {it.remove();continue;}
-                    if(request!=null && request.accountConversation && candidate.account!=null) {
+                    if(candidate.account!=null && (workBuddyPoolAccount(candidate) || (request!=null && request.accountConversation))) {
                         long wait=accountRefusalWait(candidate);
                         if(wait>0) {cooled=true;earliest=Math.min(earliest,quotaCheckAt+wait);it.remove();continue;}
                     }
@@ -14237,6 +14394,11 @@ public class GatewayServer extends NanoHTTPD {
                     logical.attempts = budget.attempts();
                     try {
                         if(request!=null) request.affinitySemantic=new java.util.concurrent.atomic.AtomicBoolean();
+                        if(request!=null && request.accountConversation && target.account!=null) {
+                            if(boundAccount) request.accountRouteReason="bound";
+                            else if(logical.attempts>1 || hadAccountBinding) request.accountRouteReason="fallback";
+                            else request.accountRouteReason="allocate";
+                        }
                         last = forwardAttempt(target, payload, stream, requestedModel, mask, guardCfg, guardResult);
                     } catch (RuntimeException | Error failure) {
                         if (attemptLease != null) attemptLease.cancel();
@@ -14263,7 +14425,8 @@ public class GatewayServer extends NanoHTTPD {
                         }
                     }
                     if(!last.ok)last.response=visibleCooldown(last,target,guardResult);
-                    if(!last.ok && request!=null && request.accountConversation)rememberAccountRefusal(target,last);
+                    if(!last.ok && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
+                        rememberAccountRefusal(target,last);
                     if (last.ok) {
                         success = true;
                         if(request!=null && last.affinitySemanticComplete) request.affinitySemantic.set(true);
@@ -14291,7 +14454,7 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     terminalStatus = last.status > 0 ? last.status : 502;
                     terminalError = last.body == null ? "upstream failed" : last.body;
-                    if (!enabled || (last.localRejection && !last.zcodePlanDenied && !(request!=null && request.accountConversation && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
+                    if (!enabled || (last.localRejection && !last.zcodePlanDenied && !((workBuddyPoolAccount(target) || (request!=null && request.accountConversation)) && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
                     if(last.safeZcodeRejection) break;
                     if("raccoon".equals(target.providerId) && last.sent) {
                         if(last.status<=0 || last.failure!=null && last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION)
@@ -14564,6 +14727,397 @@ public class GatewayServer extends NanoHTTPD {
         } catch (Exception failure) {
             return errorResponse(request.isCancelled() ? 503 : 502, "Codex drawing request failed");
         }
+    }
+
+    private Response workBuddyImageResponse(String method, boolean edit, JSONObject input) {
+        if (!"POST".equals(method)) return errorResponse(405, "POST required");
+        final WorkBuddyImages.Resolution route;
+        try {
+            route = WorkBuddyImages.resolve(configJson, input.optString("model", ""));
+        } catch (WorkBuddyImages.Failure bad) {
+            return errorResponse(bad.status, bad.getMessage());
+        }
+        LogicalRequest logical = new LogicalRequest();
+        LOGICAL.set(logical);
+        try {
+            Response response = forwardWorkBuddyImage(edit, input, route, logical);
+            int status = response.getStatus().getRequestStatus();
+            if (status >= 400) {
+                RouteTarget target = new RouteTarget();
+                target.providerId = route.providerId;
+                target.upstreamModel = route.bareModel;
+                terminalMarker(logical, route.ref, target, status, LAST_ERROR_SUMMARY.get());
+                GATEWAY_EVENT_LEDGERED.set(Boolean.TRUE);
+            }
+            return response;
+        } finally {
+            LOGICAL.remove();
+        }
+    }
+
+    private Response forwardWorkBuddyImage(boolean edit, JSONObject input, WorkBuddyImages.Resolution res,
+                                           LogicalRequest logical) {
+        JSONObject snapshot = configJson;
+        if (!MiniMaxMediaInput.modelExposed(snapshot.optJSONObject("exposed"), res.ref)) {
+            return errorResponse(403, "WorkBuddy image model is not exposed: " + res.ref);
+        }
+        JSONObject provider = findProviderById(snapshot.optJSONArray("providers"), res.providerId);
+        if (provider == null || !provider.optBoolean("enabled", true)) {
+            return errorResponse(403, res.providerId + " provider unavailable");
+        }
+        List<JSONObject> candidates = WorkBuddyImages.pickAccounts(provider, res.bareModel, System.currentTimeMillis());
+        if (candidates.isEmpty()) {
+            return errorResponse(401, "WorkBuddy image generation requires an active sign-in or API key");
+        }
+        RequestContext request = REQUEST_CONTEXT.get();
+        if (request == null) return errorResponse(503, "Image request context unavailable");
+
+        PrivacyMasker.Session mask = new PrivacyMasker.Session();
+        PrivacyMasker.Config privacy = PrivacyMasker.Config.fromJson(snapshot.optJSONObject("privacy"));
+        final JSONObject outbound;
+        try {
+            Object rawPrompt = input.opt("prompt");
+            if (!(rawPrompt instanceof String)) return errorResponse(400, "Image prompt is required");
+            String maskedPrompt = PrivacyMasker.maskText((String) rawPrompt, mask, privacy);
+            outbound = WorkBuddyImages.buildUpstreamBody(input, res.bareModel, maskedPrompt, edit);
+        } catch (PrivacyMasker.PrivacyException tooLarge) {
+            return errorResponse(400, "Image prompt exceeds the privacy placeholder budget");
+        } catch (WorkBuddyImages.Failure bad) {
+            return errorResponse(bad.status, bad.getMessage());
+        }
+        recordPrivacyMask(mask.interceptedCount, privacy.enabled, true);
+
+        final boolean wantsB64 = "b64_json".equalsIgnoreCase(input.optString("response_format", "").trim());
+        final String targetUrl = WorkBuddyImages.origin(res.providerId)
+                + (edit ? WorkBuddyImages.EDITS_PATH : WorkBuddyImages.GENERATIONS_PATH);
+        final byte[] payloadBytes = outbound.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        int lastStatus = 502;
+        String lastError = "WorkBuddy image request failed";
+        String retryAfter = null;
+        long earliestCooldownMs = Long.MAX_VALUE;
+        boolean attempted = false;
+        JSONObject fallback = failoverJson();
+        boolean fallbackEnabled = fallback.optBoolean("enabled", true);
+        int maxAttempts = fallbackEnabled ? Math.max(1, Math.min(64, fallback.optInt("maxAttempts", 8))) : 1;
+
+        for (JSONObject account : candidates) {
+            if (logical.attempts >= maxAttempts) break;
+            RouteTarget target = new RouteTarget();
+            target.providerId = res.providerId;
+            target.baseUrl = targetUrl;
+            target.upstreamModel = res.bareModel;
+            target.protocol = "openai";
+            target.account = account;
+            target.apiKey = storedAccess(account);
+            long cooldownMs = rateRestRemaining(target);
+            if (cooldownMs > 0L) { earliestCooldownMs = Math.min(earliestCooldownMs, cooldownMs); continue; }
+            attempted = true;
+            if ("oauth".equals(account.optString("type"))) {
+                try {
+                    target.account = ensureStoredToken(res.providerId, account, null);
+                    target.apiKey = storedAccess(target.account);
+                    if (target.apiKey.isEmpty()) throw new IOException("WorkBuddy account unavailable");
+                } catch (Exception refreshFailed) {
+                    WorkBuddyFailure.record(U_ROW.get(), WorkBuddyFailure.Phase.ACCOUNT_REFRESH, WorkBuddyFailure.classify(refreshFailed));
+                    lastStatus = refreshFailed instanceof RefreshBlocked ? 401 : 503;
+                    lastError = "WorkBuddy 账号续期失败，请检查账号状态或重新授权";
+                    if (!fallbackEnabled) break;
+                    continue;
+                }
+            }
+            if (target.apiKey.isEmpty()) continue;
+
+            boolean renewed = false;
+            boolean tryNextAccount = false;
+            while (true) {
+                tryNextAccount = false;
+                OutboundLimiter.Ticket ticket = null;
+                HttpURLConnection conn = null;
+                boolean dispatched = false;
+                int attemptStatus = 502;
+                beginUsage(res.providerId, res.ref, res.bareModel, target.account);
+                UsageLedger.Row row = U_ROW.get();
+                row.ep = edit ? "/v1/images/edits" : "/v1/images/generations";
+                row.terminal = false;
+                attachRowSecrets(row, target, null);
+                try {
+                    ticket = admitOutbound(target, request);
+                    request.check();
+                    conn = openVendorConnection(targetUrl);
+                    request.attach(conn);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout((int) Math.max(1, Math.min(30000, request.remainingMillis())));
+                    conn.setReadTimeout((int) Math.max(1, Math.min(180000, request.remainingMillis())));
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setFixedLengthStreamingMode(payloadBytes.length);
+                    markWorkBuddyImageSent(res, target, targetUrl, conn, request, ticket);
+                    dispatched = true;
+                    row.attempt = ++logical.attempts;
+                    row.tries = logical.attempts;
+                    row.outboundAt = System.currentTimeMillis();
+                    RequestDiagnostics.handoff(row);
+                    recordCallDispatched(row, res.bareModel, 1);
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(payloadBytes);
+                    }
+                    int status = conn.getResponseCode();
+                    if (status >= 400 && status <= 599) attemptStatus = status;
+                    recordCallReply(row, status, conn.getHeaderField("Retry-After"), null);
+
+                    if (status < 200 || status >= 300) {
+                        Attempt refusal = new Attempt();
+                        WorkBuddyError error = readWorkBuddyError(conn, target, refusal);
+                        retryAfter = refusal.retryAfter;
+                        boolean confirmed = confirmedWorkBuddyImageRefusal(status, error);
+                        if (confirmed && (status == 429 || status == 402)) {
+                            long now = System.currentTimeMillis();
+                            rateRest(target, CommercialKeyPool.retryAfterDeadline(retryAfter, now, REST_QUOTA_MS) - now);
+                        }
+                        lastStatus = status >= 400 && status <= 599 ? status : 502;
+                        lastError = "WorkBuddy image upstream HTTP " + status;
+                        tryNextAccount = confirmed && logical.attempts < maxAttempts && request.mayContinueAfterRejection();
+                        // Fixed-length HttpURLConnection may withhold a 401 body. A Bearer invalid_token
+                        // challenge can authorize same-account renewal, but cannot open cross-account fallback.
+                        String challenge = conn.getHeaderField("WWW-Authenticate");
+                        boolean knownTokenRefusal = !error.complete && challenge != null && challenge.length() <= 512
+                                && challenge.matches("(?i)^Bearer[ \\t]+(?:[^,]+,[ \\t]*)*error[ \\t]*=[ \\t]*\"invalid_token\"(?:[ \\t]*,.*)?$");
+                        boolean canRenew = logical.attempts < maxAttempts && request.mayContinueAfterRejection()
+                                && (confirmed || knownTokenRefusal);
+                        if (canRenew && status == 401 && !renewed && "oauth".equals(target.account.optString("type"))
+                                && !target.account.optString("refresh", "").trim().isEmpty()) {
+                            try {
+                                JSONObject refreshed = ensureStoredToken(res.providerId, target.account, target.apiKey);
+                                String nextKey = storedAccess(refreshed);
+                                if (refreshed != null && !nextKey.isEmpty() && !nextKey.equals(target.apiKey)) {
+                                    renewed = true;
+                                    target.account = refreshed;
+                                    target.apiKey = nextKey;
+                                    continue;
+                                }
+                            } catch (Exception ignored) { }
+                        }
+                        break;
+                    }
+
+                    String body = BoundedResponse.readUtf8(conn.getInputStream(), WorkBuddyImages.MAX_RESPONSE_BYTES, request.remainingMillis());
+                    request.check();
+                    JSONObject unwrapped = WorkBuddyImages.unwrapResponse(body, status);
+                    absorbUsage(row, unwrapped.optJSONObject("usage"));
+                    if (wantsB64) {
+                        hydrateWorkBuddyB64Images(unwrapped, request);
+                    }
+                    WorkBuddyImages.restoreResponseText(unwrapped, mask);
+                    byte[] output = unwrapped.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    if (output.length > WorkBuddyImages.MAX_RESPONSE_BYTES)
+                        return errorResponse(502, "WorkBuddy image response exceeds output limit");
+                    Response response = newFixedLengthResponse(Status.OK, "application/json; charset=UTF-8",
+                            new ByteArrayInputStream(output), output.length);
+                    response.addHeader("Cache-Control", "no-store");
+                    response.addHeader("X-Magpie-Served-By", res.providerId);
+                    addCorsHeaders(response);
+                    attemptStatus = 200;
+                    row.terminal = true;
+                    return response;
+                } catch (OutboundRejected rejected) {
+                    attemptStatus = rejected.status;
+                    Response response = errorResponse(rejected.status, "WorkBuddy image outbound admission rejected");
+                    if (rejected.retryMillis > 0) response.addHeader("Retry-After", Long.toString((rejected.retryMillis + 999) / 1000));
+                    return response;
+                } catch (WorkBuddyImages.Failure upstreamRefusal) {
+                    lastStatus = upstreamRefusal.status;
+                    attemptStatus = lastStatus;
+                    lastError = "WorkBuddy image upstream response could not be verified";
+                    // A successful HTTP dispatch may already have created a billable image.
+                    break;
+                } catch (InterruptedException cancelled) {
+                    Thread.currentThread().interrupt();
+                    attemptStatus = 503;
+                    return errorResponse(503, "WorkBuddy image request cancelled");
+                } catch (Exception ioErr) {
+                    if (request.isCancelled()) { attemptStatus = 503; return errorResponse(503, "WorkBuddy image request cancelled"); }
+                    WorkBuddyFailure.record(U_ROW.get(), WorkBuddyFailure.Phase.READ_RESPONSE_BODY, WorkBuddyFailure.classify(ioErr));
+                    if (dispatched) {
+                        lastStatus = 502;
+                        lastError = "WorkBuddy image request failed after dispatch; result unknown";
+                        break;
+                    }
+                    lastStatus = 502;
+                    lastError = "WorkBuddy image connection failed before send";
+                    tryNextAccount = fallbackEnabled;
+                    break;
+                } finally {
+                    if (conn != null) {
+                        request.detach(conn);
+                        try { conn.disconnect(); } catch (Exception ignored) { }
+                    }
+                    if (ticket != null) try { ticket.close(); } catch (Exception ignored) { }
+                    finishImageAttempt(attemptStatus, dispatched);
+                }
+            }
+            if (!tryNextAccount) break;
+        }
+        if (!attempted && earliestCooldownMs != Long.MAX_VALUE) {
+            lastStatus = 429;
+            lastError = "WorkBuddy image accounts are cooling down";
+            retryAfter = Long.toString((earliestCooldownMs + 999L) / 1000L);
+        }
+        Response err = errorResponse(lastStatus, lastError);
+        if (lastStatus == 429 && retryAfter != null && retryAfter.matches("[0-9]{1,9}")) {
+            err.addHeader("Retry-After", retryAfter);
+        }
+        return err;
+    }
+
+    private synchronized void markWorkBuddyImageSent(WorkBuddyImages.Resolution route, RouteTarget target,
+            String url, HttpURLConnection connection, RequestContext request, OutboundLimiter.Ticket ticket) throws IOException {
+        request.check();
+        JSONObject config = configJson;
+        JSONObject provider = findProviderById(config.optJSONArray("providers"), route.providerId);
+        if (stopping || !MiniMaxMediaInput.modelExposed(config.optJSONObject("exposed"), route.ref)) {
+            throw new OutboundRejected(403, "WorkBuddy image model is unavailable", 0);
+        }
+        String accountId = target.account.optString("id", "");
+        JSONObject match = null;
+        for (JSONObject account : WorkBuddyImages.pickAccounts(provider, route.bareModel, System.currentTimeMillis())) {
+            String currentId = account.optString("id", "");
+            if (accountId.isEmpty() ? currentId.isEmpty() && jsonEquivalent(account, target.account)
+                    : accountId.equals(currentId)) {
+                if (match != null) throw new OutboundRejected(409, "WorkBuddy image account is ambiguous", 0);
+                match = account;
+            }
+        }
+        if (match == null || !target.apiKey.equals(storedAccess(match))) {
+            throw new OutboundRejected(409, "WorkBuddy image account changed while waiting", 0);
+        }
+        for (String field : new String[]{"type", "uid", "domain", "enterpriseId", "generation"}) {
+            if (!java.util.Objects.equals(match.opt(field), target.account.opt(field))) {
+                throw new OutboundRejected(409, "WorkBuddy image account identity changed while waiting", 0);
+            }
+        }
+        long cooldown = rateRestRemaining(target);
+        if (cooldown > 0) throw new OutboundRejected(429, "WorkBuddy image account is cooling down", cooldown);
+        Map<String, String> headers = WorkBuddyPolicy.imageHeaders(route.providerId, url, target.apiKey, match);
+        if (headers.isEmpty()) throw new OutboundRejected(400, "Invalid WorkBuddy image identity", 0);
+        for (Map.Entry<String, String> header : headers.entrySet()) {
+            connection.setRequestProperty(header.getKey(), header.getValue());
+        }
+        ticket.markSent();
+    }
+
+    private static boolean confirmedWorkBuddyImageRefusal(int status, WorkBuddyError reply) {
+        if (!reply.complete || (status != 401 && status != 402 && status != 403 && status != 429)) return false;
+        try {
+            new BoundedStrictJson(reply.body).run();
+            JSONObject root = new JSONObject(reply.body);
+            JSONObject error = root.optJSONObject("error");
+            if (root.has("data") || root.has("usage") || (error != null && error.has("usage"))) return false;
+            String code = root.optString("code", "");
+            String type = "";
+            if (error != null) {
+                code = error.optString("code", code);
+                type = error.optString("type", "");
+            }
+            String message = reply.raw.trim().toLowerCase(java.util.Locale.ROOT);
+            if (status == 402 || status == 429) {
+                return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type)
+                        || (status == 429 && "429".equals(code) && "rate limited".equals(message));
+            }
+            return "invalid_api_key".equals(code) || "invalid_token".equals(code)
+                    || "authentication_error".equals(type)
+                    || (status == 401 && "401".equals(code) && "expired".equals(message));
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+    }
+
+    private void finishImageAttempt(int status, boolean dispatched) {
+        try {
+            if (dispatched) {
+                UsageLedger.Row row = U_ROW.get();
+                Long start = U_START.get();
+                row.status = status;
+                row.ms = start == null ? 0 : System.currentTimeMillis() - start;
+                recordUsageRow(row);
+            }
+        } finally {
+            U_ROW.remove(); U_START.remove(); U_FIRST.remove(); U_LAST.remove(); U_DONE.remove();
+        }
+    }
+
+    private void hydrateWorkBuddyB64Images(JSONObject responseObj, RequestContext request) {
+        JSONArray data = responseObj == null ? null : responseObj.optJSONArray("data");
+        if (data == null) return;
+        int remaining = WorkBuddyImages.MAX_RESPONSE_BYTES - responseObj.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length - 64;
+        for (int i = 0; i < data.length() && remaining >= 4; i++) {
+            JSONObject item = data.optJSONObject(i);
+            if (item == null || !item.optString("b64_json", "").trim().isEmpty()) continue;
+            String url = item.optString("url", "").trim();
+            if (!WorkBuddyImages.isAllowedAssetUrl(url)) continue;
+            HttpURLConnection conn = null;
+            try {
+                if (request != null) request.check();
+                int limit = Math.min(WorkBuddyImages.MAX_MULTIPART_IMAGE_BYTES, (remaining / 4) * 3);
+                if (vendorConnectionFactory == null) {
+                    okhttp3.Call call = WorkBuddyImages.assetCall(url);
+                    call.timeout().timeout(Math.max(1, Math.min(30000, request.remainingMillis())), java.util.concurrent.TimeUnit.MILLISECONDS);
+                    Runnable cancel = call::cancel;
+                    request.onClose(cancel);
+                    try (okhttp3.Response reply = call.execute()) {
+                        okhttp3.ResponseBody body = reply.body();
+                        if (reply.code() == 200 && body != null && body.contentLength() <= limit
+                                && body.contentType() != null && "image".equals(body.contentType().type())) {
+                            byte[] bytes = readBoundedBytes(body.byteStream(), limit);
+                            if (bytes != null && bytes.length > 0) {
+                                String encoded = MediaBase64.standard(bytes);
+                                item.put("b64_json", encoded);
+                                item.remove("url");
+                                remaining -= encoded.length() + 32;
+                            }
+                        }
+                    } finally { request.removeCleanup(cancel); }
+                    continue;
+                }
+                conn = openVendorConnection(url);
+                if (request != null) request.attach(conn);
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout((int) Math.max(1, Math.min(30000, request == null ? 30000 : request.remainingMillis())));
+                if (conn.getResponseCode() == 200) {
+                    byte[] rawBytes = readBoundedBytes(conn.getInputStream(), limit);
+                    if (rawBytes != null && rawBytes.length > 0) {
+                        String encoded = MediaBase64.standard(rawBytes);
+                        item.put("b64_json", encoded);
+                        item.remove("url");
+                        remaining -= encoded.length() + 32;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Keep signed URL when asset download fails so the user never loses a generated image.
+            } finally {
+                if (conn != null) {
+                    if (request != null) request.detach(conn);
+                    try { conn.disconnect(); } catch (Exception ignored) { }
+                }
+            }
+        }
+    }
+
+    private static byte[] readBoundedBytes(InputStream in, int maxBytes) throws IOException {
+        if (in == null) return null;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream stream = in) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = stream.read(buf)) != -1) {
+                if (out.size() + n > maxBytes) throw new IOException("Asset exceeds size limit");
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
     }
 
     private Response miniMaxMediaResponse(IHTTPSession session, String rawBody) {
@@ -15536,7 +16090,7 @@ public class GatewayServer extends NanoHTTPD {
                         ? WorkBuddyNativeSignatureRecovery.withoutThinkingBlocks(bodyForSend) : null;
                 if(reduced==null) {
                     out.ok=false;
-                    out.stopFallback=!(request!=null && request.accountConversation && confirmedAccountRefusal(out.status,error));
+                    out.stopFallback=!confirmedWorkBuddyAccountRefusal(target,request,out.status,error);
                     out.body=safeUpstreamErrorJson(error,target);
                     String wbRetry = null;
                     if (errHeaders != null) {
@@ -16355,6 +16909,19 @@ public class GatewayServer extends NanoHTTPD {
             }
 
             if("workbuddy".equals(target.providerId) || "workbuddy-ai".equals(target.providerId)) {
+                if (WorkBuddyImages.isKnownVideoModel(target.upstreamModel)
+                        || WorkBuddyImages.isKnownImageModel(target.upstreamModel)
+                        || WorkBuddyImages.hasImageMetadata(getProviderById(target.providerId), target.upstreamModel)) {
+                    recordRowFailureMeta(U_ROW.get(), "request_preparation", "local_rejection", "unsupported_image_chat");
+                    out.localRejection = true;
+                    out.stopFallback = true;
+                    out.status = 400;
+                    out.body = WorkBuddyImages.isKnownVideoModel(target.upstreamModel)
+                            ? "WorkBuddy video models are not supported by this gateway"
+                            : "WorkBuddy image model must be called via /v1/images/generations or /v1/images/edits";
+                    out.response = errorResponse(400, out.body);
+                    return out;
+                }
                 try {
                     workbuddyChat=WorkBuddyChatGatewayAdapter.prepare(target.providerId,payload,
                             target.catalogMetadata,target.upstreamModel);
@@ -16368,7 +16935,7 @@ public class GatewayServer extends NanoHTTPD {
                     RequestContext context=REQUEST_CONTEXT.get();
                     if(context!=null && !context.authScope.isEmpty() && target.apiKey!=null && !target.apiKey.isEmpty()
                             && target.upstreamModel!=null && payload.optJSONArray("tools")!=null) {
-                        String session=context.explicitSession.isEmpty()?context.conversationSession:context.explicitSession;
+                        String session=context.conversationSession.isEmpty()?context.explicitSession:context.conversationSession;
                         if(!session.isEmpty()) {
                             SessionAffinity fingerprints=affinity();
                             String credential=fingerprints.fingerprintBytes(target.apiKey.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -16435,6 +17002,7 @@ public class GatewayServer extends NanoHTTPD {
             boolean okStatus;
             InputStream is;
             String preReadError = null;
+            boolean completeWorkBuddyRejection = false;
             RaccoonHttpResponse raccoonError=null;
             boolean workBuddySignInRenewed = false;
             while (true) {
@@ -16626,6 +17194,7 @@ public class GatewayServer extends NanoHTTPD {
             }
             WorkBuddyError error = readWorkBuddyError(conn, target, out);
             preReadError = error.safe;
+            completeWorkBuddyRejection = error.complete;
             // Only a complete, structured capacity rejection proves no inference ran.
             // All ambiguous responses and signature/enterprise 400 paths retain markSent's fence.
             if(error.complete && PatiencePolicy.rejection(target.providerId,statusCode,error.safe)) out.stopFallback=false;
@@ -16719,7 +17288,8 @@ public class GatewayServer extends NanoHTTPD {
                 out.body = errBody;
                 recordCallReply(U_ROW.get(), statusCode, out.retryAfter, errBody);
                 recordRowFailureMeta(U_ROW.get(), "await_response_headers", statusCode <= 0 ? "no_http_status" : "http_rejection");
-                if(isWorkBuddy && request!=null && request.accountConversation && confirmedAccountRefusal(statusCode,errBody))out.stopFallback=false;
+                if (isWorkBuddy && completeWorkBuddyRejection
+                        && confirmedWorkBuddyAccountRefusal(target, request, statusCode, errBody)) out.stopFallback = false;
                 Status st = Status.lookup(statusCode);
                 Response.IStatus responseStatus = st;
                 if (responseStatus == null) { final int c = statusCode; responseStatus = new Response.IStatus() { public int getRequestStatus() { return c; } public String getDescription() { return c + " Upstream Error"; } }; }
@@ -20414,6 +20984,54 @@ public class GatewayServer extends NanoHTTPD {
         return StandardModelCatalog.fetch(providerId, baseUrl, token, metaOut, this::openVendorConnection);
     }
 
+    private JSONObject fetchWorkBuddyAccountCatalog(String provider, JSONObject account) throws Exception {
+        JSONObject meta = new JSONObject(), imageMeta = new JSONObject();
+        List<String> images = new ArrayList<>();
+        List<String> models = fetchOfficialCatalog(provider, storedAccess(account), account, meta, images, imageMeta);
+        if (models.isEmpty() && images.isEmpty()) throw new IOException("Empty WorkBuddy catalog");
+        stampCatalog(imageMeta);
+        normalizeCatalog(provider, imageMeta);
+        for (java.util.Iterator<String> it = imageMeta.keys(); it.hasNext();) {
+            String id = it.next();
+            meta.put(id, imageMeta.get(id));
+        }
+        stampCatalog(meta);
+        normalizeCatalog(provider, meta);
+        return new JSONObject().put("models", new JSONArray(models)).put("imageModels", new JSONArray(images)).put("modelMeta", meta);
+    }
+
+    private static void applyWorkBuddyAccountCatalog(JSONObject account, JSONObject catalog) {
+        account.put("models", catalog.get("models"))
+                .put("imageModels", catalog.get("imageModels"))
+                .put("modelMeta", catalog.get("modelMeta"));
+    }
+
+    private static void publishWorkBuddyCatalog(JSONObject provider) {
+        java.util.LinkedHashSet<String> models = new java.util.LinkedHashSet<>();
+        java.util.LinkedHashSet<String> images = new java.util.LinkedHashSet<>();
+        JSONObject meta = new JSONObject();
+        for (JSONObject account : AccountPoolPolicy.routingAccounts(provider)) {
+            appendWorkBuddyCatalogIds(models, account.optJSONArray("models"));
+            appendWorkBuddyCatalogIds(images, account.optJSONArray("imageModels"));
+            JSONObject accountMeta = account.optJSONObject("modelMeta");
+            if (accountMeta == null) continue;
+            for (java.util.Iterator<String> it = accountMeta.keys(); it.hasNext();) {
+                String id = it.next();
+                if (!meta.has(id)) meta.put(id, accountMeta.get(id));
+            }
+        }
+        provider.put("models", new JSONArray(models)).put("imageModels", new JSONArray(images))
+                .put("modelMeta", meta).put("accessAccountCatalogScoped", true)
+                .put("accessCatalogPool", GatewayAccessCatalog.poolFingerprint(provider));
+    }
+
+    private static void appendWorkBuddyCatalogIds(Set<String> union, JSONArray ids) {
+        for (int i = 0; ids != null && i < ids.length(); i++) {
+            String id = ids.optString(i, "").trim();
+            if (!id.isEmpty()) union.add(id);
+        }
+    }
+
     private Response syncWorkBuddyCatalog(String providerId) {
         try {
             JSONObject snapshot;
@@ -20424,8 +21042,6 @@ public class GatewayServer extends NanoHTTPD {
             List<JSONObject> slots=AccountPoolPolicy.routingAccounts(snapshot);
             if(slots.isEmpty())return errorResponse(401,"请先登录账号或添加 API Key");
             Map<String,JSONObject> observed=new java.util.LinkedHashMap<>();
-            java.util.LinkedHashSet<String> union=new java.util.LinkedHashSet<>();
-            JSONObject unionMeta=new JSONObject();
             for(JSONObject account:slots) {
                 String id=account.optString("id","");
                 if(id.isEmpty()) {
@@ -20433,15 +21049,9 @@ public class GatewayServer extends NanoHTTPD {
                     for(int i=0;original!=null && i<original.length();i++)if(original.optJSONObject(i)==account)id="@legacy-account/"+i;
                 }
                 if(id.isEmpty() || observed.containsKey(id))throw new IOException("Ambiguous WorkBuddy account slots");
-                JSONObject meta=new JSONObject();
-                List<String> models=fetchOfficialModels(providerId,storedAccess(account),account,meta);
-                JSONArray list=new JSONArray();for(String model:models){list.put(model);union.add(model);}
-                stampCatalog(meta);normalizeCatalog(providerId,meta);
-                observed.put(id,new JSONObject().put("models",list).put("modelMeta",meta));
-                for(java.util.Iterator<String> names=meta.keys();names.hasNext();){String model=names.next();if(!unionMeta.has(model))unionMeta.put(model,meta.get(model));}
+                observed.put(id, fetchWorkBuddyAccountCatalog(providerId, account));
             }
-            if(union.isEmpty())throw new IOException("Empty WorkBuddy catalog");
-            JSONArray models=new JSONArray();for(String model:union)models.put(model);
+            JSONArray models, imageModels;
             synchronized(this) {
                 JSONObject live=getProviderById(providerId);
                 if(live==null || !jsonEquivalent(live,snapshot))return errorResponse(409,"账号在同步期间已变化，请重试");
@@ -20459,15 +21069,17 @@ public class GatewayServer extends NanoHTTPD {
                         destination=accounts==null?null:accounts.optJSONObject(index);
                         if(destination==null || !destination.optString("id","").isEmpty())throw new IOException("Legacy account changed");
                     }
-                    if(destination!=null)destination.put("models",item.getValue().get("models")).put("modelMeta",item.getValue().get("modelMeta"));
+                    if(destination!=null)applyWorkBuddyAccountCatalog(destination, item.getValue());
                     else legacy.put(item.getKey(),item.getValue());
                 }
-                target.put("legacyKeyCatalog",legacy).put("models",models).put("modelMeta",unionMeta).put("accessAccountCatalogScoped",true);
-                target.put("accessCatalogPool",GatewayAccessCatalog.poolFingerprint(target));
+                target.put("legacyKeyCatalog", legacy);
+                publishWorkBuddyCatalog(target);
+                models = target.getJSONArray("models");
+                imageModels = target.getJSONArray("imageModels");
                 if(!saveConfig(staged))return errorResponse(500,"WorkBuddy 模型目录未保存，原目录保持不变");
             }
-            return jsonResponse(new JSONObject().put("ok",true).put("provider",providerId).put("count",models.length()).put("models",models)
-                    .put("accounts",slots.size()).put("message","已按每个账号独立同步模型目录"));
+            return jsonResponse(new JSONObject().put("ok",true).put("provider",providerId).put("count",models.length() + imageModels.length()).put("models",models)
+                    .put("imageModels",imageModels).put("accounts",slots.size()).put("message","已按每个账号独立同步模型目录"));
         } catch(Exception failed) {return errorResponse(502,"WorkBuddy 账号或模型目录同步失败，原目录保持不变");}
     }
 
@@ -20492,6 +21104,10 @@ public class GatewayServer extends NanoHTTPD {
         return fetchOfficialModels("workbuddy",token,selected,metaOut);
     }
     private List<String> fetchOfficialModels(String provider,String token,JSONObject account,JSONObject metaOut) throws IOException {
+        return fetchOfficialCatalog(provider, token, account, metaOut, null, null);
+    }
+    private List<String> fetchOfficialCatalog(String provider,String token,JSONObject account,JSONObject metaOut,
+                                              List<String> imageModelsOut,JSONObject imageMetaOut) throws IOException {
         HttpURLConnection conn = null;
         try {
             String url=WorkBuddyAuth.origin(provider)+"/v3/config";
@@ -20520,8 +21136,16 @@ public class GatewayServer extends NanoHTTPD {
                     || (code instanceof String && "0".equals(code)))) throw new IOException();
             JSONObject data = res.optJSONObject("data");
             if (data == null) throw new IOException();
+            java.util.Set<String> excludedMediaIds = new java.util.HashSet<>();
+            UpstreamCatalog.workbuddyMedia(provider, data, imageModelsOut, imageMetaOut, excludedMediaIds);
             JSONObject officialMetadata = new JSONObject();
-            List<String> list = UpstreamCatalog.workbuddy(data,officialMetadata);
+            List<String> rawList = UpstreamCatalog.workbuddy(data,officialMetadata);
+            List<String> list = new ArrayList<>();
+            for (String m : rawList) {
+                if (!excludedMediaIds.contains(m) && !WorkBuddyImages.isKnownImageModel(m) && !WorkBuddyImages.isKnownVideoModel(m)) {
+                    list.add(m);
+                }
+            }
             java.util.Map<String, JSONObject> officialByModel = new java.util.HashMap<>();
             for(java.util.Iterator<String> it=officialMetadata.keys();it.hasNext();) {
                 String id=it.next();officialByModel.put(id,officialMetadata.optJSONObject(id));
@@ -22132,7 +22756,7 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private static final class WorkBuddyError {
-        String raw, safe;
+        String raw, safe, body;
         boolean complete;
     }
     private WorkBuddyError readWorkBuddyError(HttpURLConnection conn, RouteTarget target, Attempt out) {
@@ -22176,6 +22800,7 @@ public class GatewayServer extends NanoHTTPD {
             if(!(message instanceof String))message=json.opt("message");
             if(!(message instanceof String)&&json.opt("error") instanceof String)message=json.opt("error");
             result.raw=message instanceof String?(String)message:"";
+            result.body = body;
             result.safe = safeUpstreamErrorJson(body, target); result.complete = true;
         } catch (Exception ignored) { }
         return result;

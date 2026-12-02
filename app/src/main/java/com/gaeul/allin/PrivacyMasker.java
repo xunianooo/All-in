@@ -299,6 +299,29 @@ public class PrivacyMasker {
         return sb.toString();
     }
 
+    /** Restores generated placeholders without allocating a larger result than the caller permits. */
+    static String unmaskTextBounded(String input, Session session, int maxChars) {
+        if (input.length() > maxChars) throw new PrivacyException();
+        synchronized (session) {
+            if (session.placeholderToReal.isEmpty()) return input;
+            Matcher matcher = TOKEN.matcher(input);
+            if (!matcher.find()) return input;
+            StringBuilder output = new StringBuilder(input.length());
+            int copied = 0;
+            do {
+                String replacement = session.placeholderToReal.get(matcher.group());
+                int replacedChars = replacement == null ? matcher.end() - matcher.start() : replacement.length();
+                if ((long) output.length() + matcher.start() - copied + replacedChars > maxChars) throw new PrivacyException();
+                output.append(input, copied, matcher.start());
+                if (replacement == null) output.append(input, matcher.start(), matcher.end());
+                else output.append(replacement);
+                copied = matcher.end();
+            } while (matcher.find());
+            if ((long) output.length() + input.length() - copied > maxChars) throw new PrivacyException();
+            return output.append(input, copied, input.length()).toString();
+        }
+    }
+
     public static String unmaskText(String input, Session session) {
         if (input == null || session == null) return input;
         synchronized (session) {

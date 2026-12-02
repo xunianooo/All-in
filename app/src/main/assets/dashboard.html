@@ -1470,8 +1470,15 @@
     .hq-gtotal {font-size:12.8px; font-weight:720; color:var(--text); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none}
     .hq-rows {display:flex; flex-direction:column; gap:4px; min-width:0}
     .hq-row,.hq-single {display:flex; align-items:flex-start; justify-content:space-between; gap:10px; padding:5px 0; min-width:0}
-    .hq-single {padding:6px 0}
+    .hq-single {padding:6px 0; align-items:center}
+    .hq-single-main {display:flex; align-items:center; gap:10px; min-width:0; flex:1}
+    .hq-icon.provider-logo {width:28px; height:28px; flex:0 0 28px; border-radius:50%; overflow:hidden; background:#fff; color:#273a58; font-size:12px; box-shadow:0 0 0 1px rgba(15,25,45,.08),0 1px 2px rgba(15,25,45,.05)}
+    .hq-icon.provider-logo img {padding:3.5px; border-radius:50%; object-fit:contain}
+    .hq-icon.provider-logo-small {width:22px; height:22px; flex-basis:22px; border-radius:50%; font-size:10.5px}
+    .hq-icon.provider-logo-small img {padding:2.5px}
+    html[data-theme="dark"] .hq-icon.provider-logo {box-shadow:0 0 0 1px rgba(255,255,255,.12)}
     .hq-acc {font-size:12.2px; color:var(--text-muted); font-weight:550; line-height:1.45; overflow-wrap:anywhere; word-break:break-word; min-width:0}
+    .hq-group > .hq-acc {padding-left:29px}
     .hq-single-left {min-width:0; display:flex; flex-direction:column; gap:2px}
     .hq-single-p {font-size:12.8px; font-weight:680; color:var(--text); overflow-wrap:anywhere}
     .hq-single-a {font-size:11.2px; color:var(--text-muted); line-height:1.45; overflow-wrap:anywhere; word-break:break-word}
@@ -1844,15 +1851,41 @@ html[data-theme="dark"] .liquid-glass .glass-masthead .gw-dot {background:#69e7b
 .glass-orbit {animation:glass-orbit-appear .84s cubic-bezier(.2,.7,.2,1) both}
 .glass-section-heading {display:flex;align-items:center;justify-content:space-between;margin:17px 3px 8px}
 .glass-section-heading h2 {margin:0;color:var(--glass-title);font-size:18px;font-weight:760;letter-spacing:-.034em}
-.liquid-glass .grid-stats {display:grid;gap:9px!important;padding:0!important;margin:0 0 6px!important;background:none!important;box-shadow:none!important;border:0!important}
-.liquid-glass .stat-card {min-width:0;padding:11px 14px!important;margin:0!important;border:1px solid var(--glass-edge)!important;border-radius:22px!important;background:var(--glass-card)!important;box-shadow:var(--glass-shadow)!important;text-align:left!important}
+.liquid-glass .grid-stats {
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:2px 4px!important;
+  padding:8px 8px 6px!important;margin:0 0 6px!important;
+  background:var(--glass-card)!important;border:1px solid var(--glass-edge)!important;
+  border-radius:25px!important;box-shadow:var(--glass-shadow)!important;
+}
+.liquid-glass .stat-uni-primary {
+  appearance:none;-webkit-appearance:none;border:0!important;background:transparent!important;box-shadow:none!important;
+  width:100%;font-family:inherit;cursor:pointer;min-width:0;text-align:left;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:10px 12px 8px;border-radius:18px;
+  transition:background-color .18s ease,transform .22s var(--glass-sweep);
+}
+.liquid-glass .stat-uni-primary:active {transform:scale(.975);background:var(--glass-field)!important}
+.liquid-glass .stat-card-main {min-width:0;flex:1}
+.liquid-glass .stat-chev {flex:none;color:var(--glass-muted);font-size:15px;font-weight:600;line-height:1;opacity:.62}
 .liquid-glass .stat-label {display:flex;align-items:center;gap:6px;color:var(--glass-muted);font-size:11.5px!important;font-weight:670}
 .liquid-glass .stat-label::before {content:"";width:6px;height:6px;flex:none;border-radius:100%;background:#508fdf}
-.liquid-glass .stat-card:nth-child(2) .stat-label::before {background:#7b77d7}
-.liquid-glass .stat-card:nth-child(3) .stat-label::before {background:#1a987c}
-.liquid-glass .stat-card:nth-child(4) .stat-label::before {background:#c18243}
-.liquid-glass .stat-val {color:var(--glass-title)!important;font-variant-numeric:tabular-nums;font-size:25px!important;line-height:1.2;margin:4px 0 0}
+.liquid-glass .stat-uni-primary.is-tokens .stat-label::before {background:#7b77d7}
+.liquid-glass .stat-val {color:var(--glass-title)!important;font-variant-numeric:tabular-nums;font-size:clamp(22px,6.2vw,26px)!important;font-weight:740!important;letter-spacing:-.02em;line-height:1.18;margin:5px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .liquid-glass .stat-sub {color:var(--glass-muted);margin-top:3px}
+.liquid-glass .stat-uni-guard {
+  appearance:none;-webkit-appearance:none;border:0!important;background:transparent!important;box-shadow:none!important;
+  width:100%;font-family:inherit;cursor:pointer;min-width:0;text-align:left;
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:8px 12px 10px;border-radius:16px;color:var(--glass-title);
+  transition:background-color .18s ease,transform .2s var(--glass-sweep);
+}
+.liquid-glass .stat-uni-guard:active {transform:scale(.98);background:var(--glass-field)!important}
+.liquid-glass .stat-guard-k {display:flex;align-items:center;gap:6px;min-width:0;color:var(--glass-muted);font-size:11.5px;font-weight:620;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.liquid-glass .stat-guard-k::before {content:"";width:6px;height:6px;flex:none;border-radius:100%;background:#1a987c}
+.liquid-glass .stat-uni-guard.is-trim .stat-guard-k::before {background:#c18243}
+.liquid-glass .stat-guard-v {display:inline-flex;align-items:baseline;gap:3px;flex:none;font-variant-numeric:tabular-nums;font-size:12.5px;font-weight:680;color:var(--glass-title)}
+.liquid-glass .stat-guard-u {font-size:11px;font-weight:500;color:var(--glass-muted)}
+.liquid-glass .stat-guard-chev {font-size:12px;color:var(--glass-muted);opacity:.65;margin-left:1px}
 .liquid-glass .glass-quick {display:grid;grid-template-columns:minmax(0,1fr);gap:9px}
 .liquid-glass .glass-quick .card {
   display:grid;grid-template-columns:41px minmax(0,1fr) auto;align-items:center;gap:10px;
@@ -2040,7 +2073,7 @@ html.glass-ui[data-theme="dark"] .liquid-glass #cred-edit-box {
 .liquid-glass .tab-pane.active {animation:none}
 .liquid-glass .tab-pane[data-tab-departing] {display:block;position:fixed;z-index:5;pointer-events:none;overflow:hidden}
 @media(min-width:540px) {
-  .liquid-glass .grid-stats {grid-template-columns:repeat(4,minmax(0,1fr))!important}
+  .liquid-glass .grid-stats {grid-template-columns:repeat(2,minmax(0,1fr))!important}
   .liquid-glass .glass-quick {grid-template-columns:repeat(2,minmax(0,1fr))}
   .glass-hero {min-height:255px;padding-left:33px}
 }
@@ -3486,6 +3519,26 @@ html[data-theme="dark"] .eta-cta-sec {background:#26272b;box-shadow:inset 0 1px 
   line-height:1.65;font-size:11.5px;
 }
 html[data-theme="dark"] .eta-steps-body {background:#26272b}
+.ui-more-details {
+  margin-top:8px;
+  font-size:11.5px;color:var(--glass-muted,var(--text-muted));
+}
+.ui-more-details > summary {
+  cursor:pointer;font-weight:600;list-style:none;
+  display:inline-flex;align-items:center;gap:4px;
+  color:var(--glass-muted,var(--text-muted));
+  padding:2px 0;
+}
+.ui-more-details > summary::-webkit-details-marker {display:none}
+.ui-more-details > summary::after {content:'▾';font-size:11px;opacity:.75;transition:transform .2s ease}
+.ui-more-details[open] > summary::after {transform:rotate(180deg)}
+.ui-more-body {
+  margin-top:6px;padding:9px 11px;border-radius:12px;
+  background:#f6f6f8;border:0;line-height:1.65;font-size:11.5px;
+  color:var(--glass-muted,var(--text-muted));
+}
+html[data-theme="dark"] .ui-more-body {background:#26272b}
+@media(prefers-reduced-motion:reduce) {.ui-more-details > summary::after {transition:none}}
 
 /* 首页：模型连通性测试卡片与工具设置卡片统一液态玻璃 */
 #card-ping .card-title {align-items:center;justify-content:space-between;margin-bottom:10px}
@@ -4441,6 +4494,216 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
   font-family: var(--font-mono); font-size: 11.5px !important; line-height: 1.55;
   min-height: 44px; overflow-wrap: anywhere;
 }
+/* 后台保活全局入口与丝滑动效 */
+.liquid-glass .glass-masthead-actions { gap: 6px; }
+.ka-top-pill {
+  position: relative; display: inline-flex; align-items: center; gap: 5px;
+  min-height: 34px; padding: 6px 10px; border-radius: 999px;
+  border: 1px solid rgba(24, 150, 107, .24);
+  background: rgba(24, 150, 107, .11); color: #127a56;
+  font-size: 11px; font-weight: 700; line-height: 1; white-space: nowrap;
+  cursor: pointer; touch-action: manipulation;
+  transition: transform .32s cubic-bezier(.34,1.45,.64,1), background-color .24s ease, border-color .24s ease, color .24s ease;
+}
+.ka-top-pill:active { transform: scale(.94); transition-duration: .1s; }
+.ka-top-pill:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.ka-top-pill svg { width: 13px; height: 13px; flex: none; }
+.ka-top-pill[data-tone="warn"] {
+  background: rgba(245, 158, 11, .14); border-color: rgba(245, 158, 11, .34); color: #a15a00;
+}
+.ka-top-pill[data-tone="bad"] {
+  background: rgba(229, 72, 77, .14); border-color: rgba(229, 72, 77, .34); color: #c53030;
+}
+.ka-top-pill[data-tone="loading"] {
+  background: var(--glass-field); border-color: var(--glass-edge); color: var(--glass-muted);
+}
+html[data-theme="dark"] .ka-top-pill {
+  background: rgba(78, 227, 166, .13); border-color: rgba(78, 227, 166, .28); color: #69e7b2;
+}
+html[data-theme="dark"] .ka-top-pill[data-tone="warn"] {
+  background: rgba(251, 191, 36, .15); border-color: rgba(251, 191, 36, .34); color: #fbbf24;
+}
+html[data-theme="dark"] .ka-top-pill[data-tone="bad"] {
+  background: rgba(255, 107, 112, .16); border-color: rgba(255, 107, 112, .35); color: #ff8589;
+}
+.ka-pill-dot {
+  position: relative; width: 6px; height: 6px; border-radius: 999px; background: currentColor; flex: none;
+}
+.ka-top-pill:is([data-tone="warn"], [data-tone="bad"]) .ka-pill-dot::after {
+  content: ""; position: absolute; inset: -3px; border-radius: 999px;
+  border: 1.5px solid currentColor; animation: ka-pulse-ring 2.1s cubic-bezier(.22,1,.36,1) infinite;
+}
+@keyframes ka-pulse-ring {
+  0% { transform: scale(.85); opacity: .78; }
+  75%, 100% { transform: scale(2.15); opacity: 0; }
+}
+@media(max-width:350px) {
+  .ka-top-pill { padding: 5px 8px; font-size: 10.5px; gap: 4px; }
+}
+.ka-alert-wrap {
+  display: grid; grid-template-rows: 0fr; opacity: 0; margin-bottom: 0;
+  transform: translateY(-6px) scale(.985);
+  transition: grid-template-rows .4s cubic-bezier(.22,1,.36,1), opacity .28s ease, margin-bottom .4s cubic-bezier(.22,1,.36,1), transform .4s cubic-bezier(.22,1,.36,1);
+}
+.ka-alert-wrap.open {
+  grid-template-rows: 1fr; opacity: 1; margin-bottom: 12px; transform: translateY(0) scale(1);
+}
+.ka-alert-wrap > div { overflow: hidden; }
+.ka-alert-bar {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 11px 14px; border-radius: 20px; text-align: left; cursor: pointer;
+  border: 1px solid rgba(245, 158, 11, .32); background: rgba(245, 158, 11, .13); color: #925200;
+  transition: transform .28s cubic-bezier(.34,1.45,.64,1), opacity .2s ease;
+}
+.ka-alert-bar[data-tone="bad"] {
+  border-color: rgba(229, 72, 77, .34); background: rgba(229, 72, 77, .12); color: #b91c1c;
+}
+html[data-theme="dark"] .ka-alert-bar {
+  border-color: rgba(251, 191, 36, .30); background: rgba(251, 191, 36, .14); color: #fcd34d;
+}
+html[data-theme="dark"] .ka-alert-bar[data-tone="bad"] {
+  border-color: rgba(255, 107, 112, .34); background: rgba(255, 107, 112, .15); color: #fda4af;
+}
+.ka-alert-bar:active { transform: scale(.97); transition-duration: .1s; }
+.ka-alert-copy { flex: 1; min-width: 0; }
+.ka-alert-copy strong { display: block; font-size: 12.5px; font-weight: 740; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ka-alert-copy span { display: block; font-size: 11px; opacity: .88; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ka-alert-cta {
+  flex: none; padding: 5px 11px; border-radius: 999px; font-size: 11px; font-weight: 720;
+  background: rgba(255, 255, 255, .42); color: inherit; white-space: nowrap;
+}
+html[data-theme="dark"] .ka-alert-cta { background: rgba(255, 255, 255, .14); }
+.liquid-glass .glass-quick .card.ka-home-card {
+  grid-column: 1 / -1; display: flex !important; flex-direction: column; align-items: stretch; gap: 10px;
+  padding: 13px 14px !important;
+}
+.ka-home-head { display: grid; grid-template-columns: 41px minmax(0,1fr) auto; align-items: center; gap: 10px; }
+.ka-shield-icon {
+  color: #127a56; background: linear-gradient(145deg, #e5f8f0, #c4eedc);
+}
+.ka-shield-icon[data-tone="warn"] {
+  color: #9a5700; background: linear-gradient(145deg, #fff4df, #fde1b4);
+}
+.ka-shield-icon[data-tone="bad"] {
+  color: #be123c; background: linear-gradient(145deg, #ffe8ee, #fbcad7);
+}
+html[data-theme="dark"] .ka-shield-icon {
+  color: #69e7b2; background: linear-gradient(145deg, rgba(24,150,107,.32), rgba(24,150,107,.16));
+  box-shadow: inset 0 1px rgba(255,255,255,.16);
+}
+html[data-theme="dark"] .ka-shield-icon[data-tone="warn"] {
+  color: #fbbf24; background: linear-gradient(145deg, rgba(245,158,11,.30), rgba(245,158,11,.14));
+}
+html[data-theme="dark"] .ka-shield-icon[data-tone="bad"] {
+  color: #ff8589; background: linear-gradient(145deg, rgba(229,72,77,.32), rgba(229,72,77,.15));
+}
+.ka-home-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ka-inline-badge {
+  padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; white-space: nowrap; flex: none;
+  background: rgba(24, 150, 107, .12); color: #127a56;
+}
+.ka-inline-badge[data-tone="warn"] { background: rgba(245, 158, 11, .14); color: #9a5700; }
+.ka-inline-badge[data-tone="bad"] { background: rgba(229, 72, 77, .14); color: #be123c; }
+html[data-theme="dark"] .ka-inline-badge { background: rgba(78, 227, 166, .16); color: #69e7b2; }
+html[data-theme="dark"] .ka-inline-badge[data-tone="warn"] { background: rgba(251, 191, 36, .16); color: #fbbf24; }
+html[data-theme="dark"] .ka-inline-badge[data-tone="bad"] { background: rgba(255, 107, 112, .16); color: #ff8589; }
+.ka-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.ka-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 640; background: var(--glass-field); color: var(--glass-muted);
+  border: 1px solid var(--glass-rim); transition: background-color .22s ease, color .22s ease;
+}
+.ka-chip[data-ok="true"] {
+  background: rgba(24, 150, 107, .10); border-color: rgba(24, 150, 107, .24); color: #127a56;
+}
+.ka-chip[data-warn="true"] {
+  background: rgba(245, 158, 11, .12); border-color: rgba(245, 158, 11, .28); color: #9a5700;
+}
+html[data-theme="dark"] .ka-chip[data-ok="true"] {
+  background: rgba(78, 227, 166, .14); border-color: rgba(78, 227, 166, .28); color: #69e7b2;
+}
+html[data-theme="dark"] .ka-chip[data-warn="true"] {
+  background: rgba(251, 191, 36, .14); border-color: rgba(251, 191, 36, .28); color: #fbbf24;
+}
+.ka-connect-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 13px 15px !important; margin: 0 0 12px; cursor: pointer; text-align: left; width: 100%;
+  transition: transform .28s cubic-bezier(.34,1.45,.64,1);
+}
+.ka-connect-card:active { transform: scale(.98); transition-duration: .1s; }
+.ka-center-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.ka-center-head .checkin-back { margin-bottom: 0 !important; padding: 6px 14px !important; min-height: 36px; font-size: 12px !important; }
+.ka-hero .checkin-stat strong { font-size: clamp(16px, 4.2vw, 19px); white-space: nowrap; }
+.ka-hero[data-tone="ok"] {
+  background: linear-gradient(132deg, rgba(24,150,107,.13), var(--glass-card) 72%) !important;
+  border-color: rgba(24,150,107,.24) !important;
+}
+.ka-hero[data-tone="warn"] {
+  background: linear-gradient(132deg, rgba(245,158,11,.15), var(--glass-card) 72%) !important;
+  border-color: rgba(245,158,11,.30) !important;
+}
+.ka-hero[data-tone="bad"] {
+  background: linear-gradient(132deg, rgba(229,72,77,.15), var(--glass-card) 72%) !important;
+  border-color: rgba(229,72,77,.32) !important;
+}
+.ka-hero .checkin-mark { color: #127a56; }
+.ka-hero[data-tone="warn"] .checkin-mark { color: #b26b00; }
+.ka-hero[data-tone="bad"] .checkin-mark { color: #be123c; }
+html[data-theme="dark"] .ka-hero .checkin-mark { color: #69e7b2; }
+html[data-theme="dark"] .ka-hero[data-tone="warn"] .checkin-mark { color: #fbbf24; }
+html[data-theme="dark"] .ka-hero[data-tone="bad"] .checkin-mark { color: #ff8589; }
+.ka-section-card { padding: 15px 16px !important; margin-bottom: 12px; }
+.ka-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.ka-section-head h3 { margin: 0; font-size: 14px; font-weight: 760; color: var(--glass-title, var(--text)); }
+.ka-switch-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 11px 12px; border-radius: 16px; background: var(--glass-field, var(--fill-3)); margin-bottom: 8px;
+}
+.ka-switch-row:last-child { margin-bottom: 0; }
+.ka-switch-copy { flex: 1; min-width: 0; }
+.ka-switch-title { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; color: var(--glass-title, var(--text)); }
+.ka-switch-desc { font-size: 11px; color: var(--glass-muted, var(--text-muted)); line-height: 1.5; margin-top: 2px; }
+.ka-switch {
+  position: relative; width: 46px; height: 27px; border-radius: 999px; flex: none;
+  border: 1px solid var(--glass-rim, var(--input-border)); background: var(--fill, #d4d6dc);
+  cursor: pointer; transition: background-color .26s ease, border-color .26s ease;
+}
+html[data-theme="dark"] .ka-switch { background: rgba(255,255,255,.15); border-color: rgba(255,255,255,.16); }
+.ka-switch[aria-checked="true"] { background: #18966b; border-color: rgba(24,150,107,.5); }
+.ka-switch-thumb {
+  position: absolute; top: 2px; left: 2px; width: 21px; height: 21px; border-radius: 999px;
+  background: #fff; box-shadow: 0 2px 6px rgba(15,23,42,.22);
+  transition: transform .34s cubic-bezier(.34,1.45,.64,1), width .18s ease;
+}
+.ka-switch[aria-checked="true"] .ka-switch-thumb { transform: translateX(19px); }
+.ka-switch:active .ka-switch-thumb { width: 25px; }
+.ka-switch[aria-checked="true"]:active .ka-switch-thumb { transform: translateX(15px); }
+.ka-eq-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 11px; color: #127a56; }
+html[data-theme="dark"] .ka-eq-bars { color: #69e7b2; }
+.ka-eq-bars i {
+  display: block; width: 2.5px; height: 11px; border-radius: 99px; background: currentColor;
+  transform-origin: bottom; animation: ka-eq .9s ease-in-out infinite;
+}
+.ka-eq-bars i:nth-child(2) { animation-delay: .22s; height: 13px; }
+.ka-eq-bars i:nth-child(3) { animation-delay: .45s; height: 9px; }
+@keyframes ka-eq { 0%, 100% { transform: scaleY(.35); } 50% { transform: scaleY(1); } }
+.ka-stagger {
+  opacity: 0; transform: translate3d(0, 14px, 0) scale(.985);
+  animation: ka-stagger-in .42s cubic-bezier(.22,1,.36,1) forwards;
+}
+.ka-stagger-1 { animation-delay: .02s; }
+.ka-stagger-2 { animation-delay: .07s; }
+.ka-stagger-3 { animation-delay: .12s; }
+.ka-stagger-4 { animation-delay: .17s; }
+@keyframes ka-stagger-in {
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@media(prefers-reduced-motion:reduce) {
+  .ka-top-pill,.ka-alert-wrap,.ka-alert-bar,.ka-connect-card,.ka-switch,.ka-switch-thumb,.ka-stagger {
+    transition: none !important; animation: none !important; opacity: 1 !important; transform: none !important;
+  }
+  .ka-top-pill .ka-pill-dot::after,.ka-eq-bars i { animation: none !important; }
+}
 </style>
 </head>
 <body class="liquid-glass">
@@ -4457,6 +4720,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         </div>
       </div>
       <div class="glass-masthead-actions">
+        <button type="button" id="top-keepalive-pill" class="ka-top-pill" data-tone="loading" aria-label="打开后台保活中心" onclick="openKeepAliveFromAnywhere()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span class="ka-pill-dot" aria-hidden="true"></span>
+          <span id="top-keepalive-text">保活</span>
+        </button>
         <button id="gw-toggle" class="gw-toggle" onclick="toggleGateway()">
           <span class="gw-dot" aria-hidden="true"><span class="gw-dot-ripple"></span></span>
           <span id="gw-toggle-text">读取网关状态</span>
@@ -4464,8 +4732,8 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       </div>
     </div>
     <div class="glass-masthead-meta">
-      <a id="author-github-link" class="glass-credit" href="https://github.com/xunianooo" rel="noreferrer" referrerpolicy="no-referrer" aria-label="由 Gaeul 开发，访问 GitHub 主页 @xunianooo">
-        <span class="glass-credit-name">由 Gaeul 开发</span><span class="glass-credit-handle">@xunianooo</span>
+      <a id="author-github-link" class="glass-credit" href="https://github.com/xunianooo" rel="noreferrer" referrerpolicy="no-referrer" aria-label="Gaeul 开发，访问 GitHub 主页 @xunianooo">
+        <span class="glass-credit-name">Gaeul 开发</span><span class="glass-credit-handle">@xunianooo</span>
       </a>
       <a id="project-github-link" class="glass-project-link" href="https://github.com/xunianooo/All-in" rel="noreferrer" referrerpolicy="no-referrer" aria-label="开源项目，访问 All In 的 GitHub 仓库">开源项目 <span aria-hidden="true">↗</span></a>
     </div>
@@ -4489,6 +4757,17 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
     <section id="tab-overview" class="tab-pane active">
       <div id="overview-main-view">
       <div id="setup-anchor"></div>
+      <div id="home-alert-ribbon" class="ka-alert-wrap" hidden>
+        <div>
+          <button type="button" id="home-alert-bar" class="ka-alert-bar" onclick="openKeepAliveFromAnywhere()">
+            <span class="ka-alert-copy">
+              <strong id="home-alert-title">检测到后台保活权限受限</strong>
+              <span id="home-alert-sub">点此前往后台保活中心一键优化或开启防冻结通道</span>
+            </span>
+            <span class="ka-alert-cta">去提升 ›</span>
+          </button>
+        </div>
+      </div>
       <div class="glass-hero" aria-labelledby="glass-home-title">
         <div class="glass-orbit" aria-hidden="true"><i></i><i></i><i></i><i></i><b></b></div>
         <div class="glass-hero-copy">
@@ -4499,26 +4778,28 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       </div>
       <div class="glass-section-heading"><h2>运行概览</h2></div>
       <div class="grid-stats">
-        <div class="stat-card">
-          <div class="stat-label">总请求数</div>
-          <div class="stat-val" id="stat-total-req">0</div>
-          <div class="stat-sub">累计请求</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Token 吞吐</div>
-          <div class="stat-val" id="stat-total-tokens">0</div>
-          <div class="stat-sub">累计用量</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">隐私脱敏拦截</div>
-          <div class="stat-val" id="stat-total-masked">0</div>
-          <div class="stat-sub">累计次数</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">上下文裁剪</div>
-          <div class="stat-val" id="stat-total-dropped">0</div>
-          <div class="stat-sub">累计条目</div>
-        </div>
+        <button type="button" class="stat-uni-primary" onclick="openOverviewStatTarget('usage')" aria-label="查看总请求数与用量分析">
+          <div class="stat-card-main">
+            <div class="stat-label">总请求数</div>
+            <div class="stat-val" id="stat-total-req">0</div>
+          </div>
+          <span class="stat-chev" aria-hidden="true">›</span>
+        </button>
+        <button type="button" class="stat-uni-primary is-tokens" onclick="openOverviewStatTarget('usage')" aria-label="查看 Token 吞吐与用量分析">
+          <div class="stat-card-main">
+            <div class="stat-label">Token 吞吐</div>
+            <div class="stat-val" id="stat-total-tokens">0</div>
+          </div>
+          <span class="stat-chev" aria-hidden="true">›</span>
+        </button>
+        <button type="button" class="stat-uni-guard" onclick="openOverviewStatTarget('privacy')" aria-label="查看隐私脱敏拦截">
+          <span class="stat-guard-k">隐私拦截</span>
+          <span class="stat-guard-v"><span id="stat-total-masked">0</span><span class="stat-guard-u">次</span><span class="stat-guard-chev" aria-hidden="true">›</span></span>
+        </button>
+        <button type="button" class="stat-uni-guard is-trim" onclick="openOverviewStatTarget('guard')" aria-label="查看上下文裁剪设置">
+          <span class="stat-guard-k">上下文裁剪</span>
+          <span class="stat-guard-v"><span id="stat-total-dropped">0</span><span class="stat-guard-u">条</span><span class="stat-guard-chev" aria-hidden="true">›</span></span>
+        </button>
       </div>
       <section class="card home-quota" id="home-quota" aria-labelledby="home-quota-heading">
         <div class="home-quota-head">
@@ -4542,6 +4823,17 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       <div class="card checkin-entry" id="checkin-home-entry">
         <span class="glass-tool-icon glass-tool-violet" data-card-morph-icon><svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="6" width="16" height="14" rx="4"/><path d="M8 4v4m8-4v4m-7 6 2 2 4-4"/></svg></span><div><h2>每日签到</h2><p id="checkin-home-summary">查看账号奖励</p></div>
         <button type="button" class="btn" aria-label="打开签到中心" onclick="showCheckinCenter(true)">打开 <span aria-hidden="true">↗</span></button>
+      </div>
+      <div class="card ka-home-card" id="keepalive-home-entry">
+        <div class="ka-home-head">
+          <span id="keepalive-home-icon" class="glass-tool-icon ka-shield-icon" data-card-morph-icon data-tone="ok"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <div style="min-width:0;">
+            <div class="ka-home-title-row"><h2>后台保活与防冻结</h2><span id="keepalive-home-badge" class="ka-inline-badge" data-tone="ok">检测中</span></div>
+            <p id="keepalive-home-summary">正在读取系统限制与保活状态</p>
+          </div>
+          <button type="button" class="btn" aria-label="打开后台保活中心" onclick="openKeepAliveFromAnywhere(document.getElementById('keepalive-home-entry'))">设置 <span aria-hidden="true">↗</span></button>
+        </div>
+        <div id="keepalive-home-chips" class="ka-chip-row"></div>
       </div>
       </div>
       <div class="glass-section-heading"><h2>工具与设置</h2></div>
@@ -4655,18 +4947,18 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       </div>
 
       <details class="card home-tool-details" id="card-quirks"><summary class="card-title"><span class="ui-title-main"><span class="ui-icon-badge" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2l3 6 6 3-6 3-3 6-3-6-6-3 6-3 3-6z"/></svg></span><span>供应商兼容规则</span></span></summary>
-        <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:8px">更新指定供应商的兼容请求头与协议默认值，检查更新时会校验证书签名，失败自动保留现有规则。</p>
+        <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:8px">更新供应商请求头与协议默认值，校验异常时自动保留现行规则。</p>
         <div id="quirks-status" role="status" style="font-size:12px;overflow-wrap:anywhere;margin-bottom:10px">尚未读取</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-outline" onclick="loadQuirks()">读取规则状态</button><button id="quirks-check" class="btn" onclick="checkQuirks()" disabled>检查更新</button></div>
       </details>
       <details class="card home-tool-details" id="card-backup"><summary class="card-title"><span class="ui-title-main"><span class="ui-icon-badge tone-green" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span><span>本地加密备份与恢复</span></span></summary>
-        <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:10px">导出密码加密的完整配置（含账号、密钥与路由，不含用量账本）。密码在原生窗口输入，遗失无法解密，仅 Android 8.0+ 应用内可用。</p>
+        <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:10px">备份与还原账号、密钥和路由（不含用量记录，密码请妥善保管；仅 Android 8.0+ 应用内可用）。</p>
         <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px"><button class="btn" onclick="openLocalBackup('export')">导出加密备份</button><button class="btn btn-outline" onclick="openLocalBackup('import')">导入并预览</button><button class="btn btn-outline" onclick="openLocalBackup('rollback')">恢复本机回退快照</button></div>
         <div id="backup-status" role="status" style="font-size:12px;color:var(--text-muted);"></div>
       </details>
 
       <details class="card home-tool-details" id="card-network"><summary class="card-title"><span class="ui-title-main"><span class="ui-icon-badge" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span><span>出站网络设置</span></span></summary>
-        <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:10px">配置网关访问上游供应商的网络方式。本机回环始终直连，代理失败不绕行，暂不支持 SOCKS 或代理认证。</p>
+        <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:10px">设置网关访问上游的网络方式（本机地址始终直连，暂不支持 SOCKS 或代理认证）。</p>
         <label for="network-mode" style="font-size:12px;color:var(--text-muted)">网络模式</label><select id="network-mode" class="ping-select" onchange="networkEdited()" style="margin:6px 0 10px"><option value="default">默认网络</option><option value="direct">显式直连</option><option value="http_proxy">HTTP 代理</option></select>
         <div id="network-proxy-fields" class="fold-container" hidden><label for="network-host" style="font-size:12px;color:var(--text-muted)">代理主机</label><input id="network-host" type="text" autocomplete="off" oninput="networkEdited()" style="display:block;width:100%;margin:6px 0 10px;padding:10px;box-sizing:border-box"><label for="network-port" style="font-size:12px;color:var(--text-muted)">代理端口</label><input id="network-port" type="number" min="1" max="65535" oninput="networkEdited()" style="display:block;width:100%;margin:6px 0 10px;padding:10px;box-sizing:border-box"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap"><button id="network-save" class="btn" onclick="saveNetwork()">保存</button><button class="btn btn-outline" onclick="loadNetwork()">读取当前设置</button></div><div id="network-status" role="status" style="font-size:12px;color:var(--text-muted);margin-top:8px"></div>
@@ -4705,7 +4997,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <span class="wbt-entry-icon" aria-hidden="true"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></span>
           <div class="wbt-entry-copy">
             <h3>WorkBuddy 成长任务</h3>
-            <p id="wb-tasks-checkin-summary">一键查询、领奖与自动化推进（Tier 1 + Tier 2）</p>
+            <p id="wb-tasks-checkin-summary">自动完成日常任务、查询并领取奖励</p>
           </div>
           <button type="button" class="wbt-entry-btn" aria-label="打开 WorkBuddy 成长任务" onclick="event.stopPropagation();showWorkBuddyTasks(true)">打开 ↗</button>
         </div>
@@ -4714,16 +5006,19 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         <div class="checkin-section-title"><h3>今日账号</h3><button type="button" class="btn btn-outline" onclick="checkinLoad()">刷新状态</button></div>
         <div class="checkin-list" id="checkin-accounts" aria-live="polite"><div class="checkin-empty">正在读取账号签到状态…</div></div>
         <details class="checkin-unsupported" id="checkin-unsupported" hidden><summary>暂不支持签到的账号 <span id="checkin-unsupported-count"></span></summary><div id="checkin-unsupported-accounts"></div></details>
-        <p class="checkin-note">奖励与资格由供应商决定，不保证每个账号都能领取。ZCode 赠送仅手动领取，不包含在自动或一键签到中；遇到验证码请在官方客户端完成；不会领取小浣熊的一次性首登奖励。未获官方确认的领取不会当作成功，也不会在同一天重复发送。</p>
+        <div class="checkin-note">
+          <span>奖励以供应商官方返回为准；未确认的结果当天不会重复触发。</span>
+          <details class="ui-more-details"><summary>各平台签到规则</summary><div class="ui-more-body">ZCode 赠送需手动领取；小浣熊一次性首登奖励不会自动领；遇到验证码请在官方客户端完成。</div></details>
+        </div>
       </section>
       <section id="workbuddy-tasks-view" class="wbt-page" hidden aria-label="WorkBuddy 成长任务自动化">
         <div class="wbt-nav">
           <button type="button" class="wbt-pill-btn" onclick="showWorkBuddyTasks(false)">← 返回签到中心</button>
-          <button type="button" id="wbt-refresh-btn" class="wbt-pill-btn" onclick="wbtRefresh()">↻ 全部刷新</button>
+          <button type="button" id="wbt-refresh-btn" class="wbt-pill-btn" onclick="wbtRefresh()">刷新状态</button>
         </div>
         <div class="wbt-head">
           <h2 id="wbt-heading" tabindex="-1">WorkBuddy 成长任务</h2>
-          <p>按账号串行安全执行 · 仅手动触发，可随时中止，不卡死主网关</p>
+          <p>仅手动触发 · 逐个账号安全执行，可随时停止</p>
         </div>
         <div class="wbt-card">
           <div class="wbt-hero-top">
@@ -4739,10 +5034,10 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           </div>
           <div class="wbt-tier2">
             <div class="wbt-tier2-copy">
-              <strong>启用 Tier 2 真实短对话 <span class="wbt-warn-pill">耗少量积分</span></strong>
-              <span>包含专家 ×5 / 专家团 ×3 / 热门技能 / 轻量云（4 项），默认关闭</span>
+              <strong>包含短对话任务 <span class="wbt-warn-pill">耗少量积分</span></strong>
+              <span>自动执行专家对话、热门技能与轻量云 4 项任务（默认关闭）</span>
             </div>
-            <label class="checkin-switch"><input id="wbt-tier2-toggle" type="checkbox" aria-label="启用 Tier 2 真实短对话" onchange="wbtOnTier2Change()"><span aria-hidden="true"></span></label>
+            <label class="checkin-switch"><input id="wbt-tier2-toggle" type="checkbox" aria-label="包含短对话任务" onchange="wbtOnTier2Change()"><span aria-hidden="true"></span></label>
           </div>
           <div id="wbt-live-banner" class="wbt-live" hidden>
             <div class="wbt-live-copy">
@@ -4759,43 +5054,37 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <summary>暂不支持成长任务的账号 <span id="wbt-ineligible-count"></span></summary>
           <div id="wbt-ineligible-list" class="wbt-ineligible-list"></div>
         </details>
-        <p class="wbt-note">绿点=已完成 · 紫点=待领奖 · 灰点=Tier 1 纯 API 待做 · 橙点=Tier 2 短对话 · 公益捐款仅展示状态不自动执行</p>
+        <p class="wbt-note">绿点 已完成 · 紫点 待领奖 · 灰点 待做/未解锁 · 橙点 对话任务</p>
       </section>
       <div id="gateway-advanced-view" hidden>
         <button class="btn btn-outline" onclick="showGatewayAdvanced(false)">← 返回首页</button>
         <div class="card" id="gateway-advanced-intro">
           <h2 id="gateway-advanced-heading" tabindex="-1">网关高级设置</h2>
           <span class="badge badge-info">实验性功能</span>
-          <p>以下三项用于特定场景，普通使用可保持默认。进入本页或展开说明不会启用功能；修改后需要点击对应的保存按钮。现有设置不会因页面移动而改变。</p>
-          <p>网关已有的路由、故障处理和供应商自动兼容照常工作。这里的参数是额外的人工策略，设置不当可能增加等待或降低吞吐；请先阅读各项说明，再按需调整。</p>
+          <p>以下选项用于特殊限流、排队与会话保持场景，日常使用保持默认即可；修改后请点击对应保存按钮。</p>
         </div>
       <section class="card advanced-card" id="card-resilience">
         <button type="button" class="card-title advanced-card-trigger" id="advanced-resilience-trigger" aria-controls="advanced-resilience-body" aria-expanded="false"><span>⏳ 临时拒绝后的等待与流式保活</span><span class="advanced-card-arrow" aria-hidden="true">›</span></button>
         <div class="advanced-card-body fold-container" id="advanced-resilience-body" hidden>
-        <p><b>有什么用：</b>供应商临时忙碌时，允许网关多等一会儿再尝试；流心跳则在流式等待期间发送很小的保活信号，帮助部分客户端保持连接。两项可分别设置。</p>
-        <p><b>什么时候需要：</b>经常遇到短暂限流、服务器忙，且愿意用更长等待换取成功机会时，可尝试额外等待，例如 10000 毫秒（10 秒）。只有客户端因连接空闲而断开时，才考虑开启心跳。日常使用建议保持默认关闭。</p>
-        <p><b>会有什么影响：</b>额外等待可能让报错变慢；心跳不会让模型更快生成，也不保证避免客户端超时。它们不替代供应商自身的自动兼容与重试处理；关闭这里不会关闭 WorkBuddy、ZCode 已有的自动处理。</p>
-
-        <p style="font-size:0.78rem;color:var(--text-muted);line-height:1.6">默认关闭。先尝试可用备选，只有明确的短暂限流或过载拒绝才可等待后重试；额度、鉴权、小浣熊账号吞吐墙、代理与执行结果未知不进入耐受重试。等待和重试仍受总尝试次数与请求截止时间约束。</p>
-        <label for="resilience-patience">无可用备选时，最多额外等待多久（毫秒；0 关闭，上限 60000）</label>
+        <p>供应商临时忙碌或限流时多等一会再重试，或向流式客户端发送保活心跳，日常建议保持关闭。</p>
+        <details class="ui-more-details"><summary>触发条件与注意事项</summary><div class="ui-more-body">
+          仅对明确的短暂限流或过载启用等待重试，不影响供应商自身的自动兼容处理；额度不足、鉴权失败与执行状态未知不会触发。SSE 心跳约每 3 秒发一次注释帧，不计费、也不会让生成变快或重置所有客户端的业务超时。
+        </div></details>
+        <label for="resilience-patience" style="display:block;margin-top:10px;">无可用备选时，额外等待（毫秒；0 关闭，上限 60000）</label>
         <input id="resilience-patience" type="number" min="0" max="60000" value="0" oninput="resilienceEdited()" style="display:block;width:100%;box-sizing:border-box;margin:8px 0;padding:10px">
         <label style="display:flex;gap:10px;align-items:center"><input id="resilience-heartbeat" type="checkbox" onchange="resilienceEdited()">启用流式连接保活（SSE 心跳）</label>
-        <p style="font-size:0.75rem;color:var(--text-muted);line-height:1.6">心跳约3秒一次，仅适用于标准 Chat / Messages / Responses 流式接口，完整事件之间发送注释，不算业务进度或 Token。上游半个事件停顿时不能插入。首个心跳之后 HTTP 状态已提交，后续失败通过协议错误返回。并非所有客户端的业务超时都会被心跳重置。</p>
-        <button id="resilience-save" class="btn" onclick="saveResilience()">保存</button> <button class="btn btn-outline" onclick="loadResilience()">读取当前设置</button>
+        <button id="resilience-save" class="btn" style="margin-top:10px" onclick="saveResilience()">保存</button> <button class="btn btn-outline" style="margin-top:10px" onclick="loadResilience()">读取当前设置</button>
         <div id="resilience-status" role="status" style="font-size:0.75rem;color:var(--text-muted);margin-top:8px"></div>
         </div>
       </section>
       <section class="card advanced-card" id="card-outbound">
         <button type="button" class="card-title advanced-card-trigger" id="advanced-outbound-trigger" aria-controls="advanced-outbound-body" aria-expanded="false"><span>🚦 请求限速与排队</span><span class="advanced-card-arrow" aria-hidden="true">›</span></button>
         <div class="advanced-card-body fold-container" id="advanced-outbound-body" hidden>
-        <p><b>有什么用：</b>给本机发往供应商的请求主动“限速”和“排队”，避免多个客户端同时调用时一下子发出太多请求。这是手动设置的本机上限，不会自动查询厂商套餐，也不会增加额度。</p>
-        <p><b>什么时候需要：</b>已知 API 有明确的每分钟请求数或并发上限，或多个客户端共用同一账号且频繁触发限流时。普通使用建议保持间隔、请求数、同时处理数均为 0（不限）。供应商专用通道已有的自动并发保护独立生效，无需在这里重复设置。</p>
-        <p><b>怎么填写：</b>供应商 ID 可在供应商页面查看，例如 raccoon。“每个凭据独立”表示每个账号或 API Key 分别计数，同一凭据调用不同模型会共用限额；“整个供应商共享”表示全部凭据合计，两种限制可同时生效。</p>
-        <p><b>参数示例：</b>间隔 1000 毫秒表示两次发送至少隔 1 秒；滚动 60 秒请求数 20 表示任意连续 60 秒最多发送 20 次；同时处理数 2 表示最多两条请求正在执行（流式请求直到结束才释放）。排队数和排队时间限制等待位置及等待时长，不是模型生成超时。</p>
-        <p><b>会有什么影响：</b>限制越紧，等待越久；队列满或等待到期可能被拒绝。设得过低会拖慢正常调用。这不是消费金额、Token 预算或厂商额度管理。</p>
-
-        <p style="font-size:0.78rem;color:var(--text-muted);line-height:1.6">按真实凭据跨模型共用限额，可叠加供应商共享限额。默认不限制发送频率或并发。当前覆盖普通商业 Chat / Anthropic / Responses 和小浣熊推理；登录、刷新、目录查询及其它特殊通道不在此范围。参数是本机策略，不代表厂商官方限额。</p>
-        <label for="outbound-provider">供应商 ID</label><input id="outbound-provider" type="text" maxlength="128" autocomplete="off" oninput="outboundEdit()" style="display:block;width:100%;box-sizing:border-box;padding:10px;margin:8px 0" placeholder="例如 raccoon">
+        <p>为本机发往供应商的请求设置频率与并发上限，避免多客户端同时调用撞限流；日常保持为 0（不限）即可。</p>
+        <details class="ui-more-details"><summary>参数说明与适用范围</summary><div class="ui-more-body">
+          这是本机手动上限，与厂商官方套餐无关；间隔 1000 表示两次至少相隔 1 秒，滚动 60 秒请求数与同时处理数设 0 表示不限制，排队参数控制等待槽位与最长等待时间。覆盖常规推理接口，不影响登录与目录同步。
+        </div></details>
+        <label for="outbound-provider" style="display:block;margin-top:10px;">供应商 ID</label><input id="outbound-provider" type="text" maxlength="128" autocomplete="off" oninput="outboundEdit()" style="display:block;width:100%;box-sizing:border-box;padding:10px;margin:8px 0" placeholder="例如 raccoon">
         <label for="outbound-domain">限额范围</label><select id="outbound-domain" onchange="outboundEdit()" style="display:block;width:100%;min-width:0;padding:10px;margin:8px 0"><option value="credential">每个凭据独立</option><option value="shared">整个供应商共享</option></select>
         <button class="btn btn-outline" onclick="outboundSelect()">载入该范围</button>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px">
@@ -4805,27 +5094,67 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <label>最大排队数<input id="outbound-queue" type="number" min="0" max="128" value="32" oninput="outboundEdit()" style="width:100%;box-sizing:border-box;padding:8px"></label>
           <label>最大排队时间（毫秒）<input id="outbound-wait" type="number" min="0" max="300000" value="10000" oninput="outboundEdit()" style="width:100%;box-sizing:border-box;padding:8px"></label>
         </div>
-        <p style="font-size:0.75rem;color:var(--text-muted)">间隔、RPM、在途数为 0 表示不限。排队参数为 0 时仍受网关总队列与请求截止时间约束。优先选择可立即发送的可用备选；取消、超时或服务停止会退出等待。</p>
-        <button id="outbound-save" class="btn" onclick="saveOutbound()">保存该范围</button> <button class="btn btn-outline" onclick="loadOutbound()">重新读取</button>
+        <button id="outbound-save" class="btn" style="margin-top:10px" onclick="saveOutbound()">保存该范围</button> <button class="btn btn-outline" style="margin-top:10px" onclick="loadOutbound()">重新读取</button>
         <div id="outbound-status" role="status" style="font-size:0.75rem;color:var(--text-muted);margin-top:8px"></div>
         </div>
       </section>
       <section class="card advanced-card" id="card-affinity">
         <button type="button" class="card-title advanced-card-trigger" id="advanced-affinity-trigger" aria-controls="advanced-affinity-body" aria-expanded="false"><span>🔗 同一会话优先沿用账号</span><span class="advanced-card-arrow" aria-hidden="true">›</span></button>
         <div class="advanced-card-body fold-container" id="advanced-affinity-body" hidden>
-        <p><b>有什么用：</b>同一段对话后续调用时，尽量沿用上一次成功使用的供应商和账号/API Key，减少在多个账号之间来回切换。它不会替你保存聊天记录，也不会把对话同步给其它客户端。</p>
-        <p><b>什么时候需要：</b>这个开关控制普通商业 API Key 的会话保持，默认关闭。订阅账号池在收到可靠会话或线程标识时，已自动保持成功账号，不需要开启这里。gift 等独立通道不承诺沿用；无会话标识时仍按请求分配。</p>
-        <p><b>会有什么影响：</b>请求可能更集中到同一个账号；遇到冷却、禁用或限额时仍优先保障可用性，不会强行绑定。不能保证缓存命中或减少费用。支持的会话请求头包括 x-magpie-session、x-claude-code-session-id、x-session-id、session_id、x-conversation-id；网关不会从聊天内容猜测会话。</p>
-
-        <p style="font-size:0.78rem;color:var(--text-muted);line-height:1.6">默认关闭。客户端提供明确会话标识时，成功交付后尽量沿用商业供应商与凭据。冷却、禁用、移除或出站限制优先，手动路由优先；不同会话仍按原策略分流。进程重启和配置变化会清空绑定，不保证厂商缓存命中。</p>
-        <label style="display:flex;gap:10px;align-items:center"><input id="affinity-enabled" type="checkbox" onchange="affinityEdited()">尽量让同一对话沿用账号（会话软亲和）</label>
-        <p style="font-size:0.75rem;color:var(--text-muted);line-height:1.6">会话识别支持明确请求头、线程标识及 metadata 中明确的 session_id，不从首句、IP或用户身份推断。绑定保存在有界进程内存中，成功交付会续期，最多记忆30天，首次请求预约最长60秒；重启、配置失效或容量不足时可能重新分配。gift及独立媒体通道不承诺绑定。</p>
+        <p>控制商业 API Key 在同一对话内尽量沿用上次成功的 Key（默认关闭；免 Key 订阅账号池已自动保持）。</p>
+        <details class="ui-more-details"><summary>识别规则与限制说明</summary><div class="ui-more-body">
+          仅当客户端携带明确会话标识时在内存中记录绑定（最多记忆 30 天，进程重启后清空）；遇到冷却、禁用或限额时仍会自动切换可用凭据，不保证命中缓存，gift 与独立媒体通道不适用。
+        </div></details>
+        <label style="display:flex;gap:10px;align-items:center;margin:10px 0;"><input id="affinity-enabled" type="checkbox" onchange="affinityEdited()">尽量让同一对话沿用账号（会话软亲和）</label>
         <button id="affinity-save" class="btn" onclick="saveAffinity()">保存</button> <button class="btn btn-outline" onclick="loadAffinity()">读取当前设置</button>
         <div id="affinity-status" role="status" style="font-size:0.75rem;color:var(--text-muted);margin-top:8px"></div>
         </div>
       </section>
-      <p style="font-size:0.75rem;color:var(--text-muted);margin:8px 4px 16px;"><a href="licenses.html" style="color:#a5b4fc;">第三方开源许可</a> · 1.2.61-test</p>
+      <p style="font-size:0.75rem;color:var(--text-muted);margin:8px 4px 16px;"><a href="licenses.html" style="color:var(--primary,#a5b4fc);">第三方开源许可</a></p>
       </div>
+      <section id="keepalive-center-view" class="checkin-page" hidden aria-label="后台保活中心">
+        <div class="ka-center-head">
+          <button type="button" class="btn checkin-back" onclick="showKeepAliveCenter(false)">← 返回</button>
+          <button type="button" class="btn btn-outline" style="font-size:12px;min-height:36px;padding:6px 13px !important;" onclick="keepalivePing()">立即自检</button>
+        </div>
+        <div id="keepalive-hero" class="checkin-hero ka-hero ka-stagger ka-stagger-1" data-tone="ok">
+          <div class="checkin-mark" data-card-morph-icon aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+          <span class="checkin-kicker" id="ka-hero-kicker">KEEP-ALIVE CENTER</span>
+          <h2 id="keepalive-heading" tabindex="-1">后台保活中心</h2>
+          <p id="ka-hero-desc">集中管理权限白名单、MediaSession 音频、可选无障碍通道与冻结诊断。</p>
+          <div class="checkin-stats">
+            <div class="checkin-stat"><strong id="ka-metric-freeze">0 次</strong><span>异常停滞/拦截</span></div>
+            <div class="checkin-stat"><strong id="ka-metric-lock">按需</strong><span>唤醒锁策略</span></div>
+            <div class="checkin-stat"><strong id="ka-metric-probe">—</strong><span>健康探测</span></div>
+          </div>
+        </div>
+        <div class="card ka-section-card ka-stagger ka-stagger-2">
+          <div class="ka-section-head">
+            <h3>防冻结增强通道</h3>
+            <span class="ka-inline-badge" data-tone="ok" id="ka-enhance-badge">按需开启</span>
+          </div>
+          <div id="ka-enhance-rows"></div>
+        </div>
+        <div class="card ka-section-card ka-stagger ka-stagger-3">
+          <div class="ka-section-head">
+            <h3>系统权限与限制实测</h3>
+            <button type="button" class="btn btn-outline" style="font-size:11px;min-height:30px;padding:4px 10px !important;" onclick="loadPermissions()">刷新</button>
+          </div>
+          <div id="ka-center-perms" style="font-size:0.8rem;line-height:1.6;"></div>
+        </div>
+        <div class="card ka-section-card ka-stagger ka-stagger-4">
+          <div class="ka-section-head">
+            <h3>快捷恢复与磁贴</h3>
+          </div>
+          <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:10px;">系统控制中心下拉编辑可添加「All In 网关」快捷磁贴；通知栏常驻卡片亦附带「自检 / 恢复」按钮。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <button type="button" class="btn" onclick="keepalivePing()">立即自检</button>
+            <button type="button" class="btn btn-outline" onclick="if(typeof repairGatewayKeepAlive==='function')repairGatewayKeepAlive()">修复监听</button>
+            <button type="button" class="btn btn-outline" onclick="openPermSettings('app')">应用详情</button>
+          </div>
+          <div id="ka-center-diagnostics" style="font-size:0.78rem;line-height:1.6;"></div>
+        </div>
+      </section>
     </section>
 
     <section id="tab-gateway" class="tab-pane" aria-label="网关接入">
@@ -4919,13 +5248,23 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         </div>
         </div>
       </div>
+      <div class="card ka-connect-card" id="connect-keepalive-entry" role="button" tabindex="0" onclick="openKeepAliveFromAnywhere(this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openKeepAliveFromAnywhere(this);}">
+        <div style="display:flex;align-items:center;gap:11px;min-width:0;flex:1;">
+          <span id="connect-keepalive-icon" class="glass-tool-icon ka-shield-icon" data-card-morph-icon data-tone="ok"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <div style="min-width:0;">
+            <div style="font-size:13.5px;font-weight:740;color:var(--glass-title,var(--text));">切去客户端就断连？查看保活与防冻结设置</div>
+            <div id="connect-keepalive-desc" style="font-size:11px;color:var(--glass-muted,var(--text-muted));margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">支持 MediaSession 音频保活、可选无障碍通道与快速修复</div>
+          </div>
+        </div>
+        <span style="font-size:12px;font-weight:700;color:var(--primary);white-space:nowrap;">去设置 ›</span>
+      </div>
       <div class="card access-model-card">
         <div class="access-section-heading"><div><h2>可接入模型</h2><p>复制完整 ID，填入 Agent 的「模型 / Model」字段。</p></div><button id="access-copy-all" class="btn btn-outline" onclick="copyGatewayModelIds(this)" disabled>复制全部 ID</button></div>
         <div class="access-search-row"><label class="sr-only" for="access-model-search">搜索模型 ID 或供应商</label><input id="access-model-search" type="search" placeholder="搜索模型 ID 或供应商…" oninput="gatewayAccessPage=0;renderGatewayModels()"><label class="sr-only" for="access-provider-filter">筛选供应商</label><select id="access-provider-filter" onchange="gatewayAccessPage=0;renderGatewayModels()"><option value="">全部供应商</option></select></div>
         <p id="access-model-summary" class="access-note"></p>
         <div id="access-model-pager" class="model-list-pager"></div>
         <div id="access-model-list"><div class="access-empty">正在读取已入池模型…</div></div>
-        <p class="access-note">仅列出当前启用凭据与模型目录匹配、且允许对外展示的模型；未入池的供应商不会列出。此处按账号池与路由条件筛选，不会逐条发送推理请求。上游额度、网络或临时限流仍会影响实际调用。</p>
+        <p class="access-note">仅列出当前已启用账号可用且允许公开的模型，不会主动发推理请求。</p>
       </div>
     </section>
 
@@ -4937,9 +5276,9 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       <div id="custom-api-add" class="card custom-api-add"><h3>第三方自定义 API</h3><p>连接自己的中转服务或本地模型，设置模型 ID、认证和请求头。</p><button type="button" class="btn btn-primary" onclick="openCustomEditor()">添加自定义 API</button></div>
       <div id="provider-catalog-heading" style="margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
         <div>
-          <b style="font-size: 1.05rem; color: var(--glass-title);">全平台免 Key 网页账号池</b>
+          <b style="font-size: 1.05rem; color: var(--glass-title);">官方账号接入</b>
           <span style="font-size: 0.75rem; color: var(--text-muted); display: block; margin-top: 2px;">
-            统一双层操作坞 · 支持单账号独立启用/暂停（保留凭据不参与路由）
+            登录或导入官方账号即可使用，支持单账号独立启停
           </span>
         </div>
       </div>
@@ -4972,14 +5311,14 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <button type="button" class="btn pv-util-btn" data-account-file-action="export" onclick="exportAccount('workbuddy')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导出账号</span></button>
             </div>
           </div>
-          <div id="endpoint-probe-status-workbuddy" class="pv-telemetry" role="status" aria-live="polite">登录前可先探测网络；不使用账号、不调用模型。</div>
+          <div id="endpoint-probe-status-workbuddy" class="pv-telemetry" role="status" aria-live="polite">仅探测官方固定地址，不改变路由。</div>
           <div id="acc-pool-workbuddy" class="pv-pool" hidden></div>
           <div class="pv-models-box">
             <div class="pv-models-head">
               <span id="model-pool-summary-workbuddy" class="pv-sub" style="margin:0;">官方云端模型池:</span>
             </div>
             <div id="models-tags-workbuddy" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
         </div>
@@ -5009,14 +5348,14 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <button type="button" class="btn pv-util-btn" data-account-file-action="export" onclick="exportAccount('raccoon')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导出账号</span></button>
             </div>
           </div>
-          <div id="endpoint-probe-status-raccoon" class="pv-telemetry" role="status" aria-live="polite">登录前可先探测网络；不使用账号、不调用模型。</div>
+          <div id="endpoint-probe-status-raccoon" class="pv-telemetry" role="status" aria-live="polite">仅探测官方固定地址，不改变路由。</div>
           <div id="acc-pool-raccoon" class="pv-pool" hidden></div>
           <div class="pv-models-box">
             <div class="pv-models-head">
               <span id="model-pool-summary-raccoon" class="pv-sub" style="margin:0;">官方云端模型池:</span>
             </div>
             <div id="models-tags-raccoon" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
         </div>
@@ -5098,7 +5437,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="catpaw"></span>
               <div>
                 <b class="pv-name">妙手 CatPaw</b>
-                <span class="pv-sub">官方网页登录 · round→event→turn 三步会话机（不收工具与图片）</span>
+                <span class="pv-sub">官方网页登录 · 仅支持纯文本对话（不支持工具与图片）</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5123,7 +5462,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span id="model-pool-summary-catpaw" class="pv-sub" style="margin:0;">官方云端模型池:</span>
             </div>
             <div id="models-tags-catpaw" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
         </div>
@@ -5135,7 +5474,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="github-copilot"></span>
               <div>
                 <b class="pv-name">GitHub Copilot</b>
-                <span class="pv-sub">GitHub 官方设备流 · Copilot token 30 分钟自动续</span>
+                <span class="pv-sub">GitHub 授权登录 · 凭据自动续期</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5160,7 +5499,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span id="model-pool-summary-github-copilot" class="pv-sub" style="margin:0;">官方云端模型池:</span>
             </div>
             <div id="models-tags-github-copilot" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
         </div>
@@ -5172,7 +5511,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="minimax-code"></span>
               <div>
                 <b class="pv-name">MiniMax Code</b>
-                <span class="pv-sub">MiniMax Code 设备流 · Anthropic Messages · 花签到与 M Plan 额度</span>
+                <span class="pv-sub">授权登录 · 支持每日签到与 M Plan 额度</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5206,7 +5545,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span id="model-pool-summary-minimax-code" class="pv-sub" style="margin:0;">官方云端模型池:</span>
             </div>
             <div id="models-tags-minimax-code" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
         </div>
@@ -5218,7 +5557,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="deepseek_web"></span>
               <div>
                 <b class="pv-name">DeepSeek</b>
-                <span class="pv-sub">网页模式 · 文本 + 提示词工具桥；不支持图片和文件</span>
+                <span class="pv-sub">网页登录 · 文本对话与工具调用（不支持图片和文件）</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5239,11 +5578,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <div id="acc-pool-deepseek_web" class="pv-pool" hidden></div>
           <div class="pv-models-box">
             <div class="pv-models-head">
-              <span id="model-pool-summary-deepseek_web" class="pv-sub" style="margin:0;">模型别名（网页 default / expert 模式）:</span>
+              <span id="model-pool-summary-deepseek_web" class="pv-sub" style="margin:0;">模式别名:</span>
             </div>
-            <div class="pv-card-note" style="margin:2px 0 8px;">deepseek-chat → 网页 default；deepseek-reasoner → 网页 expert。二者是模式别名，不代表底层模型名称。</div>
+            <div class="pv-card-note" style="margin:2px 0 8px;">deepseek-chat 对应普通对话，deepseek-reasoner 对应深度思考（均为模式切换）。</div>
             <div id="models-tags-deepseek_web" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
         </div>
@@ -5264,8 +5603,8 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           </div>
           <div class="pv-dock">
             <div class="pv-primary-row is-equal">
-              <button type="button" class="btn pv-btn-cta" onclick="zcodeLogin('zai')">🔑 登录 Z.ai</button>
-              <button type="button" class="btn pv-btn-glass" onclick="zcodeLogin('bigmodel')">🔑 登录 BigModel</button>
+              <button type="button" class="btn pv-btn-cta" onclick="zcodeLogin('zai')">登录 Z.ai</button>
+              <button type="button" class="btn pv-btn-glass" onclick="zcodeLogin('bigmodel')">登录 BigModel</button>
             </div>
             <div class="pv-util-dock">
               <button type="button" class="btn pv-util-btn" data-account-file-action="import" onclick="promptImportAccount('zcode')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
@@ -5288,18 +5627,14 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <div class="pv-models-box">
             <div class="pv-models-head">
               <span id="model-pool-summary-zcode" class="pv-sub" style="margin:0;">官方云端模型池:</span>
-              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('zcode')">🔄 同步官方模型</button>
+              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('zcode')">同步官方模型</button>
             </div>
             <div id="models-tags-zcode" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
-          <div id="zcode-status" class="pv-card-note">
-            授权后在账号默认项目里自动创建/读取 <code>zcode-api-key</code>，用 <b>OpenAI 兼容</b>端点
-            <code>open.bigmodel.cn/api/coding/paas/v4</code> 调用（不是 anthropic 端点）。
-            ZCode 有两个端点，<code>api.z.ai</code> 在部分国内网络会被直接切断，应用会自动探测并切到可用的那个，
-            当前实际使用的端点见上方「同步官方模型」返回。
-          </div>
+          <div id="zcode-status" class="pv-card-note">支持 Z.ai 与 BigModel 登录，异常网络下自动切换可用线路。</div>
+          <details class="ui-more-details"><summary>调用与线路说明</summary><div class="ui-more-body">授权后自动读取账号默认项目凭证，按 OpenAI 兼容接口调用；国内部分网络若无法连接 <code>api.z.ai</code>，系统会自动探测并切至可用端点。</div></details>
         </div>
 
         <!-- 6.5 Qoder CN (通义千问编程) -->
@@ -5318,7 +5653,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           </div>
           <div class="pv-dock">
             <div class="pv-primary-row">
-              <button type="button" class="btn pv-btn-cta" onclick="qoderLogin()">🔑 登录 Qoder CN</button>
+              <button type="button" class="btn pv-btn-cta" onclick="qoderLogin()">登录 Qoder CN</button>
               <button type="button" class="btn pv-btn-glass" data-account-file-action="import" onclick="promptImportAccount('qoder_cn')"><span class="pv-btn-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
             </div>
             <div class="pv-util-dock">
@@ -5334,16 +5669,10 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span id="model-pool-summary-qoder_cn" class="pv-sub" style="margin:0;">未登录</span>
             </div>
             <div id="models-tags-qoder_cn" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
-          <div id="qoder-status" class="pv-card-note">
-            走 Qoder 官方设备流：原生侧生成 PKCE 并轮询，网页只负责登录授权。
-            聊天不是 OpenAI 兼容接口，请求会经 COSY 签名（AES + RSA + MD5）后发往
-            <code>gateway.qoder.com.cn</code>。
-            <b style="color:var(--warn);">注意</b>：国际站 <code>qoder.com</code> 在本机网络被 DNS 劫持不可达，这里只做国内站。
-            每日签到领积分需要桌面端原生组件，手机端拿不到，签到会 ineligible（不影响聊天）。
-          </div>
+          <div id="qoder-status" class="pv-card-note">仅接入国内站；每日签到奖励需在桌面端领取，不影响正常对话。</div>
         </div>
 
         <!-- Cline (cline.bot) -->
@@ -5353,7 +5682,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="cline"></span>
               <div>
                 <b class="pv-name">Cline</b>
-                <span class="pv-sub">WorkOS 设备流 · API Key · OpenAI 兼容</span>
+                <span class="pv-sub">官方登录或 API Key · 免登录可浏览推荐模型</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5362,8 +5691,8 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           </div>
           <div class="pv-dock">
             <div class="pv-primary-row is-equal">
-              <button type="button" class="btn pv-btn-cta" onclick="clineLogin()">🔑 登录 Cline (WorkOS)</button>
-              <button type="button" class="btn pv-btn-glass" onclick="promptAddClineKey()">➕ 添加 API Key</button>
+              <button type="button" class="btn pv-btn-cta" onclick="clineLogin()">登录 Cline (WorkOS)</button>
+              <button type="button" class="btn pv-btn-glass" onclick="promptAddClineKey()">添加 API Key</button>
             </div>
             <div class="pv-util-dock">
               <button type="button" class="btn pv-util-btn" data-account-file-action="import" onclick="promptImportAccount('cline')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
@@ -5376,13 +5705,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <div class="pv-models-box">
             <div class="pv-models-head">
               <span id="model-pool-summary-cline" class="pv-sub" style="margin:0;">推荐模型免登录:</span>
-              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('cline')">🔄 同步官方模型</button>
+              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('cline')">同步官方模型</button>
             </div>
             <div id="models-tags-cline" class="pv-models-tags"></div>
           </div>
-          <div id="cline-status" class="pv-card-note">
-            走 Cline 官方 WorkOS 设备流或 API Key，OpenAI 兼容网关。推荐模型列表免登录直接浏览，包含免费模型 (free) 与 ClinePass 专属模型。
-          </div>
+          <div id="cline-status" class="pv-card-note">支持官方登录或填写 API Key，推荐列表中包含免费与会员专属模型。</div>
         </div>
 
         <!-- Codex (ChatGPT 订阅) -->
@@ -5392,7 +5719,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="codex"></span>
               <div>
                 <b class="pv-name">Codex</b>
-                <span class="pv-sub">ChatGPT 订阅 · OAuth 2.0 PKCE · auth.json 导入 · Responses/Chat 双向互转</span>
+                <span class="pv-sub">ChatGPT 订阅登录 · 支持导入认证文件与双协议</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5401,11 +5728,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           </div>
           <div class="pv-dock">
             <div class="pv-primary-row">
-              <button type="button" class="btn pv-btn-cta" onclick="codexOAuthLogin()">🔑 OAuth 授权登录</button>
+              <button type="button" class="btn pv-btn-cta" onclick="codexOAuthLogin()">OAuth 授权登录</button>
               <button type="button" class="btn pv-btn-glass" data-account-file-action="import" onclick="promptImportAccount('codex')"><span class="pv-btn-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
             </div>
             <div class="pv-util-dock">
-              <button type="button" class="btn pv-util-btn" onclick="checkCodexUsage()">📊 查看用量与额度</button>
+              <button type="button" class="btn pv-util-btn" onclick="checkCodexUsage()">查看用量与额度</button>
               <button type="button" id="endpoint-probe-button-codex" class="btn pv-util-btn" onclick="providerEndpointProbe('codex')"><span class="pv-util-dot" aria-hidden="true"></span><span class="pv-btn-label">端点探测</span></button>
               <button type="button" class="btn pv-util-btn" data-account-file-action="export" onclick="exportAccount('codex')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导出账号</span></button>
             </div>
@@ -5415,7 +5742,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <div class="pv-models-box">
             <div class="pv-models-head">
               <span id="model-pool-summary-codex" class="pv-sub" style="margin:0;">可用模型池:</span>
-              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('codex')">🔄 同步可用模型</button>
+              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('codex')">同步可用模型</button>
             </div>
             <div id="models-tags-codex" class="pv-models-tags"></div>
           </div>
@@ -5431,7 +5758,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="antigravity"></span>
               <div>
                 <b class="pv-name">Antigravity</b>
-                <span class="pv-sub">Google Code Assist · Google 账号 OAuth · Gemini 3 / Claude / GPT-OSS</span>
+                <span class="pv-sub">Google 账号登录 · Gemini 3 / Claude / GPT-OSS</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5440,7 +5767,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           </div>
           <div class="pv-dock">
             <div class="pv-primary-row">
-              <button type="button" class="btn pv-btn-cta" onclick="antigravityLogin()">🔑 Google 账号登录</button>
+              <button type="button" class="btn pv-btn-cta" onclick="antigravityLogin()">Google 账号登录</button>
               <button type="button" class="btn pv-btn-glass" data-account-file-action="import" onclick="promptImportAccount('antigravity')"><span class="pv-btn-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
             </div>
             <div class="pv-util-dock">
@@ -5454,14 +5781,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
           <div class="pv-models-box">
             <div class="pv-models-head">
               <span class="pv-sub" style="margin:0;">可用模型与配额:</span>
-              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('antigravity')">🔄 同步模型</button>
+              <button type="button" class="btn pv-sync-mini" onclick="syncUniversalModels('antigravity')">同步模型</button>
             </div>
             <div id="models-tags-antigravity" class="pv-models-tags"></div>
           </div>
-          <div id="antigravity-status" class="pv-card-note">
-            走 Google Code Assist 信封协议（<code>/v1internal:streamGenerateContent</code>），不是 Gemini 公开 API。
-            模型与剩余配额由 <code>fetchAvailableModels</code> 实时拉取；系统提示词里含 Claude Code / Claude Agent SDK 的身份行时会自动插 U+200B 打散，否则上游回假 429。
-          </div>
+          <div id="antigravity-status" class="pv-card-note">实时同步可用模型与剩余配额，已自动兼容常见 AI 客户端调用。</div>
         </div>
 
         <!-- 7. Trae (字节跳动) -->
@@ -5471,7 +5795,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="trae-cn"></span>
               <div>
                 <b class="pv-name">Trae</b>
-                <span class="pv-sub">系统浏览器登录 · 设备绑定 · 支持加密备份迁移</span>
+                <span class="pv-sub">浏览器登录 · 支持多账号与备份迁移</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5507,7 +5831,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span id="model-pool-summary-trae-cn" class="pv-sub" style="margin:0;">官方云端模型池:</span>
             </div>
             <div id="models-tags-trae-cn" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
         </div>
@@ -5519,7 +5843,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span data-provider-logo="doubao-work"></span>
               <div>
                 <b class="pv-name">豆包工作</b>
-                <span class="pv-sub">电脑版办公模式（aid=497858）· 实时倍率同步 · 工具调用 &amp; 图片 · 临时会话自动清理</span>
+                <span class="pv-sub">办公模式 · 支持工具调用、图片与实时倍率同步</span>
               </div>
             </div>
             <div class="pv-head-right">
@@ -5545,11 +5869,12 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               <span id="model-pool-summary-doubao-work" class="pv-sub" style="margin:0;">官方云端模型池:</span>
             </div>
             <div id="models-tags-doubao-work" class="pv-models-tags">
-              <span style="font-size: 0.72rem; color: var(--text-muted);">⚡ 正在加载模型池...</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
           <div class="pv-card-note">
-            支持应用内官方登录或粘贴浏览器完整 Cookie（须含 <code>sessionid</code> / <code>sessionid_ss</code>）；每日签到状态仅只读展示（不会自动触发会作废额度的网页签到接口），如需领每日 200 额度请使用豆包电脑版。
+            支持应用内登录或粘贴浏览器 Cookie（需含 <code>sessionid</code>）。
+            <details class="ui-more-details"><summary>签到与额度说明</summary><div class="ui-more-body">每日签到仅做只读展示，如需领取每日 200 额度请使用豆包电脑版。</div></details>
           </div>
         </div>
         <!-- 卡片列表结束 -->
@@ -5558,11 +5883,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       <!-- 底部折叠：传统商业 API Key 配置 (极少使用，默认折叠) -->
       <details id="commercial-keys-details" style="margin-top: 16px;">
         <summary style="font-size: 0.82rem; color: var(--text-muted); cursor: pointer; font-weight: 600;">
-          🔑 需要配置传统商业付费 API Key (OpenAI / Anthropic / SiliconFlow)？点击展开
+          配置商业付费 API Key（OpenAI / Anthropic / SiliconFlow）
         </summary>
         <div style="margin-top: 14px;">
           <div style="display: flex; justify-content: flex-end; margin-bottom: 10px;">
-            <button class="btn btn-outline" style="font-size: 0.75rem; padding: 4px 12px;" onclick="saveProviders()">💾 保存 Key 配置</button>
+            <button class="btn btn-outline" style="font-size: 0.75rem; padding: 4px 12px;" onclick="saveProviders()">保存 Key 配置</button>
           </div>
           <div id="commercial-keys-container"></div>
         </div>
@@ -5586,9 +5911,9 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       </div>
 
       <div class="route-guide-popover" id="route-guide-popover" hidden inert>
-        <div class="route-guide-title">虚拟路由工作原理</div>
-        <div>一个路由组就是一个「虚拟模型」，客户端填 <code>group/组id</code> 就能用。成员从<b>已入池且已同步模型的供应商</b>里挑，前一个调不动会自动无感换下一个。</div>
-        <div class="route-guide-sub"><b>裸模型兜底：</b>仅影响不带 <code>provider/</code> 前缀的模型；找不到已列出模型时开启后尝试第一家配置了密钥的供应商。关闭时返回错误；显式填 <code>provider/model</code> 和 <code>group/组id</code> 的路由不受影响。</div>
+        <div class="route-guide-title">虚拟路由说明</div>
+        <div>每个路由组是一个虚拟模型，客户端填入 <code>group/组id</code> 即可使用；前一个目标不可用时会自动切换下一个。</div>
+        <div class="route-guide-sub"><b>裸模型兜底：</b>仅对不带 <code>provider/</code> 前缀的请求生效，开启后会回退到首个可用供应商（显式指定 <code>provider/model</code> 或 <code>group/组id</code> 不受影响）。</div>
       </div>
 
       <div class="route-sec-label">
@@ -5650,7 +5975,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
 
       <div class="route-compat-tools">
         <div class="model-list-tools"><input id="group-model-search" type="search" aria-label="搜索路由目标模型" placeholder="搜索模型名称或 ID" oninput="onGroupModelFilterChange()"><select id="group-model-provider" aria-label="筛选路由目标供应商" onchange="onGroupModelFilterChange()"><option value="">全部供应商</option></select><label><input id="group-models-all" type="checkbox" onchange="onGroupModelFilterChange()">查看全部（含未暴露模型）</label></div>
-        <p class="model-list-note">默认跟随已保存的模型白名单；查看全部仅改变候选列表，不改白名单，也不删除已有目标。</p>
+        <p class="model-list-note">默认只显示已暴露模型；勾选「查看全部」仅扩充候选，不改白名单与已有目标。</p>
       </div>
       <div id="groups-container"></div>
     </section>
@@ -5840,7 +6165,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
             <div class="insight-acc-body" id="insight-acc-exposed" hidden inert>
               <div class="insight-acc-inner">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0;">
-                  <span style="font-size:12.5px;color:var(--text-muted);line-height:1.5;flex:1 1 200px;">开启后，<code>/v1/models</code> 仅列出勾选模型（未勾选仍可正常转发）。</span>
+                  <span style="font-size:12.5px;color:var(--text-muted);line-height:1.5;flex:1 1 200px;">开启后，<code>/v1/models</code> 仅展示勾选的模型（未勾选仍可按完整 ID 调用）。</span>
                   <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text);cursor:pointer;white-space:nowrap;">
                     <input type="checkbox" role="switch" id="exposed-enabled" onchange="onExposedToggle()">
                     只暴露勾选
@@ -5878,35 +6203,35 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
                 <!-- think-tags -->
                 <div class="mw-subbox">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                    <span class="mw-subbox-title">think-tags 思维链</span>
+                    <span class="mw-subbox-title">思维链整理</span>
                     <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);cursor:pointer;">
                       <input type="checkbox" role="switch" id="mw-think-on" onchange="if(typeof updateInsightSummaries==='function')updateInsightSummaries()"> 启用
                     </label>
                   </div>
                   <div class="mw-subbox-note">
-                    <b>strip</b> 把正文里的 <code>&lt;think&gt;…&lt;/think&gt;</code> 抽到 reasoning_content；<b>toContent</b> 反过来包回正文。
+                    统一转换正文 <code>&lt;think&gt;</code> 标签与推理字段，方便客户端展示思考过程。
                   </div>
                   <select id="mw-think-mode" class="insight-field">
-                    <option value="strip">strip —— 正文里的 &lt;think&gt; 抽到 reasoning</option>
-                    <option value="toContent">toContent —— reasoning 包成 &lt;think&gt; 放正文</option>
+                    <option value="strip">正文 &lt;think&gt; 抽到推理字段（strip）</option>
+                    <option value="toContent">推理字段包成 &lt;think&gt; 放回正文（toContent）</option>
                   </select>
                 </div>
 
                 <!-- word-guard -->
                 <div class="mw-subbox">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                    <span class="mw-subbox-title">word-guard 敏感词</span>
+                    <span class="mw-subbox-title">敏感词过滤</span>
                     <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);cursor:pointer;">
                       <input type="checkbox" role="switch" id="mw-guard-on" onchange="if(typeof updateInsightSummaries==='function')updateInsightSummaries()"> 启用
                     </label>
                   </div>
                   <div class="mw-subbox-note">
-                    同时扫描发送与回复内容，按词表打码或拦截（与隐私凭据脱敏独立）。
+                    对请求和回复按词表打码或拦截（独立于隐私页的密钥脱敏）。
                   </div>
                   <div style="display:flex;gap:8px;margin-bottom:8px;">
                     <select id="mw-guard-mode" class="insight-field" style="flex:1;">
-                      <option value="mask">mask —— 打码后继续</option>
-                      <option value="block">block —— 直接拒绝</option>
+                      <option value="mask">打码后放行（mask）</option>
+                      <option value="block">直接拒绝（block）</option>
                     </select>
                     <input id="mw-guard-with" type="text" placeholder="替换成" class="insight-field" style="width:100px;flex:none;">
                   </div>
@@ -5918,7 +6243,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
                 <div class="mw-subbox">
                   <div class="mw-subbox-title">别名映射 · 参数覆盖 · 统一提示词</div>
                   <div class="mw-subbox-note">
-                    <b>model-map</b>（每行 <code>别名=真实模型</code>）、<b>param-override</b> 统一覆盖温度与上限、<b>system-prompt</b> 统一注入系统提示。
+                    支持模型别名（每行 <code>别名=真实模型</code>）、默认生成参数与全局系统提示词（留空不生效）。
                   </div>
                   <textarea id="mw-model-map" rows="2" placeholder="例如 fast=workbuddy/hy3" class="insight-field insight-field-mono"></textarea>
                   <div style="display:flex;gap:8px;margin-top:6px;">
@@ -5960,7 +6285,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
             <div class="insight-acc-body" id="insight-acc-guard" hidden inert>
               <div class="insight-acc-inner">
                 <p style="font-size:12px;color:var(--text-muted);line-height:1.6;margin:10px 0 12px;">
-                  对齐 magpie 的 maxInputTokens / maxOutputTokens 语义：超限时自动裁剪较早历史并保留 system 与最近对话，通过 <code>X-Magpie-Context-*</code> 回传结果。
+                  超出上下文上限时自动裁剪较早历史，始终保留系统提示与最近对话；设为 0 表示不限制。
                 </p>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
                   <label style="font-size:13px;color:var(--text);font-weight:600;">启用上下文保护</label>
@@ -5993,11 +6318,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
                   </div>
                 </div>
                 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
-                  <button class="btn btn-primary" style="flex:1;" onclick="saveGuard()">💾 保存网关设置</button>
-                  <button class="btn" style="flex:0 0 auto;" onclick="previewGuard()">🔍 预览裁剪</button>
+                  <button class="btn btn-primary" style="flex:1;" onclick="saveGuard()">保存网关设置</button>
+                  <button class="btn" style="flex:0 0 auto;" onclick="previewGuard()">预览裁剪</button>
                 </div>
                 <div id="guard-status" style="font-size:12px;line-height:1.85;margin-top:12px;"></div>
-                <p id="guard-image-note" style="font-size:11.5px;color:var(--text-muted);line-height:1.65;margin-top:6px;">图片与关联工具回合保留；预算不足时拒绝请求，不自动删图、缩图或下载图片。文字历史仍按设置裁剪。图片请求的 Token 数只估算非图片部分，图片 Token 未计量；字节上限仍计算完整请求。</p>
+                <p id="guard-image-note" style="font-size:11.5px;color:var(--text-muted);line-height:1.65;margin-top:6px;">图片与关联工具回合优先保留；预算不足时拒绝请求（不会自动删图或缩图），图片 Token 暂不计入文本估算，请求体大小按整包计算。</p>
                 <div id="guard-preview" style="font-size:12px;line-height:1.75;margin-top:6px;"></div>
               </div>
             </div>
@@ -6046,14 +6371,14 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
             <div class="insight-acc-body" id="insight-acc-port" hidden inert>
               <div class="insight-acc-inner">
                 <p style="font-size:12px;color:var(--text-muted);line-height:1.6;margin:10px 0 12px;">
-                  默认 <code>3425</code> 与 ETA 等客户端预设一致，不会随备份导入被改写。仅当手机里需要同时运行其他占用 3425 的网关（如 Magpie）时再修改；切换后请到「接入」页同步更新客户端地址。
+                  默认 3425，不随备份被改写；仅需与占用 3425 的其他网关共存时修改，切换后请到「接入」页同步更新客户端地址。
                 </p>
                 <div style="display:flex;gap:8px;align-items:center;">
                   <input type="number" id="gateway-port-input" min="1024" max="65535" step="1" value="3425" placeholder="1024–65535" style="flex:1;min-width:0;">
-                  <button type="button" class="btn btn-primary" style="flex:0 0 auto;min-height:40px;padding:0 14px !important;" onclick="applyCustomGatewayPort()">💾 应用并重启</button>
+                  <button type="button" class="btn btn-primary" style="flex:0 0 auto;min-height:40px;padding:0 14px !important;" onclick="applyCustomGatewayPort()">应用并重启</button>
                 </div>
                 <div style="display:flex;gap:8px;margin-top:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
-                  <button type="button" class="btn" id="gateway-port-reset-btn" style="font-size:12px;min-height:34px;padding:0 12px !important;" onclick="resetDefaultGatewayPort()" disabled>↩️ 恢复默认 3425</button>
+                  <button type="button" class="btn" id="gateway-port-reset-btn" style="font-size:12px;min-height:34px;padding:0 12px !important;" onclick="resetDefaultGatewayPort()" disabled>恢复默认 3425</button>
                   <span id="gateway-port-status" style="font-size:11.5px;color:var(--text-muted);"></span>
                 </div>
               </div>
@@ -6082,8 +6407,8 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
                 </p>
                 <div id="perm-list" style="font-size:0.8rem;line-height:1.6;"></div>
                 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
-                  <button class="btn" style="font-size:12.5px;min-height:36px;padding:0 16px !important;" onclick="loadPermissions()">🔄 刷新状态</button>
-                  <button class="btn" style="font-size:12.5px;min-height:36px;padding:0 16px !important;" onclick="openPermSettings('app')">⚙️ 应用详情</button>
+                  <button class="btn" style="font-size:12.5px;min-height:36px;padding:0 16px !important;" onclick="loadPermissions()">刷新状态</button>
+                  <button class="btn" style="font-size:12.5px;min-height:36px;padding:0 16px !important;" onclick="openPermSettings('app')">应用详情</button>
                 </div>
               </div>
             </div>
@@ -6182,7 +6507,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         </div>
         <div class="priv-live-bar">
           <div id="privacy-live" class="priv-live-text"></div>
-          <button type="button" class="btn priv-pill-btn" onclick="loadPrivacy()">🔄 刷新状态</button>
+          <button type="button" class="btn priv-pill-btn" onclick="loadPrivacy()">刷新状态</button>
         </div>
       </div>
 
@@ -6265,7 +6590,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       <div class="card" id="privacy-custom-card">
         <div class="priv-card-head">
           <div class="priv-card-title">自定义正则</div>
-          <span class="priv-sub-note">每行一条 · 失焦自动保存</span>
+          <span class="priv-sub-note">每行一条 · 编辑后自动保存</span>
         </div>
         <textarea id="pm-custom" class="priv-textarea" rows="3" placeholder="例如：\b\d{10}\b（其它如 10 位订单号、员工工号等任意格式）" onblur="togglePrivacy()"></textarea>
         <div class="priv-chip-row">
@@ -6285,10 +6610,10 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         </summary>
         <div class="priv-sandbox-body">
           <p class="priv-sub-note" style="margin:0 0 10px;">
-            敏感 Key、邮箱、手机号和密码在离开手机前会被替换，并在回复时无感知原地还原。<b style="color:var(--warn);">结果受上方开关影响</b>，可用来验证是否生效。
+            敏感密钥、邮箱和手机号会在离开手机前脱敏，回复时自动还原；结果受上方开关控制。
           </p>
           <textarea id="test-mask-input" class="priv-textarea" rows="3" placeholder="输入含 API 密钥、手机号或密码的文本测试..."></textarea>
-          <button type="button" class="btn priv-cta-btn" onclick="testMaskSandbox()">⚡ 模拟脱敏与还原流</button>
+          <button type="button" class="btn priv-cta-btn" onclick="testMaskSandbox()">模拟脱敏与还原流</button>
           <div id="test-mask-verdict" style="margin-top: 10px; font-size: 0.78rem; line-height: 1.6;"></div>
           <div class="priv-sandbox-grid">
             <div class="priv-sandbox-pane">
@@ -7813,7 +8138,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         + '；悬浮窗：' + (k.overlayAttached === true ? '已附着' : '未附着')
         + (k.overlayError ? '；' + escapeHtml(String(k.overlayError)) : '')
         + (nativeAvailable ? ' <button class="btn btn-outline" onclick="openPermSettings(\'overlay\')">悬浮权限设置</button>' : '；请在手机 App 中设置悬浮权限');
-      const audioDetail = '音频：' + (k.audioPlaying === true ? '静音数据写入中（不代表系统保活已生效）' : '未播放')
+      const audioMode = k.mediaSessionActive === true
+        ? (k.audioPausedReason === 'call' ? '通话中已自动礼让暂停，结束后恢复（MediaSession 已激活）'
+          : (k.audioPlaying === true ? 'MediaSession 播放中（微幅无感音轨 · 不代表系统保活已生效）' : 'MediaSession 初始化中'))
+        : (k.audioPlaying === true ? '静音数据写入中（不代表系统保活已生效）' : '未播放');
+      const audioDetail = '音频：' + audioMode
         + (k.audioError ? '；' + escapeHtml(String(k.audioError)) : '');
       return '<div style="margin-top:12px;font-size:0.78rem;"><b>实验性后台保活</b>'
         + '<div style="color:var(--text-muted);font-size:0.72rem;">两项默认关闭，可能增加耗电；效果因系统而异，不能保证后台持续运行。'
@@ -7840,42 +8169,76 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
     }
 
     async function loadPermissions() {
+      const revision = (loadPermissions.revision || 0) + 1;
+      loadPermissions.revision = revision;
       const box = document.getElementById('perm-list');
       try {
         const res = await fetch(API_BASE + '/api/permissions', { cache: 'no-store' });
         const d = await res.json();
-        if (!box) return;
+        if (revision !== loadPermissions.revision) return;
         if (!d.ok || !d.permissions) {
-          box.innerHTML = '<div style="color:var(--text-muted);">暂时读不到权限状态</div>';
+          if (box) box.innerHTML = '<div style="color:var(--text-muted);">暂时读不到权限状态</div>';
           return;
         }
+        if (typeof maybeHandleFreezeUpgradePrompt === 'function') maybeHandleFreezeUpgradePrompt(d);
+        if (typeof renderKeepAliveSurfaces === 'function') renderKeepAliveSurfaces(d);
+        if (!box) return;
         const p = d.permissions;
         const noti = p.notifications || {};
         const batt = p.battery || {};
+        const bg = p.backgroundRestricted || {};
+        const ds = p.dataSaver || {};
+        const psMode = p.powerSave || {};
+        const acc = p.accessibility || {};
         const fgs = p.foregroundService || {};
 
         let html = '';
-        html += permRow(measuredPermission(noti), '通知权限', noti.known === true ? (noti.ok === true ? '系统报告通知可用' : '系统报告通知不可用') : '系统未能确认通知状态', 'notifications');
-        html += permRow(measuredPermission(batt), '电池优化白名单', batt.known === true ? (batt.ignored === true ? '系统报告已加入白名单，仍可能受到其他后台限制' : '系统报告未加入白名单') : '系统未提供查询结果，请手动确认', 'battery');
-        html += permRow(fgs.ok === true, '前台服务类型', fgsDescription(fgs), 'app');
+        const notiDesc = noti.channelBlocked === true
+          ? '常驻网关通知渠道已被屏蔽，后台服务极易被系统冻结'
+          : (noti.known === true ? (noti.ok === true ? '系统报告通知可用' : '系统报告通知不可用') : '系统未能确认通知状态');
+        html += permRow(measuredPermission(noti), '通知权限', notiDesc, noti.channelBlocked === true ? 'channel' : 'notifications');
+        html += permRow(measuredPermission(batt), '电池优化白名单', batt.known === true ? (batt.ignored === true ? '已加入白名单（仍可能受系统后台限制）' : '未加入白名单') : '系统未提供查询结果，请手动确认', 'battery');
+        if (bg.known === true) {
+          html += permRow(bg.restricted !== true, '系统后台运行限制', bg.restricted === true ? '系统当前将本应用设为「禁止后台运行」，会直接冻结服务' : '系统未标记禁止后台运行', 'powersave');
+        }
+        if (ds.known === true) {
+          html += permRow(ds.restricted !== true, '后台流量权限', ds.restricted === true ? '流量节省程序已拦截本应用后台联网' : '允许后台正常联网', 'datasaver');
+        }
+        if (psMode.known === true && psMode.active === true) {
+          html += infoRow('warn', '全局省电模式', '手机当前已开启省电模式，部分机型会在后台强制收紧网络与线程调度', '⚠️ 已开启');
+        }
         const auto = p.autostart || {}, ps = p.powersave || {};
-        html += ackRow('自启动', '如系统提供此选项，请允许本应用自启动；系统未验证', 'autostart', auto.acked === true, auto.ackedAt || 0, '');
-        html += ackRow('省电策略', '允许后台运行；入口可能因系统版本不同，请按页面提示查找；系统未验证', 'powersave', ps.acked === true, ps.ackedAt || 0, '');
+        html += ackRow('自启动', '如系统提供此选项，请允许自启动；系统未验证', 'autostart', auto.acked === true, auto.ackedAt || 0, '');
+        html += ackRow('省电策略', '请在应用详情中设为无限制 / 允许完全后台行为；系统未验证', 'powersave', ps.acked === true, ps.ackedAt || 0, '');
+        const accOk = acc.enabled === true ? true : 'info';
+        const accDesc = acc.enabled === true
+          ? ('已开启无障碍防冻结通道' + (acc.running === true ? '（系统已绑定）' : '（等待系统绑定）'))
+          : '可选防冻结通道：不读取屏幕内容，仅用于重度杀后台机型防止墓碑冻结';
+        html += permRow(accOk, '无障碍保活通道（可选）', accDesc, 'accessibility', acc.enabled === true ? '管理' : '去开启');
+        html += '<div style="margin-top:10px;font-size:0.74rem;line-height:1.75;color:var(--text-muted);">' + backgroundBrandHint(p.rom) + '</div>';
         if (typeof backgroundExperimentHtml === 'function') html += backgroundExperimentHtml(p.backgroundKeepAlive, !!(window.AllInNative && typeof window.AllInNative.configureBackgroundKeepAlive === 'function'));
         const wd = d.watchdog || {};
+        const fr = d.freeze || (d.service && d.service.health && d.service.health.freeze) || {};
         const wi = watchdogInfo(wd);
-        html += infoRow(wi.tone, '防冻结守护进程', wi.desc, wi.badge);
         const fi = freezeRecordInfo(wd);
-        html += infoRow(fi.tone, '最近一次冻结记录', fi.desc, fi.badge);
         const ki = keepaliveInfo(p.keepalive || d.keepalive);
-        html += infoRow(ki.tone, '定时自检（无 root 保活）', ki.desc, ki.badge);
-        html += '<div style="display:flex;gap:8px;margin:2px 0 6px;"><button class="btn btn-outline" onclick="keepalivePing()">立即自检</button><button class="btn btn-outline" onclick="loadPermissions()">刷新</button></div>';
-        html += '<div style="margin-top:12px;font-size:0.74rem;line-height:1.75;color:var(--text-muted);">' + backgroundBrandHint(p.rom) + '</div>';
         const si = serviceHealthState(d.service);
+        html += '<details class="ui-more-details"><summary>后台保活与系统运行详情</summary><div class="ui-more-body">';
+        html += permRow(fgs.ok === true, '前台服务类型', fgsDescription(fgs), 'app');
+        if (typeof selfFreezeDetailsHtml === 'function') html += selfFreezeDetailsHtml(fr);
+        html += infoRow(wi.tone, '防冻结守护进程', wi.desc, wi.badge);
+        html += infoRow(fi.tone, '最近一次冻结记录', fi.desc, fi.badge);
+        html += infoRow(ki.tone, '定时自检（无 root 保活）', ki.desc, ki.badge);
+        html += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 6px;"><button class="btn btn-outline" onclick="keepalivePing()">立即自检</button><button class="btn btn-outline" onclick="if(typeof repairGatewayKeepAlive===\'function\')repairGatewayKeepAlive()">修复监听</button><button class="btn btn-outline" onclick="loadPermissions()">刷新</button></div>';
         html += infoRow(si.tone, '服务状态', serviceHealthInfo(d.service), si.badge);
+        html += '</div></details>';
         box.innerHTML = html;
         if (typeof updateInsightSummaries === 'function') {
-          const permHealthy = (noti.known !== true || noti.ok === true) && (batt.known !== true || batt.ignored === true) && fgs.ok === true;
+          const permHealthy = (noti.known !== true || noti.ok === true)
+            && (batt.known !== true || batt.ignored === true)
+            && !(bg.known === true && bg.restricted === true)
+            && !(ds.known === true && ds.restricted === true)
+            && fgs.ok === true;
           updateInsightSummaries({ perm: { healthy: permHealthy } });
         }
       } catch (e) {
@@ -8208,6 +8571,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         + row('入口类型', c.entry === 'panel-test' ? '普通模型测试接口' : '模型 API（也可能是面板流式自测）')
         + row('尝试发送的模型', typeof c.sentModel === 'string' ? diagnosticText(c.sentModel) : '未发送或未记录')
         + row('账号对照标识', diagnosticText(c.accountRef))
+        + (c.accountRoute ? row('账号选择原因', {allocate:'按账号策略分配',bound:'续用会话账号',fallback:'重新选择账号'}[c.accountRoute] || '未记录') : '')
         + row('请求形态（规范化后）', '消息 ' + count(c.messageCount) + ' · 系统消息 ' + flag(c.systemPresent) + ' · 工具 ' + count(c.toolCount) + ' · 流式 ' + flag(c.stream) + ' · 思考 ' + diagnosticText(c.effort))
         + row('响应来源', sources[c.source] || '未记录')
         + row('生成请求发送次数', count(c.physicalSends))
@@ -11283,6 +11647,22 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       return {switchSeg, switchSub, toggleAcc, toggleAudit, updateSummaries};
     })();
     function switchInsightSeg(key) { insightWorkspace.switchSeg(key); }
+    function openOverviewStatTarget(kind) {
+      if (kind === 'privacy') {
+        switchTab('privacy');
+        return;
+      }
+      switchTab('insight');
+      if (kind === 'guard') {
+        switchInsightSeg('policy');
+        const body = document.getElementById('insight-acc-guard');
+        const trigger = document.querySelector('#guard-card .insight-acc-trigger');
+        if (body && body.hidden && trigger) toggleInsightAcc(trigger);
+        document.getElementById('guard-card')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      switchInsightSeg('usage');
+    }
     function switchInsightSub(group, key) { insightWorkspace.switchSub(group, key); }
     function toggleInsightAcc(trigger) {
       if (trigger) trigger.dataset.userToggled = '1';
@@ -11442,7 +11822,8 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
     }
     window.addEventListener('popstate', function(){
       if (wbtVisible()) { showWorkBuddyTasks(false, true); return; }
-      if (checkinVisible()) showCheckinCenter(false, true);
+      if (checkinVisible()) { showCheckinCenter(false, true); return; }
+      if (typeof keepAliveVisible === 'function' && keepAliveVisible()) showKeepAliveCenter(false, true);
     });
     function wbtHeaders() { return Object.assign({'Content-Type':'application/json'}, typeof dashboardHeaders === 'function' ? dashboardHeaders() : {}); }
     async function wbtPeekSummary() {
@@ -11496,7 +11877,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         if (errEl) { errEl.textContent = '刷新任务列表失败，请检查网络连接'; errEl.hidden = false; }
       } finally {
         wbtBusy = false;
-        if (btn) { btn.disabled = false; btn.textContent = '↻ 全部刷新'; }
+        if (btn) { btn.disabled = false; btn.textContent = '刷新状态'; }
       }
     }
     async function wbtStart(mode, accountId) {
@@ -11544,7 +11925,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       if (!tasks.length) return Number(acc && acc.potentialCredit || 0);
       let sum = 0;
       tasks.forEach(tk => {
-        if (!tk || tk.locked || tk.claimed || tk.manual_only) return;
+        if (!tk || tk.locked || tk.claimed) return;
         if (tk.claimable) { sum += Number(tk.credit || 0); return; }
         if (!tk.automated) return;
         if (tk.tier === 2 && !tier2On) return;
@@ -11696,19 +12077,20 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
             const tasks = Array.isArray(acc.tasks) ? acc.tasks : [];
             const taskByCode = {};
             tasks.forEach(tk => { if (tk && tk.task_code) taskByCode[tk.task_code] = tk; });
-            const mainTasks = tasks.filter(tk => tk && !tk.locked && !(tier2On && tk.tier === 2));
+            const mainTasks = tasks.filter(tk => tk && !(tier2On && tk.tier === 2));
             if (!mainTasks.length && !tier2On) {
               const tip = document.createElement('div');
               tip.style.gridColumn = '1 / -1';
               tip.style.fontSize = '11.5px';
               tip.style.color = 'var(--text-muted)';
               tip.style.padding = '4px 2px';
-              tip.textContent = acc.error ? ('读取失败：' + acc.error + '（可点右上角刷新重试）') : (acc.loaded ? '当前无下发任务' : '点击右上角「全部刷新」读取详细任务状态');
+              tip.textContent = acc.error ? ('读取失败：' + acc.error + '（可点右上角刷新重试）') : (acc.loaded ? '当前无下发任务' : '点击右上角「刷新状态」读取详细任务状态');
               grid.appendChild(tip);
             } else {
               mainTasks.forEach(tk => {
+                const isLocked = !!tk.locked;
                 const pill = document.createElement('div');
-                pill.className = 'wbt-task-pill' + (tk.tier === 2 && !tier2On && !tk.claimed ? ' muted' : '');
+                pill.className = 'wbt-task-pill' + ((isLocked || (tk.tier === 2 && !tier2On && !tk.claimed)) ? ' muted' : '');
                 const label = document.createElement('span');
                 label.textContent = tk.title || tk.task_code;
                 const rightWrap = document.createElement('div');
@@ -11716,7 +12098,11 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
                 rightWrap.style.alignItems = 'center';
                 rightWrap.style.gap = '5px';
                 rightWrap.style.flexShrink = '0';
-                if (tk.tier === 2 && !tier2On && !tk.claimed) {
+                if (isLocked) {
+                  const st = document.createElement('small');
+                  st.textContent = '未解锁';
+                  rightWrap.appendChild(st);
+                } else if (tk.tier === 2 && !tier2On && !tk.claimed) {
                   const st = document.createElement('small');
                   st.textContent = '未启用';
                   rightWrap.appendChild(st);
@@ -11726,7 +12112,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
                   rightWrap.appendChild(cr);
                 }
                 const d = document.createElement('i');
-                d.className = 'wbt-dot ' + (tk.claimed ? 'green' : (tk.claimable ? 'indigo' : (tk.tier === 2 ? 'amber' : '')));
+                d.className = 'wbt-dot ' + (isLocked ? '' : (tk.claimed ? 'green' : (tk.claimable ? 'indigo' : (tk.tier === 2 ? 'amber' : ''))));
                 rightWrap.appendChild(d);
                 pill.appendChild(label);
                 pill.appendChild(rightWrap);
@@ -11740,7 +12126,7 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
               const sh = document.createElement('div');
               sh.className = 'wbt-tier2-head';
               const stTitle = document.createElement('strong');
-              stTitle.textContent = 'Tier 2 · 真实短对话（4 项）';
+              stTitle.textContent = '短对话进阶任务（4 项）';
               let activeCnt = 0, doneCnt = 0;
               WBT_TIER2_SPECS.forEach(sp => {
                 const hit = taskByCode[sp.code];
@@ -12050,6 +12436,10 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
       if (typeof glassMenu !== 'undefined') glassMenu.dismiss(false, false);
       if (typeof disclosureMotion !== 'undefined') disclosureMotion.finishAll();
       if (typeof checkinVisible === 'function' && checkinVisible()) showCheckinCenter(false, true, true);
+      if (typeof keepAliveVisible === 'function' && keepAliveVisible() && !window.__kaCrossTabOpening) {
+        keepAliveReturnTab = null;
+        showKeepAliveCenter(false, true, true);
+      }
       const advanced = document.getElementById('gateway-advanced-view');
       if (advanced && !advanced.hidden) showGatewayAdvanced(false, true);
       try {
@@ -12829,7 +13219,10 @@ html[data-theme="dark"] .priv-ico.tone-violet { background: rgba(167, 139, 250, 
         const data = await res.json();
         if (revision !== statusRevision || gatewayTogglePending) return;
         document.getElementById('stat-total-req').innerText = data.totalRequests || 0;
-        document.getElementById('stat-total-tokens').innerText = (data.totalTokens || 0).toLocaleString();
+        const totalTokens = Number(data.totalTokens) || 0;
+        const tokEl = document.getElementById('stat-total-tokens');
+        tokEl.innerText = totalTokens >= 1000000 ? (totalTokens / 1000000).toFixed(2) + 'M' : totalTokens.toLocaleString();
+        tokEl.title = totalTokens.toLocaleString() + ' tokens';
         document.getElementById('stat-total-masked').innerText = data.totalMasked || 0;
         const droppedEl = document.getElementById('stat-total-dropped');
         if (droppedEl) droppedEl.innerText = data.contextDropped || 0;
@@ -13229,11 +13622,11 @@ function openCustomEditor(id='') {
   const name=field('名称',p.name);name.maxLength=80;name.required=true;
   // Provider identity stays internal; users only name their supplier.
   const base=field('API 根地址',p.baseUrl,'url');base.placeholder='https://api.example.com/v1';base.required=true;
-  const note=document.createElement('p');note.className='custom-api-help';note.textContent='根域名会补 /v1；已有路径保持原样。可粘贴完整 /chat/completions、/responses 或 /messages 地址，保存时去掉末尾接口路径。HTTP 不加密，只在可信网络使用。';box.appendChild(note);
+  const note=document.createElement('p');note.className='custom-api-help';note.textContent='根域名会自动补齐 /v1；也可直接粘贴完整的对话接口地址。HTTP 明文连接仅限可信内网使用。';box.appendChild(note);
   function select(label,options,value) {const wrap=document.createElement('label');wrap.className='custom-api-field';const text=document.createElement('span');text.textContent=label;const input=document.createElement('select');for(const [v,n]of options){const option=document.createElement('option');option.value=v;option.textContent=n;input.appendChild(option);}input.value=value;wrap.append(text,input);box.appendChild(wrap);return input;}
   const protocol=select('上游协议',[['openai','OpenAI Chat Completions'],['responses','OpenAI Responses'],['anthropic','Anthropic Messages']],p.protocol);
   const auth=select('认证方式',[['auto','标准认证（OpenAI Bearer / Anthropic x-api-key）'],['headers','仅自定义请求头'],['none','无认证（本地模型等）']],p.authMode);
-  const key=field('API Key（每行一个，留空保留已存 Key）','','password');key.autocomplete='new-password';
+  const key=field('API Key（留空保持已存 Key）','','password');key.autocomplete='new-password';
   // API keys commonly contain punctuation; newline-separated multi-key input is an explicit textarea.
   const keysText=document.createElement('textarea');keysText.rows=2;keysText.placeholder='多个新 Key 每行一个；留空不改已有 Key';keysText.autocomplete='off';keysText.setAttribute('aria-label','API Key 列表');keysText.hidden=true;
   const many=document.createElement('button');many.type='button';many.className='btn btn-outline';many.textContent='填写多个 Key';many.onclick=()=>{keysText.hidden=!keysText.hidden;key.hidden=!keysText.hidden;many.textContent=keysText.hidden?'填写多个 Key':'填写单个 Key';};box.append(many,keysText);
@@ -13246,7 +13639,7 @@ function openCustomEditor(id='') {
   const fetchModels=document.createElement('button');fetchModels.type='button';fetchModels.className='btn btn-primary';fetchModels.textContent='拉取云端模型';fetchModels.setAttribute('data-custom-fetch-models','');toolbar.appendChild(fetchModels);
   const selectAll=document.createElement('button');selectAll.type='button';selectAll.className='btn btn-outline';selectAll.textContent='全选';
   const selectNone=document.createElement('button');selectNone.type='button';selectNone.className='btn btn-outline';selectNone.textContent='全不选';toolbar.append(selectAll,selectNone);modelArea.appendChild(toolbar);
-  const modelHelp=document.createElement('p');modelHelp.className='custom-api-help';modelHelp.textContent='先填好 API 地址、Key 和需要的请求头，再拉取。新候选默认不勾选，只把勾选的模型入池；已有选择保留。此操作只读取目录，不发送推理请求。';modelArea.appendChild(modelHelp);
+  const modelHelp=document.createElement('p');modelHelp.className='custom-api-help';modelHelp.textContent='先填好地址、Key 与请求头再拉取（只读目录，不耗额度）；新拉取的模型需勾选才会入池。';modelArea.appendChild(modelHelp);
   const search=document.createElement('input');search.type='search';search.placeholder='搜索模型';search.setAttribute('aria-label','搜索云端模型');modelArea.appendChild(search);
   const modelStatus=document.createElement('p');modelStatus.className='custom-api-help';modelStatus.setAttribute('role','status');modelStatus.setAttribute('data-custom-model-count','');modelArea.appendChild(modelStatus);
   const chips=document.createElement('div');chips.className='custom-model-chips';chips.setAttribute('data-custom-model-chips','');modelArea.appendChild(chips);
@@ -13274,7 +13667,7 @@ function openCustomEditor(id='') {
   }catch(error){if(customEditor===editor&&serial===previewSerial)modelStatus.textContent=error.name==='AbortError'?'查询已取消，原勾选保留':error.message;}
   finally{if(customEditor===editor&&serial===previewSerial)fetchModels.disabled=false;}};
   const hTitle=document.createElement('h4');hTitle.textContent='请求头';box.appendChild(hTitle);
-  const help=document.createElement('p');help.className='custom-api-help';help.textContent='预设仅作可编辑模板，不覆盖已填写的同名值，也不保证供应商放行。已保存的请求头值不回显；留空或未编辑保持原值，删除行才移除。认证请求头须选「仅自定义请求头」，危险传输头会被拒绝。';box.appendChild(help);
+  const help=document.createElement('p');help.className='custom-api-help';help.textContent='预设仅作模板且不覆盖已有值；已保存请求头值默认隐藏（留空保持原样），需在上方选「仅自定义请求头」来发送认证头。';box.appendChild(help);
   const presets=select('请求头预设',[['','选择预设…'],...CUSTOM_HEADER_PRESETS.map((x,i)=>[String(i),x.name])],'');
   const headers=document.createElement('div');headers.className='custom-api-headers';box.appendChild(headers);
   function drawHeaders() {headers.replaceChildren();for(const row of rows){const line=document.createElement('div');line.className='custom-api-header-row';const origName=row[0];const secret=/^allin-secret-ref:[0-9a-f]{64}$/i.test(row[1]);const origRef=secret?row[1]:'';const h=document.createElement('input');h.value=row[0];h.placeholder='Header-Name';h.setAttribute('aria-label','请求头名称');h.oninput=()=>{row[0]=h.value;if(secret&&row[0]!==origName&&row[1]===origRef)row[1]=value.value||'';};const value=document.createElement('input');value.type='password';value.value=secret?'':row[1];value.placeholder=secret?'已保存，留空保持':'Value';value.setAttribute('aria-label','请求头值');value.autocomplete='new-password';value.oninput=()=>{row[1]=value.value||(secret&&row[0]===origName?origRef:'');};const del=document.createElement('button');del.type='button';del.textContent='移除';del.className='btn btn-outline';del.onclick=()=>{rows.splice(rows.indexOf(row),1);drawHeaders();};line.append(h,value,del);headers.appendChild(line);}}
@@ -13316,7 +13709,7 @@ async function removeCustomProvider(id) {
       const keys = new Set((Array.isArray(p.keys) ? p.keys : []).map(k => typeof k === 'string' ? k.trim() : (k && typeof k === 'object' && typeof k.key === 'string' ? k.key.trim() : '')).filter(Boolean));
       const accounts = (Array.isArray(p.accounts) ? p.accounts : []).filter(a => a && typeof a === 'object' && !Array.isArray(a) && ['token','access','accessToken','refresh','refreshToken','jwt','apiKey'].some(k => typeof a[k] === 'string' && a[k].trim()));
       // Saved disabled accounts remain manageable; expired login mirrors alone are not accounts.
-      const models = ['minimax-code', 'codex'].includes(p.id) ? providerModelCardCatalog(p, mediaModelsFor(p.id)).models : p.models;
+      const models = ['minimax-code', 'codex', 'workbuddy', 'workbuddy-ai'].includes(p.id) && typeof providerModelCardCatalog === 'function' ? providerModelCardCatalog(p, mediaModelsFor(p.id)).models : p.models;
       const codexKeys = p.id === 'codex' ? appConfig?.codexIndependentKeyCount : undefined;
       return {keys:accountRequired ? 0 : (codexKeys ?? keys.size), accounts:accounts.length, models:Array.isArray(models) ? models.length : 0};
     }
@@ -13451,6 +13844,8 @@ async function removeCustomProvider(id) {
         return !!(node && !node.hidden && node.style.display && node.style.display !== 'none');
       };
       if (visible('port-conflict-modal')) { closePortConflictModal(true); return true; }
+      const freezeModal = document.getElementById('freeze-upgrade-modal');
+      if (freezeModal && !freezeModal.hidden && typeof closeFreezeUpgradeModal === 'function') { closeFreezeUpgradeModal(); return true; }
       if (visible('dup-account-modal')) { closeDupModal(); return true; }
       if (visible('inapp-login-modal')) { closeInAppLogin(); return true; }
       const routeSheet = document.getElementById('route-picker-backdrop');
@@ -13467,6 +13862,11 @@ async function removeCustomProvider(id) {
       if (overview && overview.classList.contains('active') && wbTasks && !wbTasks.hidden) { showWorkBuddyTasks(false); return true; }
       const checkin = document.getElementById('checkin-center-view');
       if (overview && overview.classList.contains('active') && checkin && !checkin.hidden) { showCheckinCenter(false); return true; }
+      const keepAliveView = document.getElementById('keepalive-center-view');
+      if (overview && overview.classList.contains('active') && keepAliveView && !keepAliveView.hidden && typeof showKeepAliveCenter === 'function') {
+        showKeepAliveCenter(false);
+        return true;
+      }
       const advanced = document.getElementById('gateway-advanced-view');
       if (overview && overview.classList.contains('active') && advanced && !advanced.hidden) {
         showGatewayAdvanced(false);
@@ -13526,7 +13926,7 @@ async function removeCustomProvider(id) {
         const actions=document.createElement('div');actions.className='custom-api-actions';
         for(const [label,fn]of [['编辑配置',()=>openCustomEditor(p.id)],['选择模型',()=>openCustomEditor(p.id)],['删除供应商',()=>removeCustomProvider(p.id)]]){const button=document.createElement('button');button.type='button';button.className='btn btn-outline';button.textContent=label;button.onclick=fn;button.disabled=providerWrites.has(p.id);actions.appendChild(button);}info.appendChild(actions);
         const modelList=document.createElement('p');modelList.textContent='模型（'+(p.models||[]).length+'）：'+(p.models||[]).slice(0,60).join('、')+((p.models||[]).length>60?' …':'');modelList.style.overflowWrap='anywhere';info.appendChild(modelList);
-        const help=document.createElement('p');help.textContent='客户端显示真实模型名；重名时附简短供应商区分。编辑菜单可拉取并勾选模型，只有勾选项入池。旧调用地址继续兼容选中模型。';info.appendChild(help);return;
+        const help=document.createElement('p');help.textContent='客户端显示真实模型名（重名时附供应商区分）；仅勾选入池的模型可被调用。';info.appendChild(help);return;
       }
       const c = providerCounts(p), desc = document.createElement('p'); desc.textContent = '账号 ' + c.accounts + ' · Key ' + c.keys + ' · 模型 ' + c.models + '（配置） · ' + (providerConfigured(p) ? '已配置' : '待接入'); info.appendChild(desc);
       if (c.accounts) { const b = document.createElement('button'); b.className = 'btn btn-outline'; b.textContent = '管理账号'; b.onclick = () => manageProviderAccounts(p.id); info.appendChild(b); }
@@ -13557,7 +13957,7 @@ async function removeCustomProvider(id) {
         button.onclick = () => saveAccountRouting(provider.id,value); options.appendChild(button);
       }); area.appendChild(options);
       const help = document.createElement('p'); help.style.cssText = 'font-size:.76rem;line-height:1.7;color:var(--text-muted);margin:0;';
-      help.textContent = '订阅账号池：新对话按所选策略分配，找到成功账号后，续聊及工具回传保持该账号；确认限流、额度不足或账号失效后才安全接替。优先识别明确会话或线程标识；无标识时，可用已成功回复的完整历史衔接续聊。同首句不合并，歧义、历史丢失或超限时重新分配。均衡优先比较可信额度，数据不全时比较近期 Token 和在途负载；到期数据缺失时回退均衡。每笔请求用量不同，不能保证积分严格等额。设置只作用于本供应商。普通 API Key 的会话保持由高级设置控制。'; area.appendChild(help);
+      help.textContent = '新对话按所选策略分配，成功后在同一会话内优先沿用；限流或失效时自动切换。由于单次耗额不同，不能保证积分严格等额（仅对当前供应商生效）。'; area.appendChild(help);
       const status = document.createElement('p'); status.setAttribute('role','status'); status.style.cssText = 'font-size:.74rem;color:var(--text-muted);overflow-wrap:anywhere;'; status.textContent = '展开后可查看当前分配依据。'; area.appendChild(status);
       area.ontoggle = async () => { if (!area.open) { accountRoutingExpanded.delete(provider.id); return; } accountRoutingExpanded.add(provider.id); status.textContent = '正在读取分配依据…';
         try { const response = await fetch(API_BASE + '/api/providers/account-routing?provider=' + encodeURIComponent(provider.id)); const data = await response.json();
@@ -13779,16 +14179,26 @@ async function removeCustomProvider(id) {
 
       const nodes = [];
       let animIdx = 0;
+      const iconNode = (pid, label, small) => {
+        if (typeof providerLogoNode === 'function') {
+          const icon = providerLogoNode(pid, label, small);
+          if (icon) { icon.classList.add('hq-icon'); return icon; }
+        }
+        const fb = document.createElement('span');
+        fb.className = 'provider-logo' + (small ? ' provider-logo-small' : '') + ' hq-icon';
+        fb.setAttribute('aria-hidden', 'true');
+        fb.textContent = (String(label || pid).match(/[A-Za-z0-9\u3400-\u9fff]/) || ['?'])[0].toUpperCase();
+        return fb;
+      };
 
       multiGroups.forEach(({ pid, items }) => {
         const li = document.createElement('li'); li.className = 'hq-group';
         li.style.setProperty('--hq-i', String(animIdx++));
         const head = document.createElement('div'); head.className = 'hq-ghead';
         const gname = document.createElement('div'); gname.className = 'hq-gname';
-        const dot = document.createElement('span'); dot.className = 'hq-dot';
         const nameTxt = document.createElement('span'); nameTxt.className = 'hq-gname-text'; nameTxt.textContent = items[0].shortLabel;
         const cnt = document.createElement('span'); cnt.className = 'hq-gcount'; cnt.textContent = items.length + ' 账号';
-        gname.append(dot, nameTxt, cnt);
+        gname.append(iconNode(pid, items[0].shortLabel, true), nameTxt, cnt);
         head.append(gname);
         let groupSum = 0, groupKnown = 0;
         items.forEach(it => { if (it.amount !== null) { groupSum += it.amount; groupKnown++; } });
@@ -13847,9 +14257,8 @@ async function removeCustomProvider(id) {
         li.style.setProperty('--hq-i', String(animIdx++));
         const head = document.createElement('div'); head.className = 'hq-ghead';
         const gname = document.createElement('div'); gname.className = 'hq-gname';
-        const dot = document.createElement('span'); dot.className = 'hq-dot blue';
         const nameTxt = document.createElement('span'); nameTxt.className = 'hq-gname-text'; nameTxt.textContent = item.shortLabel;
-        gname.append(dot, nameTxt);
+        gname.append(iconNode(item.provider, item.shortLabel, true), nameTxt);
         const tag = document.createElement('span'); tag.className = 'hq-gcount'; tag.textContent = item.stale ? '上次结果' : '窗口配额';
         head.append(gname, tag);
         li.append(head);
@@ -13879,11 +14288,13 @@ async function removeCustomProvider(id) {
         li.style.setProperty('--hq-i', String(animIdx++));
         singles.forEach(item => {
           const row = document.createElement('div'); row.className = 'hq-single';
+          const main = document.createElement('div'); main.className = 'hq-single-main';
           const left = document.createElement('div'); left.className = 'hq-single-left';
           const p = document.createElement('span'); p.className = 'hq-single-p'; p.textContent = item.shortLabel;
           const a = document.createElement('span'); a.className = 'hq-single-a'; a.textContent = item.name;
           left.append(p, a);
-          row.append(left, homeQuotaValueNode(item));
+          main.append(iconNode(item.provider, item.shortLabel, false), left);
+          row.append(main, homeQuotaValueNode(item));
           li.append(row);
         });
         nodes.push(li);
@@ -14282,6 +14693,8 @@ async function removeCustomProvider(id) {
         if (!has) { delete autoSynced[pid]; return; }
         if (prev === true) return;
         if (autoSynced[pid]) return;
+        // The gateway schedules OAuth catalog sync after committing the WorkBuddy account.
+        if (pid === 'workbuddy' && (prov?.accounts || []).some(a => a?.type === 'oauth')) return;
         autoSynced[pid] = true;
         syncUniversalModels(pid, true);
       });
@@ -14489,7 +14902,7 @@ async function removeCustomProvider(id) {
       return {text:pid === 'cline' ? '计费' : '—', tone:'unknown'};
     }
     function buildModelTag(pid, modelName, meta) {
-      if (['minimax-code', 'codex'].includes(pid) && meta && ['image', 'video'].includes(meta.media_type)) {
+      if (['minimax-code', 'codex', 'workbuddy', 'workbuddy-ai'].includes(pid) && meta && ['image', 'video'].includes(meta.media_type)) {
         const id = pid + '/' + modelName;
         const tag = document.createElement('button');
         tag.type = 'button';
@@ -14534,13 +14947,23 @@ async function removeCustomProvider(id) {
     function mediaModelsFor(pid) {
       if (pid === 'codex') return appConfig?.codexImageModels;
       if (pid === 'minimax-code') return appConfig?.miniMaxMediaModels;
+      if (pid === 'workbuddy' || pid === 'workbuddy-ai') return appConfig?.workBuddyImageModels;
       return [];
     }
 
     function providerModelCardCatalog(prov, mediaModels) {
-      const models = prov && Array.isArray(prov.models) ? prov.models.filter(id => prov.id !== 'codex' || !/^(codex\/)?gpt-image-/.test(id)) : [];
-      const meta = {...((prov && prov.modelMeta) || {})};
-      if (prov && ['minimax-code', 'codex'].includes(prov.id) && providerHasCredential(prov) && Array.isArray(mediaModels)) {
+      const staleWbImage = id => /^(hunyuan-image-alpha(?:-edit)?|hy-image-3\.5|gpt-image-2\.5-sunburst)$/.test(String(id || ''));
+      const rawMeta = (prov && prov.modelMeta) || {};
+      const models = prov && Array.isArray(prov.models)
+        ? prov.models.filter(id => {
+            if (prov.id === 'codex' && /^(codex\/)?gpt-image-/.test(id)) return false;
+            if ((prov.id === 'workbuddy' || prov.id === 'workbuddy-ai')
+                && (staleWbImage(id) || rawMeta[id]?.media_type === 'image')) return false;
+            return true;
+          })
+        : [];
+      const meta = {...rawMeta};
+      if (prov && ['minimax-code', 'codex', 'workbuddy', 'workbuddy-ai'].includes(prov.id) && providerHasCredential(prov) && Array.isArray(mediaModels)) {
         const prefix = prov.id + '/';
         for (const row of mediaModels) {
           if (!row || typeof row.id !== 'string' || !row.id.startsWith(prefix) || !['image', 'video'].includes(row.media_type)) continue;
@@ -16854,9 +17277,16 @@ async function removeCustomProvider(id) {
 
     function backgroundBrandHint(rom) {
       const names = {miui:'MIUI / HyperOS', coloros:'ColorOS / 一加 / realme', vivo:'vivo / iQOO', huawei:'华为', honor:'荣耀', samsung:'三星', other:'Android'};
-      const name = names[rom] || names.other;
-      return name + '：在应用详情中查找电池或后台活动设置并允许后台运行；如有自启动选项请允许，最近任务如支持锁定可锁定本应用。各版本名称和入口可能不同。'
-        + (rom === 'miui' ? ' MIUI / HyperOS 即使设置后仍可能冻结后台，请以实际运行情况为准。' : '');
+      const guides = {
+        miui:'请在「省电策略」选择「无限制」，开启「自启动」，并在最近任务界面下拉卡片锁定本应用。MIUI / HyperOS 对普通前台服务仍可能墓碑冻结，可配合下方 MediaSession 音频或无障碍防冻结通道。',
+        coloros:'请在「电池 → 耗电管理」开启「允许完全后台行为」与「允许后台联网」，开启「自启动」，并锁定多任务卡片；也可下拉控制中心添加 All In 快捷磁贴。',
+        vivo:'请在「电池 → 后台耗电管理」设为「允许后台高耗电」，开启「自启动」并锁定任务卡片；如仍断联建议配合音频或无障碍通道。',
+        huawei:'请在「应用启动管理」关闭「自动管理」并开启全部三个后台允许开关（允许自启动 / 关联启动 / 后台活动），同时锁定任务卡片。',
+        honor:'请在「应用启动管理」设为手动管理并允许全部后台活动，锁定任务卡片。',
+        samsung:'请在「电池 → 后台使用限制」将 All In 加入「从不自动休眠的应用」，并选择「不受限制」。',
+        other:'请在应用详情中查找电池与流量设置，允许后台运行与后台流量；如有自启动与任务加锁选项请开启。'
+      };
+      return (names[rom] || names.other) + '：' + (guides[rom] || guides.other);
     }
 
     function measuredPermission(item) {
@@ -16883,7 +17313,7 @@ async function removeCustomProvider(id) {
       const schedule = k.scheduled === true ? '已请求约每 ' + Math.round(interval / 60) + ' 分钟定时自检' : (k.scheduled === false ? '未请求定时自检' : '排程状态未知');
       const result = hasCheck ? (k.lastAlive === true && k.lastCode === 200 ? ' · HTTP 200，成功' : (k.lastAlive === false ? ' · 未通过' : ' · 结果未确认')) : '';
       return {tone, badge, desc: schedule + '；系统可能延迟执行。最近自检：' + (hasCheck ? fmtAgo(age) + result : '尚未检测')
-        + '。进程内自检间隔约 30 秒，冻结期间线程也不运行；自检成功不保证持续后台可用。'};
+        + '。进程内巡检间隔约 45 秒（按需动态持锁，空闲自动释放），冻结期间线程不运行；自检成功不保证持续后台可用。'};
     }
 
     function watchdogInfo(wd) {
@@ -16934,7 +17364,7 @@ async function removeCustomProvider(id) {
         + ' · 上次探测：' + (typeof h.lastProbeAgeSeconds === 'number' && h.lastProbeAgeSeconds >= 0 ? fmtAgo(h.lastProbeAgeSeconds) : (h.lastProbeAt > 0 ? fmtClock(h.lastProbeAt) : '未知'))
         + ' · 探测码：' + (h.lastProbeAt > 0 ? val(h.lastProbeCode) : '未知') + ' · 连续失败：' + val(h.consecutiveFailures)
         + ' · 重启次数：' + val(h.restartCount) + ' · 活跃请求：' + val(h.activeRequests)
-        + ' · 唤醒锁：' + bool(h.wakeLockHeld) + ' · Wi-Fi 锁：' + bool(h.wifiLockHeld);
+        + ' · 唤醒锁：' + bool(h.wakeLockHeld) + (h.wakeLockMode === 'on_demand' ? '(按需)' : '') + ' · Wi-Fi 锁：' + bool(h.wifiLockHeld);
     }
 
     function setupPermRow(ok, title, desc, target, acked, ackedAt) {
@@ -16982,13 +17412,21 @@ async function removeCustomProvider(id) {
       }
       const p = d.permissions;
       const noti = p.notifications || {}, batt = p.battery || {}, fgs = p.foregroundService || {};
+      const bg = p.backgroundRestricted || {}, ds = p.dataSaver || {}, acc = p.accessibility || {};
       const auto = p.autostart || {}, ps = p.powersave || {};
       let html = '';
-      html += setupPermRow(measuredPermission(noti), '通知权限', noti.known === true ? (noti.ok ? '系统报告通知可用' : '系统报告通知不可用') : '系统未能确认通知状态', 'notifications');
+      html += setupPermRow(measuredPermission(noti), '通知权限', noti.channelBlocked === true ? '常驻通知渠道被屏蔽，需开启' : (noti.known === true ? (noti.ok ? '系统报告通知可用' : '系统报告通知不可用') : '系统未能确认通知状态'), noti.channelBlocked === true ? 'channel' : 'notifications');
       html += setupPermRow(measuredPermission(batt), '电池优化白名单', batt.known === true ? (batt.ignored ? '系统报告已加入白名单' : '系统报告未加入白名单') : '系统未提供查询结果', 'battery');
+      if (bg.known === true && bg.restricted === true) {
+        html += setupPermRow(false, '系统后台限制', '当前被系统设为「禁止后台运行」，需在电池策略改为无限制', 'powersave');
+      }
+      if (ds.known === true && ds.restricted === true) {
+        html += setupPermRow(false, '后台流量权限', '流量节省程序当前拦截了后台联网', 'datasaver');
+      }
       html += setupPermRow(fgs.ok === true, '前台服务类型', fgsDescription(fgs), 'app');
       html += setupPermRow('info', '自启动', '如系统提供此选项，请允许自启动；系统未验证', 'autostart', auto.acked === true, auto.ackedAt || 0);
-      html += setupPermRow('info', '省电策略', '允许后台运行；入口可能因系统版本不同，请按页面提示查找；系统未验证', 'powersave', ps.acked === true, ps.ackedAt || 0);
+      html += setupPermRow('info', '省电策略', '设为无限制 / 允许完全后台行为；系统未验证', 'powersave', ps.acked === true, ps.ackedAt || 0);
+      html += setupPermRow(acc.enabled === true ? true : 'info', '无障碍保活通道（可选）', acc.enabled === true ? '已启用防冻结保护' : '如退后台仍被冻结，可在系统无障碍中开启（不读屏幕）', 'accessibility');
       html += '<div style="font-size:0.74rem;color:var(--text-muted);">' + backgroundBrandHint(p.rom) + '</div>';
       box.innerHTML = html;
     }
@@ -17320,6 +17758,9 @@ async function removeCustomProvider(id) {
       try { loadEtaCard(); } catch (e) {}
       // 首启向导：口令 → 权限 → 保活。API 不通时自动跳过，不会把面板锁死
       try { checkSetup(); } catch (e) {}
+      setTimeout(() => {
+        if (typeof loadPermissions === 'function') loadPermissions();
+      }, 1800);
       // Slow the entire access-page polling bundle, not just its model request.
       function dashboardPollDelay() {
         return document.hidden || gatewayAccessVisible() ? GATEWAY_ACCESS_POLL_MS : 3000;
@@ -17370,7 +17811,7 @@ async function removeCustomProvider(id) {
     async function startInAppPhoneLogin(region) {
       // 若在安卓原生 App 中，直接调起原生全屏登录界面 (对标网关管家)
       if (window.AllInNative || location.protocol === 'file:' || navigator.userAgent.includes('Mobile')) {
-        window.location.href = 'magpie://login?provider=workbuddy&region=' + region;
+        window.location.href = 'magpie://login?provider=' + (region === 'global' ? 'workbuddy-ai' : 'workbuddy');
         return;
       }
       if (inAppPollTimer) clearInterval(inAppPollTimer);
@@ -17400,10 +17841,12 @@ async function removeCustomProvider(id) {
               const pollRes = await fetch(API_BASE + '/api/auth/workbuddy/poll-login?state=' + encodeURIComponent(data.state) + '&baseUrl=' + encodeURIComponent(data.baseUrl));
               const pollData = await pollRes.json();
               if (inAppPollTimer !== timer) return;
-              if (pollData.ok && pollData.status === 'success') {
+              if (pollRes.ok && pollData.ok === true && pollData.status === 'success'
+                  && typeof pollData.id === 'string' && pollData.id.trim()) {
                 clearInterval(inAppPollTimer);
                 closeInAppLogin();
-                showToast('🎉 恭喜！WorkBuddy 账号 [' + (pollData.username || '用户') + '] 登录成功，已自动加入网关池！');
+                const name = region === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
+                showToast(name + ' 账号 [' + (pollData.username || '用户') + '] 已确认保存并入池');
                 await loadConfig();
               } else if ([401, 403, 409, 410, 502].includes(pollRes.status) || pollData.status === 'save-failed') {
                 clearInterval(timer);
@@ -18165,9 +18608,9 @@ async function removeCustomProvider(id) {
 
     const PLATFORM_PRESETS = [
       { id: 'workbuddy', name: 'WorkBuddy (腾讯 CodeBuddy)', icon: '🤖', badge: '17个模型已实测', testModel: 'workbuddy/hy3', desc: '支持手机短信验证码与微信一键登录，已实测支持 17 个官方云端模型！' },
-      { id: 'deepseek_web', name: 'DeepSeek (网页模式)', icon: '🐳', badge: '文本 + 工具桥', testModel: 'deepseek_web/deepseek-chat', desc: '网页模式支持文本和社区提示词工具桥，不支持图片和文件。deepseek-chat / deepseek-reasoner 分别对应网页 default / expert 模式，不代表底层模型名称。' },
+      { id: 'deepseek_web', name: 'DeepSeek (网页模式)', icon: '🐳', badge: '文本 + 工具调用', testModel: 'deepseek_web/deepseek-chat', desc: '网页登录，支持文本对话和工具调用（不支持图片和文件）；deepseek-chat / deepseek-reasoner 对应普通对话与深度思考模式。' },
       { id: 'trae-cn', name: 'Trae CN (字节 AI IDE)', icon: '⚡', badge: '已接入', testModel: '', desc: '系统浏览器登录，支持模型同步与手动签到。' },
-      { id: 'doubao-work', name: '豆包工作 (字节办公模式)', icon: '🫘', badge: '9+ 办公模型', testModel: 'doubao-work/deepseek-v4-1-flash', desc: '豆包电脑版办公模式，支持内置网页登录或粘贴 Cookie、动态倍率与工具/图片调用。' },
+      { id: 'doubao-work', name: '豆包工作 (字节办公模式)', icon: '🫘', badge: '办公模型', testModel: 'doubao-work/deepseek-v4-1-flash', desc: '办公模式登录或粘贴 Cookie，支持实时倍率、图片输入与工具调用。' },
       { id: 'catpaw', name: 'CatPaw (美团爪子 AI)', icon: '🐾', badge: '美团代码模型', testModel: 'catpaw/longcat-2.0', desc: '美团内部开发者模型，手机验证码登录后自动登记凭据。' },
       { id: 'wenxin_web', name: '百度文心一言 (免Key池)', icon: '🐻', badge: 'ERNIE 4.0 Turbo', testModel: 'wenxin_web/ernie-4.0-turbo', desc: '支持百度统一账号与手机短信登录，一键吸纳进池。' },
       { id: 'raccoon', name: '商汤小浣熊', icon: '🦝', badge: '商汤编程大模型', testModel: 'raccoon/raccoon-code', desc: '商汤科技代码助手，支持手机验证码登录入池。' },
@@ -18528,7 +18971,8 @@ async function removeCustomProvider(id) {
       if (window.AllInNative || location.protocol === 'file:' || navigator.userAgent.includes('Mobile')) {
         window.location.href = 'magpie://login?provider=' + providerId;
       } else {
-        startInAppPhoneLogin(providerId);
+        const region = providerId === 'workbuddy-ai' ? 'global' : providerId === 'workbuddy' ? 'cn' : providerId;
+        startInAppPhoneLogin(region);
       }
     }
 
@@ -19540,26 +19984,25 @@ async function removeCustomProvider(id) {
         <div id="setup-step-1" style="display:none;">
           <h2 tabindex="-1">设置网关口令</h2>
           <div style="font-size:0.78rem; color:var(--text-muted); line-height:1.7; margin-bottom:12px;">
-            客户端（Claude Code / Cursor / Codex）要用这个口令访问你的网关。
-            网关默认监听 <code>0.0.0.0:3425</code>，口令太弱等于把池子里的账号额度对同一个 WiFi 的人开放。
+            本地与局域网内的客户端（Claude Code / Cursor / Codex / ETA 等）都要凭此口令接入网关。默认开放 3425 端口，请勿使用过于简单的口令。
           </div>
           <input id="setup-key" type="text" spellcheck="false" oninput="setupKeyInput()"
             style="width:100%; box-sizing:border-box; padding:11px 13px; background:#0d0f17; color:#fff;
                    border:1px solid var(--card-border); border-radius:10px; font-size:0.82rem;
                    font-family:ui-monospace,SFMono-Regular,monospace;">
           <div id="setup-key-tip" style="font-size:0.72rem; color:var(--text-muted); margin-top:8px; line-height:1.6;">
-            请先复制记下口令，点击应用并保存成功后才生效。
+            建议先复制保存口令，点击下方按钮应用后生效。
           </div>
           <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap;">
             <button id="setup-btn-copy" class="btn btn-outline" onclick="setupCopyKey()"
               style="flex:1; min-width:104px; justify-content:center; font-size:0.74rem; padding:7px 0; border-radius:16px;
-                     color:#34d399; border-color:rgba(16,185,129,0.35);">📋 复制口令</button>
+                     color:#34d399; border-color:rgba(16,185,129,0.35);">复制口令</button>
             <button id="setup-btn-regen" class="btn btn-outline" onclick="setupRegen()"
               style="flex:1; min-width:104px; justify-content:center; font-size:0.74rem; padding:7px 0; border-radius:16px;
-                     color:#a5b4fc; border-color:rgba(99,102,241,0.35);">🎲 换一个</button>
+                     color:#a5b4fc; border-color:rgba(99,102,241,0.35);">换一个</button>
             <button id="setup-btn-keep" class="btn btn-outline" onclick="setupKeepCurrent()"
               style="flex:1; min-width:104px; justify-content:center; font-size:0.74rem; padding:7px 0; border-radius:16px;
-                     color:#9ca3af; border-color:var(--card-border);">保留当前口令</button>
+                     color:#9ca3af; border-color:var(--card-border);">保留当前</button>
           </div>
         </div>
 
@@ -19567,26 +20010,26 @@ async function removeCustomProvider(id) {
         <div id="setup-step-2" style="display:none;">
           <h2 tabindex="-1">放行必要权限</h2>
           <div style="font-size:0.78rem; color:var(--text-muted); line-height:1.7; margin-bottom:10px;">
-            请检查通知与后台设置。部分厂商选项无法自动读取，手动确认不等于系统验证。
+            建议打开通知并允许后台运行，避免锁屏断连；部分机型选项无法自动读取，手动确认仅作记录（请以系统实际设置为准）。
           </div>
           <div id="setup-perm-list"></div>
           <button id="setup-btn-refresh-perms" class="btn btn-outline" onclick="setupRefreshPerms()"
             style="width:100%; justify-content:center; margin-top:12px; font-size:0.76rem; padding:8px 0; border-radius:16px;
-                   color:#38bdf8; border-color:rgba(56,189,248,0.35);">🔄 刷新状态</button>
+                   color:#38bdf8; border-color:rgba(56,189,248,0.35);">刷新权限状态</button>
         </div>
 
         <!-- 第 3 步：保活 -->
         <div id="setup-step-3" style="display:none;">
-          <h2 tabindex="-1">选择保活方式</h2>
+          <h2 tabindex="-1">确认保活状态</h2>
           <div style="font-size:0.78rem; color:var(--text-muted); line-height:1.7; margin-bottom:10px;">
-            系统定时自检请求间隔约 15 分钟，系统可能延迟执行；进程内自检间隔约 30 秒，冻结期间线程也不运行。无法保证所有 ROM 永不掉线。
+            网关会在后台定期自检状态（系统调度约 15 分钟，进程内约 30 秒）；实际仍受手机省电策略影响。
           </div>
           <div id="setup-keepalive-body"
             style="background:var(--fill-3); border:1px solid var(--card-border); border-radius:10px;
                    padding:11px 13px; min-height:44px;"></div>
           <button id="setup-btn-ping" class="btn btn-outline" onclick="setupPing()"
             style="width:100%; justify-content:center; margin-top:12px; font-size:0.76rem; padding:8px 0; border-radius:16px;
-                   color:#34d399; border-color:rgba(16,185,129,0.35);">⚡ 立即自检一次</button>
+                   color:#34d399; border-color:rgba(16,185,129,0.35);">立即自检一次</button>
         </div>
 
         </div>
@@ -19601,7 +20044,7 @@ async function removeCustomProvider(id) {
       </div>
 
       <div style="text-align:center; font-size:0.7rem; color:var(--text-muted); margin-top:14px; line-height:1.7;">
-        这些设置随时可以改：口令在「概览 → 服务地址与 API 密钥」，权限与保活在「用量与治理」。
+        这些设置随时可以改：口令在「接入 → 服务地址与 API 密钥」，权限与保活在「治理 → 运行与明细」。
       </div>
     </div>
   </div>
@@ -19632,6 +20075,479 @@ async function removeCustomProvider(id) {
   </div>
  </section>
 </div>
+
+<script>
+    let keepAliveScroll = 0, keepAliveHistory = false, keepAliveReturnTab = null, keepAliveOriginEl = null, lastKeepAlivePayload = null;
+    function keepAliveVisible() {
+      const p = document.getElementById('keepalive-center-view');
+      return !!(p && !p.hidden);
+    }
+    let keepAliveBackPending = false;
+    function showKeepAliveCenter(open, fromHistory, skipMotion, originCard) {
+      const main = document.getElementById('overview-main-view');
+      const page = document.getElementById('keepalive-center-view');
+      const checkin = document.getElementById('checkin-center-view');
+      const advanced = document.getElementById('gateway-advanced-view');
+      if (!main || !page) return;
+      const hero = document.getElementById('keepalive-hero');
+      if (open) {
+        if (!page.hidden) return;
+        const entry = originCard || document.getElementById('keepalive-home-entry');
+        keepAliveOriginEl = entry;
+        const before = !skipMotion && typeof cardMorph !== 'undefined' ? cardMorph.capture(entry) : null;
+        keepAliveScroll = window.scrollY || 0;
+        try { history.pushState({ keepAliveCenter: 1 }, ''); keepAliveHistory = true; } catch (e) {}
+        if (checkin) checkin.hidden = true;
+        if (advanced) advanced.hidden = true;
+        main.hidden = true;
+        page.hidden = false;
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        const heading = document.getElementById('keepalive-heading');
+        if (heading) heading.focus({ preventScroll: true });
+        if (before && hero && typeof cardMorph !== 'undefined') cardMorph.start(before, hero);
+        if (lastKeepAlivePayload) renderKeepAliveSurfaces(lastKeepAlivePayload);
+        if (typeof loadPermissions === 'function') loadPermissions();
+      } else {
+        if (page.hidden) return;
+        if (keepAliveHistory && !fromHistory) {
+          if (!keepAliveBackPending) { keepAliveBackPending = true; history.back(); }
+          return;
+        }
+        keepAliveBackPending = false;
+        const retTab = keepAliveReturnTab;
+        const backTarget = retTab ? null : (keepAliveOriginEl || document.getElementById('keepalive-home-entry'));
+        const before = !skipMotion && !retTab && hero && typeof cardMorph !== 'undefined' ? cardMorph.capture(hero) : null;
+        keepAliveHistory = false;
+        page.hidden = true;
+        main.hidden = false;
+        if (retTab && retTab !== 'overview' && typeof switchTab === 'function') {
+          keepAliveReturnTab = null;
+          window.__kaCrossTabOpening = true;
+          try { switchTab(retTab, null, true); } finally { window.__kaCrossTabOpening = false; }
+          return;
+        }
+        keepAliveReturnTab = null;
+        window.scrollTo({ top: keepAliveScroll, behavior: 'instant' });
+        if (!skipMotion && backTarget && typeof cardMorph !== 'undefined' && backTarget.closest('#tab-overview')) {
+          cardMorph.start(before, backTarget);
+        }
+        if (!skipMotion) backTarget?.querySelector?.('button')?.focus?.({ preventScroll: true });
+      }
+    }
+
+    function openKeepAliveFromAnywhere(originCard) {
+      if (keepAliveVisible()) {
+        showKeepAliveCenter(false);
+        return;
+      }
+      const activePane = document.querySelector('.tab-pane.active');
+      const activeId = activePane && activePane.id ? activePane.id.replace(/^tab-/, '') : 'overview';
+      keepAliveReturnTab = activeId !== 'overview' ? activeId : null;
+      const beforeCross = originCard && typeof cardMorph !== 'undefined' ? cardMorph.capture(originCard) : null;
+      if (activeId !== 'overview' && typeof switchTab === 'function') {
+        window.__kaCrossTabOpening = true;
+        try { switchTab('overview', null, true); } finally { window.__kaCrossTabOpening = false; }
+      }
+      showKeepAliveCenter(true, false, !!beforeCross, originCard);
+      if (beforeCross && typeof cardMorph !== 'undefined') {
+        const hero = document.getElementById('keepalive-hero');
+        if (hero) cardMorph.start(beforeCross, hero);
+      }
+    }
+
+    function toggleKeepAliveCenterOption(option, btn) {
+      if (option === 'accessibility') {
+        openPermSettings('accessibility');
+        return;
+      }
+      if (option !== 'audio' && option !== 'overlay') return;
+      const next = btn && btn.getAttribute('aria-checked') !== 'true';
+      if (!window.AllInNative || typeof window.AllInNative.configureBackgroundKeepAlive !== 'function') {
+        showToast('请在手机 App 内切换后台保活开关');
+        return;
+      }
+      try {
+        if (!window.AllInNative.configureBackgroundKeepAlive(option, next)) {
+          showToast('设置未生效，请在权限状态刷新后重试');
+          return;
+        }
+        if (btn) btn.setAttribute('aria-checked', String(next));
+        showToast(next ? '已开启，正在同步运行状态' : '已关闭，正在刷新状态');
+        setTimeout(() => { if (typeof loadPermissions === 'function') loadPermissions(); }, 450);
+      } catch (e) {
+        showToast('设置失败，请稍后重试');
+      }
+    }
+
+    function computeKeepAliveOverview(d) {
+      const p = (d && d.permissions) || {};
+      const noti = p.notifications || {}, batt = p.battery || {}, bg = p.backgroundRestricted || {}, ds = p.dataSaver || {};
+      const psMode = p.powerSave || {}, acc = p.accessibility || {}, fgs = p.foregroundService || {}, k = p.backgroundKeepAlive || {};
+      const fr = (d && (d.freeze || (d.service && d.service.health && d.service.health.freeze))) || {};
+      const notiOk = noti.known !== true || (noti.ok === true && noti.channelBlocked !== true);
+      const battOk = batt.known !== true || batt.ignored === true;
+      const bgOk = !(bg.known === true && bg.restricted === true);
+      const dsOk = !(ds.known === true && ds.restricted === true);
+      const fgsOk = fgs.ok === true || fgs.ok === undefined;
+      const permHealthy = notiOk && battOk && bgOk && dsOk && fgsOk;
+      const freezeCount = Number(fr.suspectedCount || 0) + Number(fr.startRestrictedCount || 0);
+      const severe = (bg.known === true && bg.restricted === true) || noti.channelBlocked === true || freezeCount >= 2;
+      const tone = !permHealthy ? (severe ? 'bad' : 'warn') : (freezeCount > 0 || psMode.active === true ? 'warn' : 'ok');
+      return { p, noti, batt, bg, ds, psMode, acc, fgs, k, fr, permHealthy, freezeCount, tone };
+    }
+
+    function renderKeepAliveSurfaces(d) {
+      if (!d || !d.permissions) return;
+      lastKeepAlivePayload = d;
+      const s = computeKeepAliveOverview(d);
+      const escFn = typeof escapeHtml === 'function' ? escapeHtml : (v => String(v == null ? '' : v));
+
+      const topPill = document.getElementById('top-keepalive-pill');
+      const topText = document.getElementById('top-keepalive-text');
+      if (topPill && topText) {
+        topPill.setAttribute('data-tone', s.tone);
+        topText.textContent = s.tone === 'ok'
+          ? '保活稳'
+          : (s.freezeCount > 0 ? ('停滞' + s.freezeCount + '次') : (s.bg.restricted === true ? '后台受限' : '需关注'));
+      }
+
+      const ribbon = document.getElementById('home-alert-ribbon');
+      const alertBar = document.getElementById('home-alert-bar');
+      const alertTitle = document.getElementById('home-alert-title');
+      const alertSub = document.getElementById('home-alert-sub');
+      if (ribbon && alertBar && alertTitle && alertSub) {
+        const showRibbon = s.tone !== 'ok';
+        ribbon.hidden = !showRibbon;
+        if (showRibbon) {
+          ribbon.classList.add('open');
+          alertBar.setAttribute('data-tone', s.tone === 'bad' ? 'bad' : 'warn');
+          alertTitle.textContent = s.freezeCount > 0
+            ? ('检测到近期后台异常停滞/拦截 ' + s.freezeCount + ' 次')
+            : (s.bg.restricted === true ? '系统已将应用设为「禁止后台运行」' : '部分后台保活权限未放开');
+          alertSub.textContent = '点此进入后台保活中心，一键补齐权限或开启防冻结增强';
+        } else {
+          ribbon.classList.remove('open');
+        }
+      }
+
+      const homeIcon = document.getElementById('keepalive-home-icon');
+      const homeBadge = document.getElementById('keepalive-home-badge');
+      const homeSummary = document.getElementById('keepalive-home-summary');
+      const homeChips = document.getElementById('keepalive-home-chips');
+      if (homeIcon) homeIcon.setAttribute('data-tone', s.tone);
+      if (homeBadge) {
+        homeBadge.setAttribute('data-tone', s.tone);
+        homeBadge.textContent = s.tone === 'ok' ? '运行稳健' : (s.tone === 'bad' ? '易被冻结' : '建议优化');
+      }
+      if (homeSummary) {
+        const svcH = (d.service && d.service.health) || {};
+        const lockTxt = svcH.wakeLockMode === 'on_demand' ? '按需持锁' : '唤醒锁';
+        homeSummary.textContent = s.freezeCount > 0
+          ? ('近期停滞/拦截 ' + s.freezeCount + ' 次 · 建议开启 MediaSession 或可选无障碍')
+          : (s.permHealthy ? (lockTxt + ' · 必要权限已就绪 · 可按需开强保活') : '检测到系统限制 · 点「设置」放开权限防断连');
+      }
+      if (homeChips) {
+        const chip = (label, ok, warn) => '<span class="ka-chip"' + (ok ? ' data-ok="true"' : (warn ? ' data-warn="true"' : '')) + '>' + escFn(label) + '</span>';
+        const chipsHtml = [
+          chip(s.batt.known === true ? (s.batt.ignored === true ? '白名单 ✓' : '未加白 ⚠️') : '白名单', s.batt.known === true && s.batt.ignored === true, s.batt.known === true && s.batt.ignored !== true),
+          chip(s.bg.known === true ? (s.bg.restricted === true ? '后台受限 ⚠️' : '不限后台 ✓') : '后台限制', s.bg.known === true && s.bg.restricted !== true, s.bg.known === true && s.bg.restricted === true),
+          chip(s.k.audioEnabled === true ? (s.k.audioPlaying === true ? 'Audio 播放中 ●' : 'Audio 已开') : 'Audio 关', s.k.audioEnabled === true, false),
+          chip(s.acc.enabled === true ? (s.acc.running === true ? '无障碍已绑定 ●' : '无障碍待绑') : '无障碍 可选', s.acc.enabled === true && s.acc.running === true, false)
+        ].join('');
+        homeChips.innerHTML = chipsHtml;
+      }
+
+      const cIcon = document.getElementById('connect-keepalive-icon');
+      const cDesc = document.getElementById('connect-keepalive-desc');
+      if (cIcon) cIcon.setAttribute('data-tone', s.tone);
+      if (cDesc) {
+        cDesc.textContent = s.tone === 'ok'
+          ? '当前基础权限正常 · 可按需开启 MediaSession 音轨或无障碍防冻结'
+          : '检测到后台受限或停滞风险 · 建议先设置后再让客户端长期直连';
+      }
+
+      const hero = document.getElementById('keepalive-hero');
+      const heroDesc = document.getElementById('ka-hero-desc');
+      const mFreeze = document.getElementById('ka-metric-freeze');
+      const mLock = document.getElementById('ka-metric-lock');
+      const mProbe = document.getElementById('ka-metric-probe');
+      if (hero) hero.setAttribute('data-tone', s.tone);
+      if (heroDesc) {
+        heroDesc.textContent = s.freezeCount > 0
+          ? '近期出现后台停滞/启动拦截，建议开启下方「静音音频保活」或「无障碍防冻结通道」。'
+          : (s.permHealthy ? '关键系统限制已放行，按需锁策略运行中；重度杀后台机型可按需启用下方增强开关。' : '部分系统权限或省电策略未放行，切出前台后容易断连。');
+      }
+      if (mFreeze) mFreeze.textContent = s.freezeCount + ' 次';
+      if (mLock) {
+        const svcH = (d.service && d.service.health) || {};
+        mLock.textContent = svcH.wakeLockHeld ? '持锁中' : (svcH.wakeLockMode === 'on_demand' ? '按需空闲' : '已就绪');
+      }
+      if (mProbe) {
+        const svcH = (d.service && d.service.health) || {};
+        mProbe.textContent = svcH.lastProbeCode ? ('HTTP ' + svcH.lastProbeCode) : '已就绪';
+      }
+
+      const enhanceBox = document.getElementById('ka-enhance-rows');
+      const enhanceBadge = document.getElementById('ka-enhance-badge');
+      if (enhanceBadge) {
+        const activeCnt = (s.k.audioEnabled ? 1 : 0) + (s.acc.enabled ? 1 : 0) + (s.k.overlayEnabled ? 1 : 0);
+        enhanceBadge.textContent = activeCnt > 0 ? ('已开 ' + activeCnt + ' 项') : '按需开启';
+        enhanceBadge.setAttribute('data-tone', activeCnt > 0 ? 'ok' : 'ok');
+      }
+      if (enhanceBox) {
+        const wave = (s.k.mediaSessionActive && s.k.audioPlaying)
+          ? '<span class="ka-eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>' : '';
+        const audioSub = s.k.audioEnabled === true
+          ? (s.k.audioPausedReason === 'call' ? '通话中已自动礼让暂停，结束后自动恢复' : (s.k.audioPlaying ? 'MediaSession 运行中（微幅无感音轨）' : 'MediaSession 启动中'))
+          : '真实 MediaSession + 通话自动避让，抗厂商冻结极有效';
+        const accSub = s.acc.enabled === true
+          ? (s.acc.running === true ? '系统已绑定无障碍服务 · 不读屏' : '已在系统启用 · 等待系统绑定')
+          : '不读取任何屏幕内容 · 专治 MIUI / ColorOS / vivo 墓碑（点按跳转系统开启）';
+        const overlaySub = s.k.overlayEnabled === true
+          ? (s.k.overlayAttached === true ? '悬浮窗已附着' : '已开启但未取得悬浮窗权限 · 请授权')
+          : '保留桌面悬浮身份，适合极限后台管控机型';
+        const switchRow = (opt, title, desc, checked, extraHtml, actionHtml) => '<div class="ka-switch-row"><div class="ka-switch-copy"><div class="ka-switch-title"><span>'
+          + title + '</span>' + (extraHtml || '') + '</div><div class="ka-switch-desc">' + escFn(desc) + '</div>' + (actionHtml || '') + '</div>'
+          + '<button type="button" class="ka-switch" role="switch" aria-checked="' + (checked ? 'true' : 'false')
+          + '" aria-label="' + escFn(title) + '" onclick="toggleKeepAliveCenterOption(\'' + opt + '\', this)"><span class="ka-switch-thumb"></span></button></div>';
+        const overlayAction = (s.k.overlayEnabled === true && s.k.overlayGranted !== true)
+          ? '<button type="button" class="btn btn-outline" style="margin-top:6px;font-size:11px;min-height:28px;padding:3px 10px !important;" onclick="openPermSettings(\'overlay\')">授权悬浮窗权限 ›</button>'
+          : '';
+        enhanceBox.innerHTML =
+          switchRow('audio', '静音音频保活 (MediaSession)', audioSub, s.k.audioEnabled === true, wave, '')
+          + switchRow('accessibility', '无障碍防冻结通道 (可选 · 不读屏)', accSub, s.acc.enabled === true, '', '')
+          + switchRow('overlay', '桌面微悬浮窗 (实验)', overlaySub, s.k.overlayEnabled === true, '', overlayAction);
+      }
+
+      const permBox = document.getElementById('ka-center-perms');
+      if (permBox && typeof permRow === 'function' && typeof measuredPermission === 'function') {
+        const auto = s.p.autostart || {}, ps = s.p.powersave || {};
+        let pHtml = '';
+        const notiDesc = s.noti.channelBlocked === true ? '常驻网关通知渠道已被屏蔽，后台服务极易被冻结'
+          : (s.noti.known === true ? (s.noti.ok === true ? '系统报告通知可用' : '系统报告通知不可用') : '系统未确认通知状态');
+        pHtml += permRow(measuredPermission(s.noti), '通知权限', notiDesc, s.noti.channelBlocked === true ? 'channel' : 'notifications');
+        pHtml += permRow(measuredPermission(s.batt), '电池优化白名单', s.batt.known === true ? (s.batt.ignored === true ? '已加入白名单' : '未加入白名单') : '系统未提供查询，请手动确认', 'battery');
+        if (s.bg.known === true) {
+          pHtml += permRow(s.bg.restricted !== true, '系统后台运行限制', s.bg.restricted === true ? '系统将本应用设为「禁止后台运行」' : '未被系统标记限制', 'powersave');
+        }
+        if (s.ds.known === true) {
+          pHtml += permRow(s.ds.restricted !== true, '后台流量权限', s.ds.restricted === true ? '流量节省程序已拦截后台联网' : '允许后台正常联网', 'datasaver');
+        }
+        if (s.psMode.known === true && s.psMode.active === true && typeof infoRow === 'function') {
+          pHtml += infoRow('warn', '全局省电模式', '手机当前处于省电模式，可能收紧后台调度', '⚠️ 已开启');
+        }
+        if (typeof ackRow === 'function') {
+          pHtml += ackRow('自启动', '如系统提供此选项，请允许自启动；系统未验证', 'autostart', auto.acked === true, auto.ackedAt || 0, '');
+          pHtml += ackRow('省电策略', '请在应用详情中设为无限制 / 允许完全后台行为；系统未验证', 'powersave', ps.acked === true, ps.ackedAt || 0, '');
+        }
+        if (typeof backgroundBrandHint === 'function') {
+          pHtml += '<div style="margin-top:8px;font-size:0.74rem;line-height:1.7;color:var(--text-muted);">' + backgroundBrandHint(s.p.rom) + '</div>';
+        }
+        permBox.innerHTML = pHtml;
+      }
+
+      const diagBox = document.getElementById('ka-center-diagnostics');
+      if (diagBox && typeof infoRow === 'function') {
+        const ki = typeof keepaliveInfo === 'function' ? keepaliveInfo(s.p.keepalive || d.keepalive) : { tone: 'ok', desc: '正常', badge: '已就绪' };
+        const si = typeof serviceHealthState === 'function' ? serviceHealthState(d.service) : { tone: 'ok', badge: '正常' };
+        diagBox.innerHTML = (typeof selfFreezeDetailsHtml === 'function' ? selfFreezeDetailsHtml(s.fr) : '')
+          + infoRow(ki.tone, '定时自检与巡检', ki.desc, ki.badge)
+          + infoRow(si.tone, '本地网关服务状态', typeof serviceHealthInfo === 'function' ? serviceHealthInfo(d.service) : '', si.badge);
+      }
+    }
+</script>
+
+<div id="freeze-upgrade-modal" class="app-update-backdrop" style="z-index:149000;" hidden onclick="if(event.target===this)closeFreezeUpgradeModal()">
+ <section class="app-update-dialog" role="dialog" aria-modal="true" aria-labelledby="freeze-upgrade-title" aria-describedby="freeze-upgrade-detail" tabindex="-1" style="max-width:410px;">
+  <div class="app-update-icon" aria-hidden="true" style="background:rgba(245,158,11,.15);color:#f59e0b;">
+   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/></svg>
+  </div>
+  <h2 id="freeze-upgrade-title">检测到后台冻结或权限受限</h2>
+  <p id="freeze-upgrade-detail" style="margin-bottom:10px;"></p>
+  <ul id="freeze-upgrade-reasons" style="margin:0 0 12px;padding-left:18px;font-size:.76rem;color:var(--text-muted);line-height:1.65;"></ul>
+  <div id="freeze-upgrade-items" style="display:flex;flex-direction:column;gap:8px;max-height:230px;overflow:auto;"></div>
+  <div class="app-update-actions" style="margin-top:16px;">
+   <button type="button" class="app-update-later" onclick="dismissFreezeUpgradeModal()">24小时内不再提示</button>
+   <button type="button" class="app-update-now" onclick="recheckFreezeUpgradeModal()">刷新复查</button>
+  </div>
+  <small>提示：提升后若不再被系统冻结，本提醒将自动消失</small>
+ </section>
+</div>
+
+<script>
+    const freezePromptState = { dismissing: false, lastTotalIncidents: 0, awaitingReturn: false };
+
+    function selfFreezeDetailsHtml(fr) {
+      fr = fr || {};
+      const count = Number(fr.suspectedCount || 0);
+      const restricted = Number(fr.startRestrictedCount || 0);
+      const gap = Number(fr.lastFreezeGapSeconds || 0);
+      const age = Number(fr.lastFreezeAgeSeconds);
+      const tone = (count > 0 || restricted > 0) ? 'warn' : 'ok';
+      const badge = (count > 0 || restricted > 0) ? ('⚠️ 异常 ' + (count + restricted) + ' 次') : '✅ 暂无冻结';
+      const desc = '累计异常停滞：' + count + ' 次'
+        + (gap > 0 ? '（最近中断约 ' + gap + ' 秒' + (isFinite(age) && age >= 0 ? '，' + fmtAgo(age) : '') + '）' : '')
+        + ' · 后台启动拦截：' + restricted + ' 次';
+      return infoRow(tone, '网关自检冻结统计', desc, badge);
+    }
+
+    async function repairGatewayKeepAlive() {
+      showToast('正在修复网关监听…');
+      try {
+        const response = await fetch(API_BASE + '/api/keepalive/repair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        if (response.status === 409) {
+          showToast('网关已关闭，请先开启网关');
+          return;
+        }
+        if (!response.ok || (await response.json()).ok !== true) throw new Error('repair rejected');
+        showToast('网关修复请求已提交');
+        setTimeout(() => { if (typeof loadPermissions === 'function') loadPermissions(); }, 1500);
+      } catch (e) {
+        showToast('未能提交网关修复，请稍后重试');
+      }
+    }
+
+    function freezeUpgradeBlockedByOtherModal() {
+      const shown = id => {
+        const el = document.getElementById(id);
+        return !!(el && !el.hidden && el.style && el.style.display !== 'none');
+      };
+      const wizard = document.getElementById('setup-wizard');
+      if (wizard && wizard.style && wizard.style.display && wizard.style.display !== 'none') return true;
+      if (shown('port-conflict-modal') || shown('dup-account-modal') || shown('account-manage-modal') || shown('inapp-login-modal')) return true;
+      const upd = document.getElementById('app-update-modal');
+      if (upd && !upd.hidden) return true;
+      return false;
+    }
+
+    function closeFreezeUpgradeModal() {
+      freezePromptState.awaitingReturn = false;
+      const modal = document.getElementById('freeze-upgrade-modal');
+      if (!modal || modal.hidden) return;
+      modal.hidden = true;
+    }
+
+    async function dismissFreezeUpgradeModal() {
+      if (freezePromptState.dismissing) return;
+      freezePromptState.dismissing = true;
+      const incidents = freezePromptState.lastTotalIncidents;
+      try {
+        const response = await fetch(API_BASE + '/api/permissions/prompt-dismiss', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ totalIncidents: incidents })
+        });
+        if (!response.ok || (await response.json()).ok !== true) throw new Error('dismiss failed');
+        if (freezePromptState.lastTotalIncidents === incidents) closeFreezeUpgradeModal();
+        showToast('已记录，24 小时内若冻结未恶化不再弹出');
+      } catch (e) {
+        showToast('未能保存提醒设置，请重试');
+      } finally {
+        freezePromptState.dismissing = false;
+      }
+    }
+
+    function recheckFreezeUpgradeModal() {
+      freezePromptState.awaitingReturn = true;
+      if (typeof loadPermissions === 'function') loadPermissions();
+    }
+
+    function enableMediaAudioFromModal(btn) {
+      if (!window.AllInNative || typeof window.AllInNative.configureBackgroundKeepAlive !== 'function') {
+        showToast('请在手机 App 内启用');
+        return;
+      }
+      if (window.AllInNative.configureBackgroundKeepAlive('audio', true)) {
+        if (btn) { btn.disabled = true; btn.textContent = '已开启 ✓'; }
+        showToast('已开启 MediaSession 音频保活');
+        setTimeout(() => {
+          freezePromptState.awaitingReturn = true;
+          if (typeof loadPermissions === 'function') loadPermissions();
+        }, 600);
+      } else {
+        showToast('开启失败，请在权限与保活卡片中重试');
+      }
+    }
+
+    function renderFreezeUpgradeModal(prompt) {
+      const modal = document.getElementById('freeze-upgrade-modal');
+      const title = document.getElementById('freeze-upgrade-title');
+      const detail = document.getElementById('freeze-upgrade-detail');
+      const reasons = document.getElementById('freeze-upgrade-reasons');
+      const items = document.getElementById('freeze-upgrade-items');
+      if (!modal || !title || !detail || !reasons || !items) return false;
+      title.textContent = String(prompt.headline || '检测到后台冻结或权限受限');
+      detail.textContent = String(prompt.detail || '请提升以下关键权限，否则切后台或息屏后网关将无法正常响应。');
+      reasons.replaceChildren();
+      const reasonList = Array.isArray(prompt.reasons) ? prompt.reasons : [];
+      for (const r of reasonList) {
+        const li = document.createElement('li');
+        li.textContent = String(r);
+        reasons.appendChild(li);
+      }
+      items.replaceChildren();
+      const missingList = Array.isArray(prompt.missingItems) ? prompt.missingItems : [];
+      for (const item of missingList) {
+        const card = document.createElement('div');
+        card.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:14px;background:var(--fill-3);border:1px solid var(--card-border);';
+        const copy = document.createElement('div');
+        copy.style.cssText = 'flex:1;min-width:0;';
+        const heading = document.createElement('div');
+        heading.style.cssText = 'font-size:.8rem;font-weight:650;color:var(--text);';
+        heading.textContent = String(item.title || '');
+        const desc = document.createElement('div');
+        desc.style.cssText = 'font-size:.71rem;color:var(--text-muted);line-height:1.5;margin-top:2px;';
+        desc.textContent = String(item.desc || '');
+        copy.appendChild(heading);
+        copy.appendChild(desc);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn';
+        btn.style.cssText = 'flex:0 0 auto;font-size:.72rem;padding:6px 12px;border-radius:12px;'
+          + (item.priority === 'required' ? 'background:rgba(245,158,11,.92);color:#111;' : 'background:rgba(99,102,241,.9);color:#fff;');
+        if (item.actionType === 'toggle_audio') {
+          btn.textContent = '一键开启';
+          btn.onclick = () => enableMediaAudioFromModal(btn);
+        } else {
+          btn.textContent = '去提升';
+          btn.onclick = () => {
+            freezePromptState.awaitingReturn = true;
+            openPermSettings(String(item.target || 'app'));
+          };
+        }
+        card.appendChild(copy);
+        card.appendChild(btn);
+        items.appendChild(card);
+      }
+      modal.hidden = false;
+      return true;
+    }
+
+    function maybeHandleFreezeUpgradePrompt(d) {
+      const prompt = d && d.upgradePrompt;
+      const modal = document.getElementById('freeze-upgrade-modal');
+      if (!prompt || typeof prompt !== 'object') return false;
+      freezePromptState.lastTotalIncidents = Number(prompt.totalIncidents || 0);
+      if (prompt.shouldPrompt !== true) {
+        if (modal && !modal.hidden) {
+          modal.hidden = true;
+          if (freezePromptState.awaitingReturn && typeof showToast === 'function') {
+            showToast('✅ 网关保活权限状态已改善');
+          }
+        }
+        freezePromptState.awaitingReturn = false;
+        return false;
+      }
+      if (typeof document !== 'undefined' && document.hidden) return false;
+      if (freezeUpgradeBlockedByOtherModal()) return false;
+      freezePromptState.awaitingReturn = false;
+      return renderFreezeUpgradeModal(prompt);
+    }
+</script>
 
 <div id="app-update-modal" class="app-update-backdrop" hidden onclick="if(event.target===this)dismissAppUpdate()">
  <section class="app-update-dialog" role="dialog" aria-modal="true" aria-labelledby="app-update-title" aria-describedby="app-update-description" tabindex="-1">

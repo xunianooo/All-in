@@ -14,7 +14,7 @@ public final class VendorPolicyGatewayHttpTest {
     static final String KEY="ck_synthetic_12345678", ZERO="00000000-0000-0000-0000-000000000000";
     static void check(boolean ok,String message) { if(!ok) throw new AssertionError(message); }
     static final class Request { String path; Map<String,String> headers=new TreeMap<>(String.CASE_INSENSITIVE_ORDER); JSONObject body; }
-    static final class Reply { int status; String type,body; int extraLength; Reply(int s,String t,String b){status=s;type=t;body=b;} Reply truncated(int extra){extraLength=extra;return this;} }
+    static final class Reply { int status; String type,body; int extraLength; boolean invalidBearer; Reply(int s,String t,String b){status=s;type=t;body=b;} Reply truncated(int extra){extraLength=extra;return this;} Reply invalidBearer(){invalidBearer=true;return this;} }
     interface Script { Reply reply(Request r,int n); }
     static final class Upstream implements AutoCloseable {
         final ServerSocket server; final Thread thread; final List<Request> requests=Collections.synchronizedList(new ArrayList<>()); final Script script; volatile Throwable failure;
@@ -24,7 +24,7 @@ public final class VendorPolicyGatewayHttpTest {
             String[] lines=h.toString("UTF-8").split("\r\n"); Request r=new Request();r.path=lines[0].split(" ")[1];int len=0;
             for(String line:lines){int p=line.indexOf(':');if(p>0){String k=line.substring(0,p),v=line.substring(p+1).trim();r.headers.put(k,v);if(k.equalsIgnoreCase("content-length"))len=Integer.parseInt(v);}}
             check(!r.headers.containsKey("Transfer-Encoding"),"fixture expects content-length"); byte[] b=new byte[len];for(int i=0;i<len;){int n=in.read(b,i,len-i);if(n<0)throw new EOFException();i+=n;}if("gzip".equalsIgnoreCase(r.headers.get("Content-Encoding"))){try(InputStream gz=new java.util.zip.GZIPInputStream(new ByteArrayInputStream(b));ByteArrayOutputStream decoded=new ByteArrayOutputStream()){byte[] chunk=new byte[4096];int n;while((n=gz.read(chunk))!=-1)decoded.write(chunk,0,n);b=decoded.toByteArray();}}else if("zstd".equalsIgnoreCase(r.headers.get("Content-Encoding"))){b=CodexZstd.decompress(b,32*1024*1024);}r.body=lines[0].startsWith("GET ")&&b.length==0 ? new JSONObject() : new JSONObject(new String(b,StandardCharsets.UTF_8));requests.add(r);
-            Reply reply=script.reply(r,requests.size());byte[] data=reply.body.getBytes(StandardCharsets.UTF_8);OutputStream out=c.getOutputStream();out.write(("HTTP/1.1 "+reply.status+" Test\r\nContent-Type: "+reply.type+"\r\nContent-Length: "+(data.length+reply.extraLength)+"\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));out.write(data);out.flush();
+            Reply reply=script.reply(r,requests.size());byte[] data=reply.body.getBytes(StandardCharsets.UTF_8);OutputStream out=c.getOutputStream();out.write(("HTTP/1.1 "+reply.status+" Test\r\nContent-Type: "+reply.type+"\r\nContent-Length: "+(data.length+reply.extraLength)+"\r\n"+(reply.invalidBearer?"WWW-Authenticate: Bearer error=\"invalid_token\"\r\n":"")+"Connection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));out.write(data);out.flush();
         }catch(SocketTimeoutException ignored){}catch(Throwable e){if(!server.isClosed())failure=e;}}
         public void close()throws Exception{server.close();thread.join(11000);check(!thread.isAlive(),"fixture stopped");if(failure!=null)throw new AssertionError("fixture failed",failure);}
     }
