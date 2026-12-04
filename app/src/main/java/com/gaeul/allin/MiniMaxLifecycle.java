@@ -20,11 +20,23 @@ final class MiniMaxLifecycle {
     interface Persist { boolean replace(String id, long generation, Credentials expected, Credentials next) throws Exception; }
     interface Clock { long now(); }
     enum Outcome { SUCCESS, REJECTED, UNKNOWN, CANCELLED_BEFORE_SEND, CANCELLED_AFTER_SEND }
-    static final class Unavailable extends Exception { Unavailable(String message) { super(message); } }
+    static final class Unavailable extends Exception {
+        final boolean locallyUnavailable;
+        Unavailable(String message) { this(message, false); }
+        Unavailable(String message, boolean locallyUnavailable) {
+            super(message);
+            this.locallyUnavailable = locallyUnavailable;
+        }
+    }
+    /** Local validation failed before any refresh bytes or journal entries were written. */
+    static final class RefreshNotSent extends Exception {
+        RefreshNotSent(String message, Throwable cause) { super(message, cause); }
+    }
     private static final class Entry {
         final long generation;
         Credentials current;
         boolean valid = true, refreshing, poisoned;
+        boolean locallyUnavailableWhenPoisoned;
         long cooldownUntil;
         Entry(long generation, Credentials credentials) { this.generation = generation; current = credentials; }
     }
@@ -62,8 +74,22 @@ final class MiniMaxLifecycle {
     private boolean live(String id, Entry e) { return !retired && e.valid && entries.get(id) == e; }
     synchronized Lease acquire(String id) throws Unavailable {
         Entry e = entries.get(id);
-        if (e == null || !live(id,e) || e.poisoned || e.cooldownUntil > clock.now()) throw new Unavailable("account unavailable");
+        if (retired || (e != null && !live(id,e))) throw new Unavailable("account unavailable");
+        if (e == null) throw new Unavailable("account unavailable", true);
+        requireAvailable(e);
         return new Lease(id,e);
+    }
+    private void requireAvailable(Entry e) throws Unavailable {
+        if (e.poisoned) throw new Unavailable("account unavailable", e.locallyUnavailableWhenPoisoned);
+        if (e.cooldownUntil > clock.now()) throw new Unavailable("account cooling", true);
+    }
+    static Throwable cancellationCause(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InterruptedException || cause instanceof java.nio.channels.ClosedByInterruptException
+                    || (cause instanceof java.io.InterruptedIOException && !(cause instanceof java.net.SocketTimeoutException))
+                    || cause instanceof java.util.concurrent.CancellationException) return cause;
+        }
+        return null;
     }
     /** Force refresh only when the failed request used the current credential snapshot. */
     Lease refresh(Lease observed, boolean force, long leadMillis, Refresh operation, Persist persist) throws Exception {
@@ -71,22 +97,29 @@ final class MiniMaxLifecycle {
         Credentials old;
         synchronized (this) {
             for (;;) {
-                if (!live(observed.id,e) || e.poisoned || e.cooldownUntil > clock.now()) throw new Unavailable("account invalidated or cooling");
+                if (!live(observed.id,e)) throw new Unavailable("account invalidated or cooling");
+                requireAvailable(e);
                 if (e.current != observed.credentials) return new Lease(observed.id,e);
                 if (!force && e.current.expires > clock.now() + leadMillis) return new Lease(observed.id,e);
                 if (!e.refreshing) { e.refreshing=true; old=e.current; break; }
                 wait();
             }
         }
-        Credentials next = null;
         boolean completed = false;
         boolean provablyNotSent = false;
+        boolean locallyUnavailable = false;
         try {
+            Credentials next;
             try {
                 next = operation.run(old);
-            } catch (MiniMaxAuth.RefreshFailure rf) {
-                if (rf.definitelyNotSent()) provablyNotSent = true;
-                throw rf;
+            } catch (RefreshNotSent failure) {
+                provablyNotSent = true;
+                throw failure;
+            } catch (MiniMaxAuth.RefreshFailure | MiniMaxRefreshJournal.Blocked failure) {
+                provablyNotSent = failure instanceof MiniMaxAuth.RefreshFailure
+                        && ((MiniMaxAuth.RefreshFailure) failure).definitelyNotSent();
+                locallyUnavailable = !Thread.currentThread().isInterrupted() && cancellationCause(failure) == null;
+                throw failure;
             }
             if (next == null) throw new Unavailable("refresh outcome unknown");
             synchronized (this) {
@@ -104,7 +137,10 @@ final class MiniMaxLifecycle {
             synchronized (this) {
                 // Only keep the entry unpoisoned when the transport proved zero request bytes were sent.
                 // Any post-send failure, explicit reject, or unknown error still quarantines the token.
-                if (!completed && !provablyNotSent && live(observed.id,e)) e.poisoned=true;
+                if (!completed && !provablyNotSent && live(observed.id,e)) {
+                    e.poisoned = true;
+                    e.locallyUnavailableWhenPoisoned = locallyUnavailable;
+                }
                 e.refreshing=false; notifyAll();
             }
         }

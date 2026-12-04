@@ -72,6 +72,7 @@ public final class RecentUsageRoutingHttpTest {
                 byte[] data=new byte[length]; int off=0; while(off<length) { int n=in.read(data,off,length-off); if(n<0) throw new EOFException(); off+=n; }
                 String model=new JSONObject(new String(data,StandardCharsets.UTF_8)).optString("model");
                 keys.add(key); models.add(model); Reply r=script.reply(key,model,requests.incrementAndGet());
+                if (r.body == null) return; // Connection lost after the fixture received the request.
                 OutputStream out=client.getOutputStream();
                 if(r.sse) {
                     out.write(bytes("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"));
@@ -445,13 +446,62 @@ public final class RecentUsageRoutingHttpTest {
             } finally { for(RecentUsageScheduler.Lease lease:leases) lease.close(); }
         }
     }
+    private static JSONObject probe(Fixture f, String model) throws Exception {
+        Result result = http(f.gateway, "/api/test-model", "POST", new JSONObject().put("model", model).toString());
+        check(result.status == 200, "management probe keeps the JSON result envelope: HTTP " + result.status + " " + result.body);
+        return new JSONObject(result.body);
+    }
+
+    private static void groupProbes() throws Exception {
+        for (String scenario : Arrays.asList("invalid", "rate", "budget", "disabled", "unknown", "all-cooling")) {
+            try (Fixture f = new Fixture((key,model,n) -> {
+                if ("invalid".equals(scenario)) return new Reply("{\"error\":{\"message\":\"invalid parameter\"}}").status(400);
+                if ("unknown".equals(scenario)) return new Reply(null);
+                return new Reply("{\"error\":{\"message\":\"rate limit\"}}").status(429);
+            }, (key,model,n) -> "all-cooling".equals(scenario)
+                    ? new Reply("{\"error\":{\"message\":\"rate limit\"}}").status(429)
+                    : new Reply(openai("{}")), "openai", false)) {
+                if ("budget".equals(scenario)) f.cfg.getJSONObject("failover").put("maxAttempts", 1);
+                if ("disabled".equals(scenario)) f.cfg.getJSONObject("routing").put("groupsEnabled", false);
+                if ("all-cooling".equals(scenario)) post(f,"group/g",false,"openai");
+                int firstBefore = f.one.requests.get(), secondBefore = f.two.requests.get();
+                JSONObject result = probe(f,"group/g");
+                int status = result.optInt("statusCode");
+                int first = f.one.requests.get() - firstBefore, second = f.two.requests.get() - secondBefore;
+                switch (scenario) {
+                    case "invalid": check(status == 400 && first == 1 && second == 0, scenario + " " + result); break;
+                    case "rate": check(result.optBoolean("ok") && f.rb.equals(result.optString("resolvedModel"))
+                            && result.getJSONArray("failoverSteps").length() == 2 && first == 1 && second == 1, scenario + " " + result); break;
+                    case "budget": check(status == 503 && first == 1 && second == 0, scenario + " " + result); break;
+                    case "unknown": check(result.optBoolean("executionUnknown") && first == 1 && second == 0, scenario + " " + result); break;
+                    case "disabled": check(status == 403 && "groups_disabled".equals(result.optString("reason"))
+                            && first == 0 && second == 0 && probe(f,f.rb).optBoolean("ok"), scenario + " " + result); break;
+                    case "all-cooling": check(status == 429 && "all_keys_cooling".equals(result.optString("reason"))
+                            && !result.has("resolvedModel") && first == 0 && second == 0, scenario + " " + result); break;
+                    default: throw new AssertionError(scenario);
+                }
+                awaitIdle(f.ra,f.rb);
+            }
+        }
+        try (Fixture f = new Fixture((key,model,n) -> new Reply(openai("{}")),
+                (key,model,n) -> new Reply(openai("{}")), "openai", false)) {
+            f.cfg.getJSONArray("groups").put(0,group("rotate",f.ra,f.rb));
+            check(f.ra.equals(probe(f,"group/g").optString("resolvedModel")), "first probe picks current turn");
+            check(post(f,"group/g",false,"openai").status == 200 && f.one.requests.get() == 2,
+                    "probe must not advance the production turn");
+            check(f.rb.equals(probe(f,"group/g").optString("resolvedModel")), "probe tracks next production turn");
+            awaitIdle(f.ra,f.rb);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         directory=Files.createTempDirectory("recent-usage-http-");
         Field field=GatewayServer.class.getDeclaredField("RECENT_USAGE"); field.setAccessible(true); scheduler=(RecentUsageScheduler)field.get(null);
         try {
             UsageLedger.init(directory.toFile());
             apiAndOrdering(); accounting(); concurrentStreams(); nativeAndTruncated(); convertedAnthropic(); convertedResponses(); cancellationAndNeverSent(); bufferedStreamDelivery(); repeatedCallback(); concurrentRotation(); configuredTiesAndKeys(); capacityCompatibility();
-            System.out.println("RecentUsageRoutingHttpTest passed");
+            groupProbes();
+            System.out.println("RecentUsageRoutingHttpTest passed (including management route probes)");
         } finally {
             UsageLedger.setHooks(null); Method close=UsageLedger.class.getDeclaredMethod("closeWriter"); close.setAccessible(true); close.invoke(null);
             try(Stream<Path> files=Files.walk(directory)) { files.sorted(Comparator.reverseOrder()).forEach(p->{ try { Files.deleteIfExists(p); } catch(IOException e) { throw new UncheckedIOException(e); } }); }

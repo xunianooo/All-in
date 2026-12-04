@@ -56,10 +56,13 @@ public final class MiniMaxCompetitionTest {
  static void staleAux(boolean models) throws Exception {
   Path dir=Files.createTempDirectory("mini-aux");GatewayServer g=MiniMaxIntegrationHttpTest.setup(1,dir.resolve("config.json"),System.currentTimeMillis()+3600000);
   CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);AtomicReference<Throwable> error=new AtomicReference<>();
-  g.setMiniMaxAuxForTests(new GatewayServer.MiniMaxAuxTransport(){public List<String> models(String token)throws Exception {entered.countDown();release.await();return Arrays.asList("late-model");}public JSONObject checkin(String token,String uid)throws Exception {entered.countDown();release.await();return new JSONObject().put("ok",true).put("outcome","done");}});
+  g.setMiniMaxAuxForTests(new GatewayServer.MiniMaxAuxTransport(){public List<String> models(String token)throws Exception {entered.countDown();release.await();return Arrays.asList("late-model");}public JSONObject checkin(String token,String uid)throws Exception {entered.countDown();release.await();return new JSONObject().put("ok",true).put("verified",true).put("outcome","done").put("uid","late-uid");}});
   Thread t=new Thread(()->{try {
    if(models) {fi.iki.elonen.NanoHTTPD.Response r=g.serve(RoutingSetupOfflineTest.request("127.0.0.1","/api/auth/minimax-code/sync-models","POST","{}",null)); if(r.getStatus().getRequestStatus()==200) throw new AssertionError("stale models accepted");}
-   else {Method m=GatewayServer.class.getDeclaredMethod("minimaxCheckinAccount",JSONObject.class);m.setAccessible(true);JSONObject r=(JSONObject)m.invoke(g,MiniMaxIntegrationHttpTest.account(g));if(r.optBoolean("ok",false))throw new AssertionError("stale checkin accepted");}
+   else {
+    JSONObject r=CheckinGatewayRegressionTest.result(g,"/api/minimax/checkin","POST","{}");
+    check("account_changed".equals(r.optString("outcome")),"stale checkin accepted: "+r);
+   }
   }catch(Throwable e){error.set(e);}});t.start();check(entered.await(5,TimeUnit.SECONDS),"aux entered "+models);mutate(g,"delete");release.countDown();t.join(5000);check(!t.isAlive() && error.get()==null,"aux stale "+error.get());
   JSONObject disk=new JSONObject(new String(Files.readAllBytes(dir.resolve("config.json")),"UTF-8"));check(disk.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").length()==0 && !disk.toString().contains("late-model"),"stale aux wrote");
  }

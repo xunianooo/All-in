@@ -73,7 +73,7 @@ const payload = {ok:true, permissions:{notifications:{known:true,ok:true}, batte
   service:healthyService, keepalive:goodCheck, watchdog:{alive:true,verifiedTarget:false}};
 ctx.document = {getElementById: id => id === 'perm-list' ? box : null};
 ctx.API_BASE='';
-ctx.fetch=async()=>({json:async()=>payload});
+ctx.fetch=async()=>({ok:true,json:async()=>payload});
 const start=html.indexOf('    async function loadPermissions()');
 const end=html.indexOf('    async function loadGuard()',start);
 assert(start>=0 && end>start);

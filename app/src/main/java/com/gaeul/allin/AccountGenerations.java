@@ -41,8 +41,19 @@ final class AccountGenerations {
         for(String k:new String[]{"access","token","refresh","expires","idToken","expiresAt","lastRefresh","deviceToken","deviceRefresh"})out.remove(k);
         return out;
     }
+    private static boolean sameIncarnation(JSONObject previous, JSONObject current, boolean miniMaxCheckin) {
+        if (incarnationState(previous).similar(incarnationState(current))) return true;
+        if (!miniMaxCheckin || !previous.optString("uid", "").trim().isEmpty()
+                || current.optString("uid", "").trim().isEmpty()) return false;
+        // Preserve the incarnation when check-in discovers the first UID for the same credentials.
+        return new JSONObject(previous.toString()).put("uid", current.getString("uid")).similar(current);
+    }
     private static String key(String provider,String id){return provider.length()+":"+provider+":"+id;}
     void observe(JSONObject config) {
+        observe(config, null);
+    }
+    void observe(JSONObject config, String miniMaxCheckinId) {
+        String checkinKey = miniMaxCheckinId == null ? null : key("minimax-code", "id:" + miniMaxCheckinId);
         Map<String,JSONObject> states=new HashMap<>();Set<String> duplicateProviders=new HashSet<>(),seenProviders=new HashSet<>();
         JSONArray providers=config==null?null:config.optJSONArray("providers");
         for(int i=0;providers!=null&&i<providers.length();i++){JSONObject p=providers.optJSONObject(i);if(p!=null&&!seenProviders.add(p.optString("id")))duplicateProviders.add(p.optString("id"));}
@@ -55,7 +66,7 @@ final class AccountGenerations {
         Map<String,Entry> updated=new HashMap<>();
         for(Map.Entry<String,JSONObject> item:states.entrySet()) {
             Entry old=entries.get(item.getKey());
-            long incarnation=old!=null&&incarnationState(old.state).similar(incarnationState(item.getValue()))?old.incarnation:++next;
+            long incarnation=old!=null&&sameIncarnation(old.state,item.getValue(),item.getKey().equals(checkinKey))?old.incarnation:++next;
             updated.put(item.getKey(),old!=null&&old.state.similar(item.getValue())?old:new Entry(item.getValue(),++next,incarnation));
         }
         // Deleted/disabled accounts disappear. Re-adding identical bytes gets a NEW revision,

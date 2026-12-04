@@ -13,8 +13,24 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Daily per-account check-ins. Durable intent precedes a claim; unknown claims are never replayed that day. */
 final class CheckinCenter implements AutoCloseable {
     static final List<String> SUPPORTED = Collections.unmodifiableList(Arrays.asList("workbuddy", "minimax-code", "raccoon", "loomy", "trae-cn", "zcode", QoderCheckin.PROVIDER));
-    interface Host { Object lock(); JSONObject config(); boolean save(JSONObject next); boolean retired(); default long accountEpoch(String provider,String id){return 0;} }
-    interface Transport { JSONObject checkin(String provider, JSONObject account) throws Exception; default JSONObject claimQoder(JSONObject account,String campaign)throws Exception{throw new IOException("Qoder claim unavailable");} default JSONObject status(String provider,JSONObject account)throws Exception{return new JSONObject().put("outcome","unknown").put("message","此供应商没有独立签到状态接口，请在官方客户端核对");} }
+    interface Host {
+        Object lock(); JSONObject config(); boolean save(JSONObject next); boolean retired();
+        default long accountEpoch(String provider,String id){return 0;}
+        default long accountIncarnation(String provider,String id){return accountEpoch(provider,id);}
+        default boolean saveWithMiniMaxUid(JSONObject next,String id){return save(next);}
+    }
+    static final class MiniMaxAttempt {
+        final JSONObject raw;
+        final java.util.function.BooleanSupplier canCommit;
+        MiniMaxAttempt(JSONObject raw, java.util.function.BooleanSupplier canCommit) {
+            this.raw=raw;this.canCommit=canCommit;
+        }
+    }
+    interface Transport { JSONObject checkin(String provider, JSONObject account) throws Exception;
+        default MiniMaxAttempt checkinMiniMax(JSONObject account,long incarnation)throws Exception {
+            return new MiniMaxAttempt(checkin("minimax-code",account),()->true);
+        }
+        default JSONObject claimQoder(JSONObject account,String campaign)throws Exception{throw new IOException("Qoder claim unavailable");} default JSONObject status(String provider,JSONObject account)throws Exception{return new JSONObject().put("outcome","unknown").put("message","此供应商没有独立签到状态接口，请在官方客户端核对");} }
     interface Clock { long now(); }
     private final Host host; private final Transport transport; private final Clock clock;
     private final ScheduledExecutorService worker;
@@ -128,10 +144,12 @@ final class CheckinCenter implements AutoCloseable {
         if(QoderCheckin.PROVIDER.equals(provider))return QoderCheckin.state("disabled","Qoder CN 请在账号卡片上手动查询和领取");
         if(!SUPPORTED.contains(provider)||id==null||id.isEmpty())throw new IllegalArgumentException("unsupported checkin account");String k=key(provider,id);
         synchronized(active) { if(!active.add(k))return new JSONObject().put("outcome","running").put("message","此账号正在签到"); }
-        JSONObject snapshot=null;String fp="";long now=clock.now(),epoch=0;
+        boolean miniMax="minimax-code".equals(provider);
+        JSONObject snapshot=null;String fp="";long now=clock.now(),epoch=0,incarnation=0;
         try {
             synchronized(host.lock()) {
                 live();JSONObject config=host.config(),a=account(config,provider,id);if(a==null)throw new IOException("account unavailable");snapshot=copy(a);fp=fingerprint(a);epoch=host.accountEpoch(provider,id);
+                if(miniMax)incarnation=host.accountIncarnation(provider,id);
                 if(!eligible(provider,a))return new JSONObject().put("outcome","ineligible").put("message","当前凭据不支持签到");
                 if(automatic&&!enabled(config,provider))return new JSONObject().put("outcome","disabled");
                 JSONObject previous=records(config).optJSONObject(k);
@@ -147,7 +165,9 @@ final class CheckinCenter implements AutoCloseable {
                 JSONObject next=copy(config);JSONObject intent=new JSONObject().put("fingerprint",fp).put("day",day(now)).put("outcome","running").put("message",label("running")).put("at",now).put("actionAt",now).put("actionAutomatic",automatic).put("nextAt",nextDay(now));
                 putRecord(next,k,intent);if(!host.save(next))throw new IOException("cannot persist checkin intent");
             }
-            JSONObject result;CheckinEvidence.begin();
+            JSONObject result;
+            MiniMaxAttempt miniMaxAttempt=null;
+            CheckinEvidence.begin();
             try {
                 live(); if(Thread.currentThread().isInterrupted())throw new IOException("interrupted");
                 // Atomic send admission, after durable intent and before handing to transport.
@@ -163,15 +183,46 @@ final class CheckinCenter implements AutoCloseable {
                 }
                 // From this handoff onward an operation is in flight; stopping cannot undo it.
                 // Never hold the global configuration lock during HTTP or erase the daily fence.
-                result=normalized(provider,safeResult(transport.checkin(provider,copy(snapshot)),snapshot));
+                JSONObject raw;
+                if(miniMax) {
+                    miniMaxAttempt=transport.checkinMiniMax(copy(snapshot),incarnation);
+                    raw=miniMaxAttempt.raw;
+                } else raw=transport.checkin(provider,copy(snapshot));
+                result=normalized(provider,safeResult(raw,snapshot));
             }
             catch(Exception failed) { result=CheckinEvidence.failure(failed); }
             long finished=clock.now();String state=result.optString("outcome");result.put("at",finished).put("day",day(now)).put("fingerprint",fp).put("automatic",automatic).put("actionAt",now).put("actionAutomatic",automatic);
             result.put("nextAt",Arrays.asList("failed","inactive").contains(state)?Math.min(nextDay(now),finished+30*60000L):nextDay(now));
             synchronized(host.lock()) {
                 live();JSONObject current=account(host.config(),provider,id);
-                if(current==null||!fp.equals(fingerprint(current)))return new JSONObject().put("outcome","account_changed").put("message",label("account_changed"));
-                JSONObject next=copy(host.config());putRecord(next,k,result);if(!host.save(next))return new JSONObject().put("outcome","unknown").put("message","签到结果保存失败，今天不会重复领取");
+                if(current==null||!fp.equals(fingerprint(current))
+                        || (miniMax && incarnation!=host.accountIncarnation(provider,id))
+                        || (miniMaxAttempt!=null && !miniMaxAttempt.canCommit.getAsBoolean()))
+                    return new JSONObject().put("outcome","account_changed").put("message",label("account_changed"));
+                JSONObject next=copy(host.config());
+                boolean enriched=false;
+                JSONObject raw=miniMaxAttempt==null?null:miniMaxAttempt.raw;
+                if(raw!=null && Boolean.TRUE.equals(raw.opt("ok"))) {
+                    JSONObject staged=account(next,provider,id);
+                    String oldUid=current.optString("uid","").trim(),uid=raw.optString("uid","").trim();
+                    if(confirmed(result) && !uid.isEmpty()) {
+                        if(!oldUid.isEmpty() && !oldUid.equals(uid))
+                            return new JSONObject().put("outcome","account_changed").put("message",label("account_changed"));
+                        if(oldUid.isEmpty()) {
+                            staged.put("uid",uid);
+                            result.put("fingerprint",fingerprint(staged));
+                            enriched=true;
+                        }
+                    }
+                    if(confirmed(result) || "inactive".equals(state) || "ineligible".equals(state)) {
+                        staged.put("checkinDate",day(now)).put("checkinOutcome",state)
+                                .put("checkinCredit",result.optInt("credit",0));
+                    }
+                }
+                // Publish the first UID and its terminal fence in one durable configuration write.
+                putRecord(next,k,result);
+                if(!(enriched?host.saveWithMiniMaxUid(next,id):host.save(next)))
+                    return new JSONObject().put("outcome","unknown").put("message","签到结果保存失败，今天不会重复领取");
             }
             localFailures.remove(k);
             return copy(result);
@@ -341,7 +392,8 @@ final class CheckinCenter implements AutoCloseable {
         JSONArray rows=next.getJSONArray("results");for(JSONObject r:results)rows.put(copy(r));manualOperation=next;
     }
     private JSONObject operationResult(String provider,String id,String fp,JSONObject result) {
-        JSONObject r=new JSONObject().put("provider",provider).put("accountId",id).put("fingerprint",fp);
+        JSONObject r=new JSONObject().put("provider",provider).put("accountId",id)
+                .put("fingerprint",result.optString("fingerprint",fp));
         for(String field:new String[]{"outcome","verified","reused","actionAt","actionAutomatic","at"})if(result.has(field))r.put(field,result.opt(field));
         String note;
         if(confirmed(result))note=result.optBoolean("reused")?"本次无需重复领取，沿用此前已确认结果。":"claimed".equals(result.optString("outcome"))?("raccoon".equals(provider)?"本次核验发现新增奖励账单，以官方记录为准。":"本次官方已确认新增领取。"):"本次已确认今日状态；未确认新增奖励数额。";

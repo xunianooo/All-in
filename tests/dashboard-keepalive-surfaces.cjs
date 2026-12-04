@@ -128,7 +128,7 @@ vm.createContext(ctx);
 vm.runInContext(html.slice(keepAliveScriptStart, keepAliveScriptEnd), ctx);
 vm.runInContext(html.slice(backStart, backEnd), ctx);
 
-// 1. Healthy payload: top pill green, home alert hidden, home card healthy
+// 1. Healthy payload: top shield green (icon-only, no visible 保活稳 text), home alert hidden
 ctx.renderKeepAliveSurfaces({
   permissions: {
     notifications: { known: true, ok: true, channelBlocked: false },
@@ -143,10 +143,90 @@ ctx.renderKeepAliveSurfaces({
   freeze: { suspectedCount: 0, startRestrictedCount: 0 }
 });
 assert.equal(nodes['top-keepalive-pill'].getAttribute('data-tone'), 'ok');
-assert.equal(nodes['top-keepalive-text'].textContent, '保活稳');
+assert.equal(nodes['top-keepalive-text'].textContent, '后台保活正常');
+assert(!html.includes('>保活稳<') && !html.includes("'保活稳'"));
 assert.equal(nodes['home-alert-ribbon'].hidden, true);
 assert.equal(nodes['keepalive-home-badge'].textContent, '运行稳健');
 assert.match(nodes['keepalive-home-chips'].innerHTML, /白名单 ✓/);
+
+// 1b. Insufficient permissions (not whitelisted, 0 freezes) -> yellow warn
+ctx.renderKeepAliveSurfaces({
+  permissions: {
+    notifications: { known: true, ok: true, channelBlocked: false },
+    battery: { known: true, ignored: false, ok: false },
+    backgroundRestricted: { known: true, restricted: false },
+    dataSaver: { known: true, restricted: false },
+    accessibility: { enabled: false, running: false },
+    foregroundService: { ok: true },
+    backgroundKeepAlive: { audioEnabled: false, audioPlaying: false, overlayEnabled: false }
+  },
+  service: { health: { wakeLockMode: 'on_demand', wakeLockHeld: false, lastProbeCode: 200 } },
+  freeze: { suspectedCount: 0, startRestrictedCount: 0 }
+});
+assert.equal(nodes['top-keepalive-pill'].getAttribute('data-tone'), 'warn');
+
+// 1c. Killed multiple times in background (>=2) -> red bad; after user improves permission -> recovers green; killed >=2 more times -> red again
+ctx.renderKeepAliveSurfaces({
+  permissions: {
+    notifications: { known: true, ok: true, channelBlocked: false },
+    battery: { known: true, ignored: true, ok: true },
+    backgroundRestricted: { known: true, restricted: false },
+    dataSaver: { known: true, restricted: false },
+    accessibility: { enabled: false, running: false },
+    foregroundService: { ok: true },
+    backgroundKeepAlive: { audioEnabled: false, audioPlaying: false, overlayEnabled: false }
+  },
+  service: { health: { wakeLockMode: 'on_demand', wakeLockHeld: false, lastProbeCode: 200 } },
+  freeze: { suspectedCount: 0, startRestrictedCount: 0 }
+});
+assert.equal(nodes['top-keepalive-pill'].getAttribute('data-tone'), 'ok');
+
+ctx.renderKeepAliveSurfaces({
+  permissions: {
+    notifications: { known: true, ok: true, channelBlocked: false },
+    battery: { known: true, ignored: true, ok: true },
+    backgroundRestricted: { known: true, restricted: false },
+    dataSaver: { known: true, restricted: false },
+    accessibility: { enabled: false, running: false },
+    foregroundService: { ok: true },
+    backgroundKeepAlive: { audioEnabled: false, audioPlaying: false, overlayEnabled: false }
+  },
+  service: { health: { wakeLockMode: 'on_demand', wakeLockHeld: false, lastProbeCode: 200 } },
+  freeze: { suspectedCount: 2, startRestrictedCount: 0 }
+});
+assert.equal(nodes['top-keepalive-pill'].getAttribute('data-tone'), 'bad', 'repeated kills turn shield red');
+
+// User enables audio keepalive -> baseline advances to 2 -> shield recovers green
+ctx.renderKeepAliveSurfaces({
+  permissions: {
+    notifications: { known: true, ok: true, channelBlocked: false },
+    battery: { known: true, ignored: true, ok: true },
+    backgroundRestricted: { known: true, restricted: false },
+    dataSaver: { known: true, restricted: false },
+    accessibility: { enabled: false, running: false },
+    foregroundService: { ok: true },
+    backgroundKeepAlive: { audioEnabled: true, audioPlaying: true, overlayEnabled: false }
+  },
+  service: { health: { wakeLockMode: 'on_demand', wakeLockHeld: false, lastProbeCode: 200 } },
+  freeze: { suspectedCount: 2, startRestrictedCount: 0 }
+});
+assert.equal(nodes['top-keepalive-pill'].getAttribute('data-tone'), 'ok', 'changing permissions recovers green');
+
+// Killed 2 more times after permission change (total 4 vs baseline 2) -> turns red again
+ctx.renderKeepAliveSurfaces({
+  permissions: {
+    notifications: { known: true, ok: true, channelBlocked: false },
+    battery: { known: true, ignored: true, ok: true },
+    backgroundRestricted: { known: true, restricted: false },
+    dataSaver: { known: true, restricted: false },
+    accessibility: { enabled: false, running: false },
+    foregroundService: { ok: true },
+    backgroundKeepAlive: { audioEnabled: true, audioPlaying: true, overlayEnabled: false }
+  },
+  service: { health: { wakeLockMode: 'on_demand', wakeLockHeld: false, lastProbeCode: 200 } },
+  freeze: { suspectedCount: 4, startRestrictedCount: 0 }
+});
+assert.equal(nodes['top-keepalive-pill'].getAttribute('data-tone'), 'bad', 'killed repeatedly again turns red');
 
 // 2. Restricted + Frozen payload: alert ribbon opens, chips & subpage reflect warnings, EQ bars shown
 ctx.renderKeepAliveSurfaces({
@@ -169,7 +249,7 @@ ctx.renderKeepAliveSurfaces({
   freeze: { suspectedCount: 2, startRestrictedCount: 1 }
 });
 assert.equal(nodes['top-keepalive-pill'].getAttribute('data-tone'), 'bad');
-assert.equal(nodes['top-keepalive-text'].textContent, '停滞3次');
+assert.match(nodes['top-keepalive-text'].textContent, /后台运行受限|多次被杀/);
 assert.equal(nodes['home-alert-ribbon'].hidden, false);
 assert.equal(nodes['home-alert-ribbon'].classList.contains('open'), true);
 assert.equal(nodes['ka-metric-freeze'].textContent, '3 次');
@@ -214,10 +294,14 @@ async function checkKeepAliveFeedback() {
     document: { getElementById: id => id === 'freeze-upgrade-modal' ? modal : null },
     showToast: text => notes.push(text),
     setTimeout: fn => fn(),
-    loadPermissions: () => refreshes++,
-    fetch: async () => ({ ok: false, status: 500 })
+    loadPermissions: () => { refreshes++; },
+    fetch: async () => ({ ok: false, status: 500 }),
+    window: {},
+    setKaBtnState() {}, flashKaDiagnostics() {},
+    setKaActionFeedback: (tone, title) => notes.push(tone + ' ' + title)
   });
-  vm.runInContext(html.slice(start, end), ctx);
+  const action = html.slice(html.indexOf('    function keepAliveObservation('), html.indexOf('    function fmtAgo('));
+  vm.runInContext('let kaActionInFlight = false;\n' + action + html.slice(start, end), ctx);
   ctx.renderFreezeUpgradeModal = () => { modal.hidden = false; rendered++; return true; };
   const prompt = shouldPrompt => ({ upgradePrompt: { totalIncidents: 2, shouldPrompt } });
   ctx.maybeHandleFreezeUpgradePrompt(prompt(true));
@@ -233,18 +317,31 @@ async function checkKeepAliveFeedback() {
 
   ctx.fetch = async () => ({ ok: false, status: 409 });
   await ctx.repairGatewayKeepAlive();
-  assert.match(notes.at(-1), /网关已关闭/);
+  assert.match(notes.at(-1), /网关当前已关闭/);
   ctx.fetch = async () => ({ ok: false, status: 500 });
   await ctx.repairGatewayKeepAlive();
-  assert.match(notes.at(-1), /未能提交网关修复/);
+  assert.match(notes.at(-1), /error.*未获得有效回执/);
   ctx.fetch = async () => { throw new Error('offline'); };
   await ctx.repairGatewayKeepAlive();
-  assert.match(notes.at(-1), /未能提交网关修复/);
+  assert.match(notes.at(-1), /error.*未获得有效回执/);
   assert.equal(refreshes, 0);
-  ctx.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+
+  let posts = 0;
+  ctx.fetch = async () => { posts++; return { ok: true, status: 200, json: async () => ({ ok: true, triggeredAt: 20 }) }; };
+  ctx.window.__lastKeepAliveSnap = { permissions: {keepalive: {lastCheckAt: 10, lastCode: 200, lastAlive: true}} };
+  const ping = ctx.keepalivePing();
   await ctx.repairGatewayKeepAlive();
-  assert.match(notes.at(-1), /修复请求已提交/);
-  assert.equal(refreshes, 1);
+  await ping;
+  assert.equal(posts, 1, 'a competing action posted while the first was awaiting verification');
+  assert.equal(refreshes, 5);
+  assert.match(notes.at(-1), /warn.*尚未取得新结果/);
+
+  ctx.loadPermissions = async () => ({ permissions: {keepalive: {lastCheckAt: 21, lastCode: 503, lastAlive: false}} });
+  await ctx.keepalivePing();
+  assert.match(notes.at(-1), /warn.*本次探测未通过/);
+  ctx.loadPermissions = async () => ({ service: {health: {lastProbeAt: 22, lastProbeCode: 200, listenerAlive: true}} });
+  await ctx.repairGatewayKeepAlive();
+  assert.match(notes.at(-1), /ok.*监听核验正常/);
 }
 
 checkKeepAliveFeedback().then(() => {

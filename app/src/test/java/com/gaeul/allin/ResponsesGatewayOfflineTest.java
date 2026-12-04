@@ -173,8 +173,60 @@ public final class ResponsesGatewayOfflineTest {
             check(body.contains("error") && !body.contains("[DONE]"),"translated truncated stream "+body);
         }
     }
+    private static void translatedUsageCase(String body, String path, int status, int tokens, String usageSource) throws Exception {
+        try (Mock mock = new Mock(body, false)) {
+            GatewayServer gateway = gateway(mock.server.getLocalPort(), "responses");
+            JSONObject provider = config(gateway).getJSONArray("providers").getJSONObject(0);
+            provider.put("id", "usage-fixture");
+            String request = "{\"model\":\"usage-fixture/m\",\"max_tokens\":12,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            try (NanoHTTPD.Response response = gateway.serve(session(request, "secret", path))) {
+                check(response.getStatus().getRequestStatus() == status, "translated HTTP status for " + path);
+                JSONObject payload = new JSONObject(read(response.getData()));
+                check(status == 200 ? payload.has("choices") : payload.has("error"), "translated wire response shape");
+                String id = response.getHeader("x-allin-request-id");
+                UsageLedger.flushPending();
+                JSONArray rows = UsageLedger.recentRequests(50, false, "usage-fixture");
+                int attempts = 0;
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.getJSONObject(i);
+                    if (!id.equals(row.optString("requestId")) || row.optInt("attempt") < 1) continue;
+                    attempts++;
+                    check(row.optInt("statusCode") == status && row.optInt("upstreamStatus") == 200,
+                            "upstream and downstream status must remain distinct: " + row);
+                    check(row.optInt("totalTokens", -1) == tokens && usageSource.equals(row.optString("usageSource")),
+                            "reported usage must be counted exactly once: " + row);
+                    if (status == 502) {
+                        check("failed".equals(row.optString("conversionStatus"))
+                                && "failed".equals(row.optString("deliveryStatus"))
+                                && "conversion_validation_failed".equals(row.optString("failureReason")),
+                                "failure attribution must survive usage accounting: " + row);
+                    }
+                }
+                check(attempts == 1 && mock.requestLine.startsWith("POST /v1/responses "), "one Responses attempt in the ledger and upstream");
+            }
+        }
+    }
+
+    private static void translatedUsageCases() throws Exception {
+        String chat = "/v1/chat/completions";
+        String messages = "/v1/messages";
+        String base = "{\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"image_generation_call\"}],"
+                + "\"usage\":{\"input_tokens\":8,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":4},"
+                + "\"output_tokens_details\":{\"reasoning_tokens\":2}}}";
+        translatedUsageCase(base, chat, 502, 11, "known");
+        translatedUsageCase(base, messages, 502, 11, "known");
+        translatedUsageCase(base.replace("\"output_tokens\":3,", ""), chat, 502, 8, "partial");
+        translatedUsageCase(base.replace("{\"type\":\"image_generation_call\"}",
+                "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}"), chat, 200, 11, "known");
+        translatedUsageCase(base.replace("\"completed\"", "\"failed\""), chat, 502, 0, "unknown");
+        translatedUsageCase(base + " trailing", chat, 502, 0, "unknown");
+        translatedUsageCase(base.substring(0, base.length() - 1), chat, 502, 0, "unknown");
+        System.out.println("Translated Responses usage: 7 cases verified");
+    }
+
     public static void main(String[] args) throws Exception {
         UsageLedger.init(java.nio.file.Files.createTempDirectory("allin-responses-ledger").toFile());
+        translatedUsageCases();
         String request="{\"model\":\"mock/m\",\"input\":\"hello\",\"max_output_tokens\":100}";
         GatewayServer denied=gateway(1); NanoHTTPD.Response unauthorized=denied.serve(session(request,null)); check(unauthorized.getStatus().getRequestStatus()==401,"auth");
         NanoHTTPD.Response previous=denied.serve(session("{\"input\":\"x\",\"previous_response_id\":\"r\"}","secret"));check(previous.getStatus().getRequestStatus()==400 && read(previous.getData()).contains("previous_response_id"),"state rejected");

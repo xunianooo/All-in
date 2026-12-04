@@ -17,12 +17,14 @@ import java.util.UUID;
 /** Runs on Android's actual class loader and socket stack, without accounts or vendor traffic. */
 public final class RepairInstrumentation extends Instrumentation {
     private int checks;
+    private boolean miniMaxSyncRecoveryOnly;
     private String etaInputText;
     private boolean accountThreadsOnly;
     private boolean catPawTerminalOnly;
     private boolean heldCancellationOnly;
+    private boolean responsesClineOnly;
     private boolean audit52, qoderNamesOnly, qoderCheckinOnly, codexTlsOnly, panelRefreshOnly, gatewayLifecycleOnly, loginLifecycleOnly, themeStartupOnly;
-    @Override public void onCreate(Bundle arguments){super.onCreate(arguments);accountThreadsOnly=arguments!=null && "true".equals(arguments.getString("accountThreadsOnly"));themeStartupOnly=arguments!=null&&"true".equals(arguments.getString("themeStartupOnly"));etaInputText=arguments==null?null:arguments.getString("etaInputText");catPawTerminalOnly=arguments!=null&&"true".equals(arguments.getString("catPawTerminalOnly"));heldCancellationOnly=arguments!=null&&"true".equals(arguments.getString("heldCancellationOnly"));loginLifecycleOnly=arguments!=null&&"true".equals(arguments.getString("loginLifecycleOnly"));gatewayLifecycleOnly=arguments!=null&&"true".equals(arguments.getString("gatewayLifecycleOnly"));panelRefreshOnly=arguments!=null&&"true".equals(arguments.getString("panelRefreshOnly"));codexTlsOnly=arguments!=null&&"true".equals(arguments.getString("codexTlsOnly"));qoderCheckinOnly=arguments!=null&&"true".equals(arguments.getString("qoderCheckin"));audit52=arguments!=null&&arguments.getString("audit52","").equals("true");qoderNamesOnly=arguments!=null&&arguments.getString("qoderNames","").equals("true");start();}
+    @Override public void onCreate(Bundle arguments){super.onCreate(arguments);miniMaxSyncRecoveryOnly=arguments!=null&&"true".equals(arguments.getString("miniMaxSyncRecoveryOnly"));responsesClineOnly=arguments!=null&&"true".equals(arguments.getString("responsesClineOnly"));accountThreadsOnly=arguments!=null && "true".equals(arguments.getString("accountThreadsOnly"));themeStartupOnly=arguments!=null&&"true".equals(arguments.getString("themeStartupOnly"));etaInputText=arguments==null?null:arguments.getString("etaInputText");catPawTerminalOnly=arguments!=null&&"true".equals(arguments.getString("catPawTerminalOnly"));heldCancellationOnly=arguments!=null&&"true".equals(arguments.getString("heldCancellationOnly"));loginLifecycleOnly=arguments!=null&&"true".equals(arguments.getString("loginLifecycleOnly"));gatewayLifecycleOnly=arguments!=null&&"true".equals(arguments.getString("gatewayLifecycleOnly"));panelRefreshOnly=arguments!=null&&"true".equals(arguments.getString("panelRefreshOnly"));codexTlsOnly=arguments!=null&&"true".equals(arguments.getString("codexTlsOnly"));qoderCheckinOnly=arguments!=null&&"true".equals(arguments.getString("qoderCheckin"));audit52=arguments!=null&&arguments.getString("audit52","").equals("true");qoderNamesOnly=arguments!=null&&arguments.getString("qoderNames","").equals("true");start();}
     private void check(boolean value,String label){checks++;if(!value)throw new AssertionError(label);}
     private Object call(String type,String method,Class<?>[] types,Object... args)throws Exception {
         Method m=Class.forName("com.gaeul.allin."+type).getDeclaredMethod(method,types);m.setAccessible(true);return m.invoke(null,args);
@@ -302,10 +304,20 @@ public final class RepairInstrumentation extends Instrumentation {
         try {
             Context target=getTargetContext();
             if(!target.getPackageName().endsWith(".repairtest"))throw new SecurityException("Runtime tests require the isolatedTestInstall package");
+            if (miniMaxSyncRecoveryOnly) {
+                result.putString("stream", MiniMaxSyncRecoveryRuntime.run(target) + System.lineSeparator());
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if(accountThreadsOnly){result.putString("stream",AccountThreadRuntime.run(target));finish(Activity.RESULT_OK,result);return;}
             if(themeStartupOnly){result.putString("stream",PanelThemeStartupRuntime.run(this)+System.lineSeparator());finish(Activity.RESULT_OK,result);return;}
             if (etaInputText!=null) { setEtaInputText();result.putString("stream","ETA_TEST_INPUT_PASS verified exact draft\n");finish(Activity.RESULT_OK,result);return; }
             if (catPawTerminalOnly) { result.putString("stream",CatPawTerminalRuntime.run(target)+System.lineSeparator());finish(Activity.RESULT_OK,result);return; }
+            if (responsesClineOnly) {
+                result.putString("stream", ResponsesClineRuntime.run(target) + System.lineSeparator());
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (heldCancellationOnly) {
                 result.putString("stream", HeldCancellationRuntime.run(target) + System.lineSeparator());
                 finish(Activity.RESULT_OK, result);

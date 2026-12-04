@@ -111,7 +111,10 @@ public class LoginActivity extends Activity {
     private volatile boolean traeActive = true;
     private String codexFlowId = "";
     private String qoderFlowId = "";
-    private String catpawSid = "";
+    private String catPawReloginAccountId = "";
+    private CatPawLoginSession catPawSession;
+    static volatile boolean skipCatPawWebCleanupForTests;
+    private boolean catPawPageRestored;
     private int accountSaveGeneration;
     private boolean accountSaveInFlight;
 
@@ -158,6 +161,15 @@ public class LoginActivity extends Activity {
         if (prov != null && !prov.isEmpty()) {
             currentProvider = prov;
         }
+        String reloginAccountId = getIntent().getStringExtra("reloginAccountId");
+        if (CatPawAuth.ID.equals(currentProvider) && reloginAccountId != null) {
+            catPawReloginAccountId = reloginAccountId;
+        }
+        if (CatPawAuth.ID.equals(currentProvider)) {
+            Object retained = getLastNonConfigurationInstance();
+            if (retained instanceof CatPawLoginSession) catPawSession = (CatPawLoginSession) retained;
+            else catPawSession = new CatPawLoginSession(catPawReloginAccountId, loginNetworkSnapshot);
+        }
         String siteArg = getIntent().getStringExtra("site");
         if (siteArg != null && !siteArg.isEmpty()) {
             currentZCodeSite = "bigmodel".equals(siteArg) ? "bigmodel" : "zai";
@@ -182,16 +194,12 @@ public class LoginActivity extends Activity {
         backBtn.setTextColor(Color.WHITE);
         backBtn.setBackgroundColor(Color.TRANSPARENT);
         backBtn.setTextSize(18);
-        backBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                finish();
-            }
-        });
+        backBtn.setOnClickListener(v -> finish());
         titleRow.addView(backBtn);
 
         TextView titleView = new TextView(this);
-        titleView.setText(" 登录 " + getProviderDisplayName(currentProvider) + " 入池");
+        titleView.setText(catPawReloginAccountId.isEmpty()
+                ? " 登录 " + getProviderDisplayName(currentProvider) + " 入池" : " 重新登录妙手 CatPaw");
         titleView.setTextSize(16);
         titleView.setTextColor(Color.WHITE);
         titleView.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -227,7 +235,7 @@ public class LoginActivity extends Activity {
                 } else extractTokenFromPage(true);
             }
         });
-        titleRow.addView(doneBtn);
+        if (catPawSession == null) titleRow.addView(doneBtn);
 
         header.addView(titleRow);
 
@@ -424,6 +432,31 @@ public class LoginActivity extends Activity {
 
         setContentView(root);
 
+        if (catPawSession != null && (getLastNonConfigurationInstance() != null || savedInstanceState != null)) {
+            Bundle state = savedInstanceState == null ? null : savedInstanceState.getBundle("catpawWebView");
+            catPawPageRestored = state != null && webView.restoreState(state) != null;
+            catPawSession.attach(this::updateCatPawLogin);
+            if (getLastNonConfigurationInstance() == null) {
+                catPawSession.restore(savedInstanceState.getString("catpawFlowId", ""),
+                        savedInstanceState.getString("catpawUrl", ""), savedInstanceState.getBoolean("catpawClosing"));
+            }
+            return;
+        }
+        if (catPawSession != null) {
+            CatPawLoginSession session = catPawSession;
+            session.attach(this::updateCatPawLogin);
+            if (skipCatPawWebCleanupForTests) {
+                session.start();
+                return;
+            }
+            android.webkit.WebStorage.getInstance().deleteAllData();
+            CookieManager.getInstance().removeAllCookies(done -> {
+                CookieManager.getInstance().flush();
+                session.start();
+            });
+            return;
+        }
+
         // Wait for local cookie cleanup; never call the vendor's logout/revocation API.
         android.webkit.WebStorage.getInstance().deleteAllData();
         CookieManager.getInstance().removeAllCookies(done -> {
@@ -481,8 +514,6 @@ public class LoginActivity extends Activity {
             webView.loadUrl("https://chat.deepseek.com/sign_in");
         } else if ("trae".equals(currentProvider)) {
             webView.loadUrl("https://www.trae.ai");
-        } else if ("catpaw".equals(currentProvider)) {
-            initCatPawAuth();
         } else if ("trae-cn".equals(currentProvider)) {
             initTraeAuth();
         } else if ("doubao-work".equals(currentProvider)) {
@@ -511,103 +542,75 @@ public class LoginActivity extends Activity {
         }
     }
 
-    /** 妙手 CatPaw 登录：走官方 login-config 入口，sid 由网关侧轮询（不需要回跳端口） */
-    private void initCatPawAuth() {
-        subtitleView.setText("正在向妙手申请官方登录通道…");
-        startLoginTask(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String api = "http://127.0.0.1:3425/api/auth/catpaw/init";
-                    // 走 raw socket：明文 HTTP 在本机被系统禁止，HttpURLConnection 直接会被拦
-                    String gwBody = gatewayGet(api);
-                    if (gwBody == null) throw new java.io.IOException("连接网关失败（网关未启动？）");
-                    final JSONObject res = new JSONObject(gwBody);
-                    if (!res.optBoolean("ok", false)) {
-                        final String err = res.optString("error", "初始化失败");
-                        postLoginUi(new Runnable() {
-                            @Override
-                            public void run() {
-                                subtitleView.setText("初始化失败：" + err);
-                                Toast.makeText(LoginActivity.this, err, Toast.LENGTH_LONG).show();
-                            }
-                        });
-                        return;
-                    }
-                    catpawSid = res.optString("sid", "");
-                    final String authUrl = res.optString("url", "");
-                    postLoginUi(new Runnable() {
-                        @Override
-                        public void run() {
-                            subtitleView.setText("登录妙手账号，完成后会自动入池");
-                            webView.loadUrl(authUrl);
-                            startCatPawPolling();
-                        }
-                    });
-                } catch (final Exception e) {
-                    postLoginUi(new Runnable() {
-                        @Override
-                        public void run() {
-                            String m = e.getMessage() == null ? "未知错误" : e.getMessage();
-                            subtitleView.setText("初始化失败：" + m);
-                            Toast.makeText(LoginActivity.this, m, Toast.LENGTH_LONG).show();
-                        }
-                    });
-                }
+    private void updateCatPawLogin(CatPawLoginSession session) {
+        if (isFinishing() || isDestroyed()) return;
+        if (session.result != null) {
+            String status = session.result.optString("status");
+            if ("cancelled".equals(status)) finish();
+            else if (session.accountId.isEmpty()) showCatPawLoginResult(session.result);
+            else returnCatPawReloginResult(session.result);
+            return;
+        }
+        if (session.closing) subtitleView.setText("正在确认妙手授权结果…");
+        else if (!session.error.isEmpty()) subtitleView.setText("❌ " + session.error);
+        else if (!session.url.isEmpty()) {
+            subtitleView.setText(session.accountId.isEmpty() ? "请登录妙手账号，授权完成后自动入池"
+                    : "请使用原妙手账号授权，完成后自动更新账号和额度");
+            if (!catPawPageRestored) {
+                catPawPageRestored = true;
+                webView.loadUrl(session.url);
             }
-        });
+        } else subtitleView.setText("正在打开妙手官方授权…");
     }
 
-    private void startCatPawPolling() {
-        isPolling = true;
-        startLoginTask(new Runnable() {
-            @Override
-            public void run() {
-                long deadline = System.currentTimeMillis() + 3 * 60 * 1000L;
-                while (isPolling && System.currentTimeMillis() < deadline) {
-                    try {
-                        Thread.sleep(1200);
-                        if (!isPolling) break;
-                        String api = "http://127.0.0.1:3425/api/auth/catpaw/poll?sid="
-                                + URLEncoder.encode(catpawSid, "UTF-8");
-                        // 走 raw socket：明文 HTTP 在本机被系统禁止，HttpURLConnection 直接会被拦
-                    String gwBody = gatewayGet(api);
-                    if (gwBody == null) throw new java.io.IOException("连接网关失败（网关未启动？）");
-                    final JSONObject res = new JSONObject(gwBody);
-                        String status = res.optString("status", "");
-                        if (res.optBoolean("ok", false) && "ready".equals(status)) {
-                            isPolling = false;
-                            final String who = res.optString("account", "");
-                            postLoginUi(new Runnable() {
-                                @Override
-                                public void run() {
-                                    Toast.makeText(LoginActivity.this,
-                                            "🎉 妙手账号" + (who.isEmpty() ? "" : " [" + who + "]") + " 已入池",
-                                            Toast.LENGTH_LONG).show();
-                                    finish();
-                                }
-                            });
-                            return;
-                        }
-                        if ("duplicate".equals(status) || "failed".equals(status)) {
-                            isPolling = false;
-                            final String err = res.optString("error", "登录未完成");
-                            postLoginUi(new Runnable() {
-                                @Override
-                                public void run() {
-                                    subtitleView.setText(err);
-                                    Toast.makeText(LoginActivity.this, err, Toast.LENGTH_LONG).show();
-                                }
-                            });
-                            return;
-                        }
-                    } catch (Exception ignored) {
-                        // 单次轮询失败不算失败，妙手自己的客户端也是直接跳过
-                    }
-                }
-                isPolling = false;
+    @Override
+    public void finish() {
+        if (catPawSession != null && catPawSession.result == null) catPawSession.close(false);
+        else super.finish();
+    }
+
+    private void showCatPawLoginResult(JSONObject result) {
+        String notice = result.optString("migrationNotice");
+        if (!notice.isEmpty()) {
+            new AlertDialog.Builder(this).setTitle("妙手账号已入池").setMessage(notice)
+                    .setPositiveButton("返回账号列表", (dialog, which) -> finish())
+                    .setOnCancelListener(dialog -> finish()).show();
+            return;
+        }
+        String message = result.optBoolean("ok") && "ready".equals(result.optString("status"))
+                ? (result.optBoolean("updated") ? "妙手账号已更新" : "妙手账号已入池")
+                : result.optString("error", "无法确认本次妙手登录结果，请检查账号列表");
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        finish();
+    }
+
+    private void returnCatPawReloginResult(JSONObject result) {
+        if (result == null || "pending".equals(result.optString("status"))
+                || (result.optBoolean("ok") && !catPawReloginAccountId.equals(result.optString("accountId")))) {
+            result = new JSONObject().put("status", "unknown");
+        }
+        setResult(RESULT_OK, new Intent().putExtra("catPawReloginResult", result.toString()));
+        finish();
+    }
+
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        if (catPawSession != null) catPawSession.detach();
+        return catPawSession;
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        if (catPawSession != null) {
+            outState.putString("catpawFlowId", catPawSession.flowId);
+            outState.putString("catpawUrl", catPawSession.url);
+            outState.putBoolean("catpawClosing", catPawSession.closing);
+            if (webView != null) {
+                Bundle webState = new Bundle();
+                if (webView.saveState(webState) != null) outState.putBundle("catpawWebView", webState);
             }
-        });
+        }
+        super.onSaveInstanceState(outState);
     }
 
     private boolean usesWorkBuddyAuthorization() {
@@ -1714,6 +1717,7 @@ public class LoginActivity extends Activity {
     }
 
     private void extractTokenFromPage(final boolean isManualClick) {
+        if (catPawSession != null) return;
         if ("deepseek_web".equals(currentProvider)) { extractDeepSeek(isManualClick); return; }
         if ("doubao-work".equals(currentProvider)) { extractDoubaoWork(isManualClick); return; }
         if ("zhipu_web".equals(currentProvider)) return;
@@ -1740,11 +1744,6 @@ public class LoginActivity extends Activity {
                     if (c2 != null) sb.append(c2).append("; ");
                     String c3 = cm.getCookie("https://api.xiaohuanxiong.com");
                     if (c3 != null) sb.append(c3).append("; ");
-
-                } else if ("catpaw".equals(currentProvider)) {
-                    String c = cm.getCookie("https://ai.catpaw.meituan.com");
-                    if (c != null) sb.append(c).append("; ");
-
                 }
                 String allCookies = sb.toString();
 
@@ -2155,8 +2154,15 @@ public class LoginActivity extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        if (catPawSession != null) finish();
+        else super.onBackPressed();
+    }
+
+    @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_BACK && webView != null && webView.canGoBack()) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && catPawSession == null
+                && webView != null && webView.canGoBack()) {
             webView.goBack();
             return true;
         }
@@ -2183,6 +2189,10 @@ public class LoginActivity extends Activity {
             loginDestroyed = true;
             workers = new java.util.ArrayList<>(loginThreads);
             calls = new java.util.ArrayList<>(loginCalls);
+        }
+        if (catPawSession != null) {
+            catPawSession.detach();
+            if (!isChangingConfigurations() && catPawSession.result == null) catPawSession.close(true);
         }
         mainHandler.removeCallbacksAndMessages(null);
         for (Thread worker : workers) worker.interrupt();

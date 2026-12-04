@@ -60,7 +60,20 @@ public final class BridgeTransportLifecycleOfflineTest {
     }
     static void cancelBeforeConnect()throws Exception {
         LocalBridge.Call c=new LocalBridge.Call(5000);c.cancel();
-        try(ServerSocket listener=new ServerSocket()){listener.setReuseAddress(true);listener.bind(new InetSocketAddress("127.0.0.1",3425));listener.setSoTimeout(150);LocalBridge.Result r=LocalBridge.requestResult("GET","/api/health",null,c);check(r.status==0&&"cancelled".equals(r.transportError),"pre-connect cancellation reported");try(Socket unexpected=listener.accept()){throw new AssertionError("cancelled request connected");}catch(SocketTimeoutException expected){check(true,"pre-connect cancel sent zero requests");}}
+        try (ServerSocket listener = new ServerSocket()) {
+            listener.bind(new InetSocketAddress(LocalBridge.HOST, 0));
+            listener.setSoTimeout(150);
+            LocalBridge.useEndpointForTests(new LocalBridge.Endpoint(listener.getLocalPort(), new BridgeSocketIdentity()));
+            LocalBridge.Result result = LocalBridge.requestResult("GET", "/api/health", null, c);
+            check(result.status == 0 && "cancelled".equals(result.transportError), "pre-connect cancellation reported");
+            try (Socket unexpected = listener.accept()) {
+                throw new AssertionError("cancelled request connected");
+            } catch (SocketTimeoutException expected) {
+                check(true, "pre-connect cancel sent zero requests");
+            }
+        } finally {
+            LocalBridge.useEndpointForTests(null);
+        }
     }
     static void longStream()throws Exception {
         final int frames=520,size=18432;CountDownLatch first=new CountDownLatch(1);AtomicLong received=new AtomicLong();AtomicInteger lines=new AtomicInteger();AtomicReference<String> error=new AtomicReference<>();

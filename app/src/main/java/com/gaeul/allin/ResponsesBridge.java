@@ -2,6 +2,7 @@ package com.gaeul.allin;
 
 import com.gaeul.allin.json.JSONArray;
 import com.gaeul.allin.json.JSONObject;
+import com.gaeul.allin.json.JSONTokener;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -755,7 +756,7 @@ final class ResponsesBridge {
     static java.io.InputStream responsesStreamToChat(final java.io.InputStream source, final String model,
                                                      final StreamObserver observer) {
         return new java.io.InputStream() {
-            final java.io.BufferedReader in=new BoundedSseReader(new java.io.InputStreamReader(source,java.nio.charset.StandardCharsets.UTF_8));
+            final BoundedSseReader in=new BoundedSseReader(new java.io.InputStreamReader(source,java.nio.charset.StandardCharsets.UTF_8));
             final java.util.Map<Integer,Integer> calls=new java.util.HashMap<>();
             final java.util.Map<Integer,String> callIds=new java.util.HashMap<>();
             final java.util.Map<Integer,String> callNames=new java.util.HashMap<>();
@@ -869,20 +870,32 @@ final class ResponsesBridge {
                 } else throw new java.io.IOException("Unsupported output item");
                 return result.toString();
             }
+            void observeEventMetadata(String metadata) {
+                // The last event field in the frame supplies diagnostic context.
+                // Comments and other SSE fields do not affect Responses dispatch.
+                String eventName = "";
+                for (int start = 0; start < metadata.length();) {
+                    int end = metadata.indexOf('\n', start);
+                    if (metadata.startsWith("event:", start)) {
+                        eventName = metadata.substring(start + 6, end).trim();
+                    } else if (end - start == 5 && metadata.startsWith("event", start)) {
+                        eventName = "";
+                    }
+                    start = end + 1;
+                }
+                if (!eventName.isEmpty()) {
+                    lastUpstreamEvent = eventName;
+                    if (observer != null) observer.onEvent(eventName, null);
+                }
+            }
             boolean fill() throws java.io.IOException {
                 while(at>=bytes.length) {
                     if(ended)return false; String result="";
                     try {
-                        String line=in.readLine();
-                        if (line != null && line.startsWith("event:")) {
-                            String ev = line.substring(6).trim();
-                            if (!ev.isEmpty()) {
-                                lastUpstreamEvent = ev;
-                                if (observer != null) observer.onEvent(ev, null);
-                            }
-                        }
-                        String payload=dataPayload(line);
-                        if(line==null || "[DONE]".equals(payload)) {
+                        BoundedSseReader.Event frame = in.readEvent();
+                        if (frame != null) observeEventMetadata(frame.metadata);
+                        String payload = frame != null && frame.hasData ? frame.data.trim() : "";
+                        if(frame==null || "[DONE]".equals(payload)) {
                             if ("[DONE]".equals(payload) && !terminalEventSeen) {
                                 lastUpstreamEvent = "[DONE]";
                                 if (observer != null) observer.onEvent("[DONE]", null);
@@ -898,8 +911,11 @@ final class ResponsesBridge {
                                 result="data: {\"error\":{\"message\":\"Responses stream ended before completion\"}}\n\n";
                             }
                         }
-                        else if(payload!=null && !payload.isEmpty()) {
-                            JSONObject event=new JSONObject(payload); String type=event.optString("type"); JSONObject delta=new JSONObject();
+                        else if(!payload.isEmpty()) {
+                            JSONTokener json = new JSONTokener(payload);
+                            JSONObject event = new JSONObject(json);
+                            if (json.nextClean() != 0) throw new java.io.IOException("Trailing data in Responses event");
+                            String type=event.optString("type"); JSONObject delta=new JSONObject();
                             if (!type.isEmpty()) {
                                 lastUpstreamEvent = type;
                                 if (observer != null) observer.onEvent(type, event);

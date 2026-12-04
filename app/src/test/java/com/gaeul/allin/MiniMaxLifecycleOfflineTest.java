@@ -1,5 +1,7 @@
 package com.gaeul.allin;
 
+import java.io.IOException;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -9,7 +11,48 @@ public class MiniMaxLifecycleOfflineTest {
     static MiniMaxLifecycle.Credentials c(String s) { return new MiniMaxLifecycle.Credentials("access"+s,"refresh"+s,1); }
     interface Task { void run() throws Exception; }
     static void unavailable(Task t) throws Exception { try { t.run(); throw new AssertionError(); } catch (MiniMaxLifecycle.Unavailable expected) {} }
+    private static void checkFailureClassification(Exception failure, boolean duringPersist, boolean canFallback) throws Exception {
+        MiniMaxLifecycle lifecycle = new MiniMaxLifecycle(() -> 100);
+        lifecycle.register("a", c("old"));
+        MiniMaxLifecycle.Lease first = lifecycle.acquire("a"), waiting = lifecycle.acquire("a");
+        try {
+            lifecycle.refresh(first, true, 0, old -> {
+                if (!duringPersist) throw failure;
+                return c("new");
+            }, (id, generation, old, next) -> { throw failure; });
+            throw new AssertionError("Refresh should fail");
+        } catch (Exception actual) {
+            check(actual == failure);
+        }
+        if (failure instanceof MiniMaxLifecycle.RefreshNotSent) {
+            check(lifecycle.isCurrent(waiting) && lifecycle.acquire("a").credentials == waiting.credentials);
+            return;
+        }
+        check(!lifecycle.isCurrent(waiting));
+        expectFallbackClassification(canFallback, () -> lifecycle.acquire("a"));
+        expectFallbackClassification(canFallback, () -> lifecycle.refresh(waiting, true, 0, old -> {
+            throw new AssertionError("Quarantined credentials must not be sent again");
+        }, (id, generation, old, next) -> true));
+    }
+
+    private static void expectFallbackClassification(boolean canFallback, Task task) throws Exception {
+        try {
+            task.run();
+            throw new AssertionError("Quarantined credentials should be unavailable");
+        } catch (MiniMaxLifecycle.Unavailable failure) {
+            if (failure.locallyUnavailable != canFallback) throw new AssertionError("Unexpected account fallback classification");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        checkFailureClassification(new IOException("transport failed"), false, false);
+        checkFailureClassification(new IOException("persist failed"), true, false);
+        checkFailureClassification(new MiniMaxRefreshJournal.Blocked(), true, false);
+        checkFailureClassification(new MiniMaxRefreshJournal.Blocked(), false, true);
+        checkFailureClassification(MiniMaxAuth.RefreshFailure.explicitReject(400, "invalid_grant", "rejected"), false, true);
+        checkFailureClassification(MiniMaxAuth.RefreshFailure.outcomeUnknown(0, "response lost", null), false, true);
+        checkFailureClassification(MiniMaxAuth.RefreshFailure.outcomeUnknown(0, "cancelled", new CancellationException()), false, false);
+        checkFailureClassification(new MiniMaxLifecycle.RefreshNotSent("snapshot changed", null), false, false);
         final long[] time={100};
         MiniMaxLifecycle l=new MiniMaxLifecycle(() -> time[0]);
         l.register("account-1",c("1"));

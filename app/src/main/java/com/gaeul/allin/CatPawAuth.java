@@ -264,18 +264,36 @@ public final class CatPawAuth {
         String uid = "";
         String name = "妙手网页登录";
         try {
-            Map<String, String> h = new LinkedHashMap<String, String>();
-            h.put("Accept", "application/json");
-            h.put("X-Auth-Token", token);
-            JSONObject j = getJson(PASSPORT + "/api/gateway/passport/current-user", h, 10000);
-            JSONObject data = j.optJSONObject("data");
-            if (data != null) {
-                String id = data.optString("userId", "");
-                if (!"null".equals(id)) uid = id;
-                if (!data.optString("userName", "").isEmpty()) name = data.optString("userName");
-            }
+            JSONObject document = currentUserDocument(token);
+            uid = verifiedUidFromDocument(document);
+            JSONObject data = document.optJSONObject("data");
+            if (!uid.isEmpty() && data != null && !data.optString("userName", "").isEmpty()) name = data.optString("userName");
         } catch (Exception ignored) {}
         return new String[]{uid, name};
+    }
+
+    private static JSONObject currentUserDocument(String token) throws Exception {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Accept", "application/json");
+        headers.put("X-Auth-Token", token);
+        return getJson(PASSPORT + "/api/gateway/passport/current-user", headers, 10000);
+    }
+
+    static String verifiedUid(String token) throws Exception {
+        return verifiedUidFromDocument(currentUserDocument(token));
+    }
+
+    static String verifiedUidFromDocument(JSONObject document) {
+        if (document == null || (document.has("code") && !"0".equals(document.optString("code")))
+                || Boolean.FALSE.equals(document.opt("success")) || Boolean.FALSE.equals(document.opt("ok"))) return "";
+        JSONObject data = document.optJSONObject("data");
+        return data == null ? "" : stableUid(data.opt("userId"));
+    }
+
+    static String stableUid(Object value) {
+        if (!(value instanceof String) && !(value instanceof Number)) return "";
+        String uid = value.toString().trim();
+        return uid.isEmpty() || "null".equalsIgnoreCase(uid) ? "" : uid;
     }
 
     /** 余额：注意这里是 X-Auth-Token，不是聊天那套 Cookie */

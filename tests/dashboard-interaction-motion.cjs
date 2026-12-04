@@ -53,8 +53,13 @@ async function checks() {
     reduced = false;
     $('#launcher').focus(); manageProviderAccounts('fixture');
     const drawer = $('.account-sheet'), modal = $('#account-manage-modal');
-    check(modal.style.display === 'flex' && getComputedStyle(modal).alignItems === 'flex-end', 'drawer placement');
-    check(drawer.getAnimations()[0].effect.getTiming().duration === 480, 'drawer pacing');
+    const opening = drawer.getAnimations()[0];
+    check(opening?.effect.getTiming().duration === 480, 'drawer pacing');
+    opening.finish();
+    const modalBounds = modal.getBoundingClientRect();
+    const drawerBounds = drawer.getBoundingClientRect();
+    check(modal.style.display === 'flex' && drawerBounds.height > 0
+      && Math.abs(drawerBounds.bottom - modalBounds.bottom) <= 1, 'drawer anchored to bottom');
     $('#menu-trigger').click();
     check(!$('#fixture-menu').hidden && $('#menu-trigger').getAttribute('aria-expanded') === 'true' && document.activeElement === $('#menu-item'), 'anchored action menu');
     closeAccountActions(false);

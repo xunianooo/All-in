@@ -40,7 +40,49 @@ let appConfig={providers:[wb,trae,raccoon,loomy,codex]};
 const API_BASE='';
 const requests=[];
 let error='',active=0,peak=0,heldProvider='',release;
+const providerBillingCache={}, billingRequests={}, billingPending=new Map(), billingCatalogPending=new Map();
+const notices=[], authCalls=[], authPaths=[], migrationNotices=[];
+function alert(text) { migrationNotices.push(text); }
+let authUrl='', authClosed=false, closeDuringPoll=false, reloads=0;
+let holdPrepare=false, holdOpen=false, holdPoll=false, releasePrepare, releaseOpen, openStarted, pollStarted, cancelOptions=[];
+function showToast(text) { notices.push(text); }
+function updateBillingPanel() {}
+function renderAllProvidersCards() {}
+async function loadConfig() { reloads++; }
 async function fetch(url,opts) {
+ if(/^\/api\/auth\/catpaw\/(relogin|login)\//.test(url)) {
+   const action=url.split('/').at(-1);
+   const ordinary=url.includes('/catpaw/login/');
+   authPaths.push(url);
+   authCalls.push([action, JSON.parse(opts.body)]);
+   let result;
+   if(action==='prepare') {
+     if(holdPrepare) await new Promise(resolve=>releasePrepare=resolve);
+     result={ok:true,flowId:'fixture-flow'};
+   }
+   else if(action==='open') {
+     if(holdOpen) {
+       openStarted();
+       await new Promise(resolve=>releaseOpen=resolve);
+     }
+     result={ok:true,flowId:'fixture-flow',url:'https://auth.fixture.invalid/login'};
+   }
+   else if(action==='poll' && holdPoll) {
+     pollStarted();
+     await new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(new Error('poll aborted')),{once:true}));
+   }
+   else if(closeDuringPoll && action==='poll') {
+     authClosed=true;
+     await new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(new Error('poll aborted')),{once:true}));
+   } else if(action==='cancel') {
+     cancelOptions.push(opts);
+     result=ordinary ? {ok:false,status:'cancelled'} : {ok:true,status:'pending'};
+   }
+   else if(action==='status') result={ok:true,status:'committed',accountId:'target/id'};
+   else result=ordinary ? {ok:true,status:'ready',accountId:'new-id',migrationNotice:'原记录未恢复，请核对后停用旧记录'}
+     : {ok:true,status:'ready',accountId:'target/id',balance:account('target/id',money(42))};
+   return {ok:true,json:async()=>result};
+ }
  const provider=new URL(url,'http://fixture').searchParams.get('provider');
  requests.push({url,method:opts.method||'GET'});
  peak=Math.max(peak,++active);
@@ -100,12 +142,86 @@ const assertions = String.raw`
  await refreshHomeQuota();
  verify(node('home-quota-list').querySelector('.hq-group .hq-gname .hq-icon.provider-logo')?.dataset.providerLogoId==='trae-cn','multi-account group renders circular provider icon');
  verify(node('home-quota-list').querySelector('.hq-single .hq-icon .provider-logo-fallback')?.textContent==='F','unknown future provider renders circular initial fallback');
+ appConfig.providers=[trae,{id:'catpaw',name:'妙手 CatPaw',accounts:[{id:'target/id',name:'Original'},{id:'other',name:'Other'}]}];
+ data['trae-cn']=[{accountId:'a',errorKind:'sign_in_required'}];
+ data.catpaw=[{accountId:'target/id',errorKind:'sign_in_required'},{accountId:'other',errorKind:'unavailable'}];
+ await refreshHomeQuota(true);
+ const actions=node('home-quota-list').querySelectorAll('button.catpaw-relogin');
+ verify(actions.length===1 && actions[0].closest('.hq-row').textContent.includes('Original'),'only the explicitly expired CatPaw row is actionable');
+ window.open=()=>({get closed(){return authClosed;},location:{replace(url){authUrl=url;}},close(){authClosed=true;}});
+ const handler = actions[0].onclick;
+ let completion;
+ actions[0].onclick = event => { completion = handler(event); };
+ actions[0].click();
+ await completion;
+ verify(JSON.stringify(authCalls)===JSON.stringify([['prepare',{accountId:'target/id'}],['open',{flowId:'fixture-flow'}],['poll',{flowId:'fixture-flow'}]]),'exact quota action pins its original account ID');
+ verify(authUrl==='https://auth.fixture.invalid/login' && authClosed,'official popup opens and closes on verified return');
+ verify(node('home-quota-total').textContent==='42' && notices.at(-1).includes('额度已刷新'),'balance refresh is reflected in the original row');
+ authClosed=false; closeDuringPoll=true; authCalls.length=0;
+ await startCatPawRelogin('target/id');
+ verify(authCalls.map(([action])=>action).join(',')==='prepare,open,poll,cancel,status','closing during a poll cancels and confirms ambiguous status');
+ verify(authCalls.slice(1).every(([,body])=>body.flowId==='fixture-flow'),'close and status query use the original flow');
+ verify(reloads===2 && notices.at(-1)==='妙手账号已更新，额度仍在刷新','committed close reloads config and reports refresh in progress');
+ verify(node('home-quota-total').textContent==='42' && homeQuotaCache.get(JSON.stringify(['catpaw','target/id']))?.stale,
+   'committed status retains a previously observed balance marked stale');
+ const expired={accountId:'target/id',errorKind:'sign_in_required'};
+ const sibling={accountId:'other',errorKind:'unavailable'};
+ providerBillingCache.catpaw={accounts:[expired,sibling]};
+ homeQuotaCache.set(JSON.stringify(['catpaw','target/id']),expired);
+ await catPawReloginReturned({ok:true,status:'committed',accountId:'target/id'});
+ verify(!node('home-quota-list').querySelector('button.catpaw-relogin') && !homeQuotaCache.has(JSON.stringify(['catpaw','target/id'])),
+   'committed result clears the old sign-in action');
+ verify(providerBillingCache.catpaw.accounts.length===1 && providerBillingCache.catpaw.accounts[0]===sibling,
+   'committed result invalidates only the original account in the billing cache');
+ authClosed=false; closeDuringPoll=false; holdPoll=true; authCalls.length=0; cancelOptions.length=0;
+ const started=new Promise(resolve=>pollStarted=resolve);
+ const hiddenPoll=startCatPawRelogin('target/id');
+ await started;
+ const beforeHiddenReloads=reloads, beforeHiddenNotices=notices.length;
+ window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+ window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+ await hiddenPoll;
+ verify(authClosed && authCalls.map(([action])=>action).join(',')==='prepare,open,poll,cancel','pagehide closes popup and cancels an in-flight poll only once');
+ verify(cancelOptions.length===1 && cancelOptions[0].keepalive===true && cancelOptions[0].body===JSON.stringify({flowId:'fixture-flow'}),'pagehide cancellation is keepalive and pins the flow');
+ verify(reloads===beforeHiddenReloads && notices.length===beforeHiddenNotices,'hidden page receives no result callback');
+ holdPoll=false; holdPrepare=true; authClosed=false; authCalls.length=0; cancelOptions.length=0;
+ const hiddenPrepare=startCatPawRelogin('target/id');
+ window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+ releasePrepare(); await hiddenPrepare;
+ verify(authClosed && authCalls.map(([action])=>action).join(',')==='prepare,cancel' && cancelOptions[0].keepalive,'late reservation never starts the vendor request');
+ holdPrepare=false; holdOpen=true; authClosed=false; authCalls.length=0; cancelOptions.length=0;
+ const opened=new Promise(resolve=>openStarted=resolve);
+ const hiddenOpen=startCatPawRelogin('target/id');
+ await opened;
+ window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+ await hiddenOpen;
+ verify(authClosed && authCalls.map(([action])=>action).join(',')==='prepare,open,cancel' && cancelOptions[0].keepalive,'pagehide cancels before the slow vendor request returns');
+ releaseOpen();
+ holdOpen=false; authClosed=false; authCalls.length=0; cancelOptions.length=0;
+ await startCatPawRelogin('target/id');
+ window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+ verify(authCalls.map(([action])=>action).join(',')==='prepare,open,poll' && cancelOptions.length===0,'restored page permits a fresh flow and completed flow removes its listener');
+ authClosed=false; closeDuringPoll=true; authCalls.length=0; authPaths.length=0;
+ const beforeOrdinaryClose=reloads;
+ await startCatPawBrowserLogin();
+ verify(authCalls.map(([action])=>action).join(',')==='prepare,open,poll,cancel' && authPaths.every(p=>p.startsWith('/api/auth/catpaw/login/')),
+   'ordinary popup closes via its own scoped cancellation endpoint');
+ verify(reloads===beforeOrdinaryClose,'accepted ordinary cancellation does not report a save');
+ authClosed=false; closeDuringPoll=false; authCalls.length=0;
+ await startCatPawBrowserLogin();
+ verify(reloads===beforeOrdinaryClose+1 && migrationNotices.at(-1)?.includes('原记录未恢复'),
+   'ordinary success reloads accounts and explains manual migration');
+ const nativeAccounts=[];
+ window.AllInNative={openCatPawRelogin(id){nativeAccounts.push(id); return true;}};
+ authCalls.length=0;
+ await startCatPawRelogin('target/id');
+ verify(nativeAccounts.length===1 && nativeAccounts[0]==='target/id' && authCalls.length===0,'native action passes only the pinned account to Android');
  node('result').textContent='PASS '+checks;
 })().catch(e=>node('result').textContent='FAIL '+e.message);
 `;
 const harness = `<!doctype html><html lang="zh-CN" class="glass-ui" data-theme="dark"><meta charset="utf-8"><base href="${assetsBase}"><style>${css}</style>
 <body class="liquid-glass"><section id="tab-overview" class="active"><div id="overview-main-view" style="width:360px;max-width:100%;margin:0 auto">${card}</div></section>
-<pre id="result">WAIT</pre><script>${test}${logos}${helpers}${script}${assertions}</script></body></html>`;
+<pre id="result">WAIT</pre><script>(function(location){${test}${logos}${helpers}${script}${assertions}})({protocol:'https:',hostname:'127.0.0.1'});</script></body></html>`;
 process.env.ALLIN_TEST_TMP ||= path.join(root,'build');
 const output = dom(harness, 3000, {windowSize:[390,900]});
 const result = output.match(/<pre id="result">([^<]+)<\/pre>/)?.[1];

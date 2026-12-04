@@ -608,6 +608,20 @@ public class MainActivity extends Activity {
         }
 
         @android.webkit.JavascriptInterface
+        public boolean openCatPawRelogin(String accountId) {
+            if (!bridgeAllowed() || accountId == null || accountId.trim().isEmpty() || accountId.length() > 256) return false;
+            final long generation = bridgePageGeneration();
+            runOnUiThread(() -> {
+                if (!bridgeAllowed() || generation != bridgePageGeneration() || isFinishing() || isDestroyed()) return;
+                Intent intent = new Intent(MainActivity.this, LoginActivity.class);
+                intent.putExtra("provider", CatPawAuth.ID);
+                intent.putExtra("reloginAccountId", accountId);
+                startActivityForResult(intent, REQ_CATPAW_RELOGIN);
+            });
+            return true;
+        }
+
+        @android.webkit.JavascriptInterface
         public boolean openAccountTransfer(final String action,final String providerId) {
             if(!bridgeAllowed() || !("import".equals(action)||"export".equals(action))
                     || AccountTransferCodec.canonicalProvider(providerId).isEmpty())return false;
@@ -1308,8 +1322,20 @@ public class MainActivity extends Activity {
         if(pending!=null)state.putString(AccountTransferController.PENDING_EXPORT_NAME,pending.name);
     }
 
+    private static final int REQ_CATPAW_RELOGIN = 1002;
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_CATPAW_RELOGIN) {
+            WebView view = webView;
+            String result = resultCode == RESULT_OK && data != null ? data.getStringExtra("catPawReloginResult") : null;
+            if (view != null && result != null) {
+                String quoted = com.gaeul.allin.json.JSONObject.quote(result);
+                postPanelRefresh(view, () -> view.evaluateJavascript(
+                        "window.catPawReloginReturned&&window.catPawReloginReturned(JSON.parse(" + quoted + "))", null));
+            }
+            return;
+        }
         if (requestCode==AccountTransferController.EXPORT_DOCUMENT) {
             accountTransfer().onActivityResult(requestCode,resultCode,data);
             return;

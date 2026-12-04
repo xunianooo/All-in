@@ -15,8 +15,8 @@ android {
         applicationId 'com.gaeul.allin'
         minSdk 24
         targetSdk 34
-        versionCode 198
-        versionName '1.2.190-test'
+        versionCode 207
+        versionName '1.2.199-test'
         testInstrumentationRunner 'com.gaeul.allin.RepairInstrumentation'
     }
 
@@ -113,6 +113,7 @@ def offlineTestMains = [
         'com.gaeul.allin.CatPawIncrementalHttpTest',
         'com.gaeul.allin.ProviderNovemberUpdatesHttpTest',
         'com.gaeul.allin.CatPawAccountStatusHttpTest',
+        'com.gaeul.allin.CatPawReloginHttpTest',
         'com.gaeul.allin.ProviderUpstreamParityOfflineTest',
         'com.gaeul.allin.ProviderAlignmentRegressionTest',
         'com.gaeul.allin.ProviderAlignmentGatewayHttpTest',
@@ -301,6 +302,7 @@ def offlineTestMains = [
         'com.gaeul.allin.MiniMaxLifecycleOfflineTest',
         'com.gaeul.allin.MiniMaxRefreshJournalOfflineTest',
         'com.gaeul.allin.MiniMaxIntegrationHttpTest',
+        'com.gaeul.allin.MiniMaxSyncRecoveryHttpTest',
         'com.gaeul.allin.MiniMaxMediaGatewayHttpTest',
         'com.gaeul.allin.CodexImagesGatewayHttpTest',
         'com.gaeul.allin.CodexZstdAndVersionHttpTest',
