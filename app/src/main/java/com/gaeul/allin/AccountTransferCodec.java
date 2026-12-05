@@ -16,6 +16,7 @@ final class AccountTransferCodec {
     static final int VERSION = 1, MAX_BYTES = 4 * 1024 * 1024, MAX_ENTRIES = 1024;
     static final List<String> PROVIDERS = Collections.unmodifiableList(Arrays.asList(
             "zcode", "workbuddy", "workbuddy-ai", "trae-cn", "doubao-work", "catpaw", "deepseek_web", "raccoon", "loomy",
+            "comate",
             "deepseek", "siliconflow", "openai", "anthropic", "openrouter", "tencent", "qoder_cn", "cline",
             "codex", "antigravity", "github-copilot", "minimax-code"));
     private static final Set<String> KEY_PROVIDERS = new HashSet<>(Arrays.asList(

@@ -135,6 +135,10 @@ public final class ProviderEndpointProbe {
             new Endpoint("website", "网页入口", "https://loomyad.xunfei.cn/", "GET"),
             new Endpoint("api", "模型 API", "https://loomyad.xunfei.cn/api/v1/chat/completions", "OPTIONS"),
         });
+        catalog.put("comate", new Endpoint[] {
+            new Endpoint("website", "WPS 登录入口", "https://www.wps.cn/", "GET"),
+            new Endpoint("api", "Comate 反代 API", "https://comate.wps.cn/llmproxy/v1/user/chat/completions", "OPTIONS"),
+        });
         CATALOG = Collections.unmodifiableMap(catalog);
         Map<String, AtomicBoolean> busy = new LinkedHashMap<>();
         for (String id : catalog.keySet()) busy.put(id, new AtomicBoolean());

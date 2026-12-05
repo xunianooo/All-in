@@ -3,8 +3,9 @@ plugins {
 }
 
 // 产物命名跟产品名走：AllIn-release.apk / AllIn-debug.apk
+// 共存构建（-PcoexistSuffix=xxx）额外加后缀，避免覆盖同名产物。
 base {
-    archivesName = 'AllIn'
+    archivesName = 'AllIn' + (project.hasProperty('coexistSuffix') ? '-' + project.property('coexistSuffix') : '')
 }
 
 android {
@@ -42,11 +43,20 @@ android {
         debug {
             // Opt-in device testing must never replace the user's installed package or accounts.
             if (project.hasProperty('isolatedTestInstall')) applicationIdSuffix '.repairtest'
+            // 共存包：独立包名与账号空间，可与正式安装包同时存在（本机无正式签名材料时用 debug 签名）。
+            if (project.hasProperty('coexistSuffix')) {
+                applicationIdSuffix '.' + project.property('coexistSuffix')
+                versionNameSuffix '-' + project.property('coexistSuffix')
+            }
         }
         release {
             // 代码大量使用反射，禁用 R8 裁剪/混淆
             minifyEnabled false
             signingConfig project.hasProperty('unsignedRelease') ? null : signingConfigs.release
+            if (project.hasProperty('coexistSuffix')) {
+                applicationIdSuffix '.' + project.property('coexistSuffix')
+                versionNameSuffix '-' + project.property('coexistSuffix')
+            }
         }
     }
 
@@ -281,6 +291,8 @@ def offlineTestMains = [
         'com.gaeul.allin.TraeMaxUsageGatewayHttpTest',
         'com.gaeul.allin.DoubaoWorkProtocolOfflineTest',
         'com.gaeul.allin.DoubaoWorkGatewayHttpTest',
+        'com.gaeul.allin.ComateReverseProxyOfflineTest',
+        'com.gaeul.allin.ComateGatewayHttpTest',
 
         'com.gaeul.allin.ProviderEnabledOfflineTest',
         'com.gaeul.allin.WorkBuddyHarnessPolicyOfflineTest',

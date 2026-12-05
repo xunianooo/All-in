@@ -64,7 +64,8 @@ function runDom(html, budgetMs, screenshotPath) {
 const CARD_IDS = [
   'workbuddy', 'raccoon', 'workbuddy-ai', 'loomy', 'catpaw',
   'github-copilot', 'minimax-code', 'deepseek_web', 'zcode',
-  'qoder_cn', 'cline', 'codex', 'antigravity', 'trae-cn', 'doubao-work'
+  'qoder_cn', 'cline', 'codex', 'antigravity', 'trae-cn', 'doubao-work',
+  'comate'
 ];
 
 const dashboardHtml = fs.readFileSync(
@@ -380,7 +381,10 @@ const driverScript = `<pre id="test-result" hidden>WAIT</pre>
       'light mode horizontal overflow: scrollWidth=' + document.documentElement.scrollWidth + ' innerWidth=' + window.innerWidth);
 
     const cards = Array.from(document.querySelectorAll('#all-providers-cards-container > .card[data-provider-id]'));
-    check(cards.length === 15, 'expected 15 static provider cards, got ' + cards.length);
+    check(cards.length === 16, 'expected 16 static provider cards, got ' + cards.length);
+    const comateCard = cards.find(c => c.dataset.providerId === 'comate');
+    check(!!comateCard, 'WPS Comate card missing');
+    check(comateCard.textContent.includes('粘贴 wps_sid'), 'Comate card must offer wps_sid paste');
     const containerEl = document.getElementById('all-providers-cards-container');
     containerEl.style.maxWidth = '358px';
     await sleep(10);
@@ -516,7 +520,7 @@ const driverScript = `<pre id="test-result" hidden>WAIT</pre>
       closeAccountModal();
       await sleep(20);
     }
-    check(clickedButtonCount === 84, 'expected 84 static card buttons across 15 cards, checked ' + clickedButtonCount);
+    check(clickedButtonCount === 90, 'expected 90 static card buttons across 16 cards, checked ' + clickedButtonCount);
 
     // 4. Strictly test per-account enable/disable glass-switch in inline card pool + modal + 409 rollback + ⋯ menu
     // 4a. Inline toggle disable on catpaw acc-1 via real user click()

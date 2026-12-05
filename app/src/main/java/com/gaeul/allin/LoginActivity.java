@@ -481,6 +481,7 @@ public class LoginActivity extends Activity {
         if ("runable".equals(id)) return "Runable";
         if ("dangbei".equals(id)) return "当贝 AI";
         if ("loomy".equals(id)) return "Loomy";
+        if ("comate".equals(id)) return "WPS Comate (金山办公)";
         if ("tabbit".equals(id)) return "Tabbit";
         if ("zcode".equals(id)) return "ZCode (智谱 GLM Coding)";
         if ("qoder_cn".equals(id)) return "Qoder CN (通义千问编程)";

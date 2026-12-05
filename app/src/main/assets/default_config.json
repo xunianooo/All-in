@@ -456,6 +456,20 @@
       "keys": []
     },
     {
+      "id": "comate",
+      "name": "WPS Comate (金山办公 AI)",
+      "status": "ported",
+      "plugin": "dsh-connect-comate（反代移植）",
+      "baseUrl": "https://comate.wps.cn/llmproxy/v1/user",
+      "loginUrl": "https://www.wps.cn/",
+      "protocol": "openai",
+      "note": "复用 WPS 登录态（wps_sid Cookie）反代 comate llmproxy：OpenAI 兼容 SSE，强制流式、tool_choice 压平、developer→system、图片整形、错误分类。模型目录需手动维护（形如 41000207/deepseek/deepseek-v4-flash//public）。",
+      "models": [],
+      "enabled": true,
+      "accounts": [],
+      "keys": []
+    },
+    {
       "id": "deepseek_web",
       "name": "DeepSeek (网页模式)",
       "status": "ported",

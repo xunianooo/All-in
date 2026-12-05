@@ -9150,6 +9150,15 @@ public class GatewayServer extends NanoHTTPD {
                         return errorResponse(502, "豆包工作登录校验失败：" + (e.getMessage() == null ? "请检查网络或 Cookie" : e.getMessage()));
                     }
                 }
+                if ("comate".equals(customProv) || "comate".equals(targetProv)) {
+                    // 反代凭据是 WPS 登录态：接受完整 Cookie、wps_sid=… 或裸值。
+                    String raw = req.optString("cookie", "").trim();
+                    if (raw.isEmpty()) raw = token;
+                    try { token = ComateUpstream.normalizeCookie(raw); }
+                    catch (IllegalArgumentException invalid) { return errorResponse(400, invalid.getMessage()); }
+                    name = ComateUpstream.accountLabel(name, token);
+                    customProv = "comate";
+                }
                 if (token.isEmpty()) {
                     return errorResponse(400, "Token 凭据不能为空");
                 }
@@ -9355,6 +9364,7 @@ public class GatewayServer extends NanoHTTPD {
                 if ("qoder_cn".equals(provId)) return syncQoderCatalog(new JSONObject(prov.toString()));
                 if ("workbuddy".equals(provId) || "workbuddy-ai".equals(provId)) return syncWorkBuddyCatalog(provId);
                 if ("minimax-code".equals(provId)) return syncMiniMaxModels();
+                if ("comate".equals(provId)) return syncComateModels(prov, rawBody);
                 if ("loomy".equals(provId)) {
                     JSONObject expected=new JSONObject(prov.toString()), chosen=null;
                     JSONArray as=expected.optJSONArray("accounts");
@@ -9605,6 +9615,11 @@ public class GatewayServer extends NanoHTTPD {
                 JSONObject ret = new JSONObject();
                 ret.put("ok", true);
                 return jsonResponse(ret);
+            }
+
+            // 7.4 用户手动添加 WPS Comate 模型：/api/auth/comate/add-model
+            if ("/api/auth/comate/add-model".equals(uri) && "POST".equalsIgnoreCase(method)) {
+                return addComateModel(rawBody);
             }
 
             // 7.5 真实端到端模型连通性测试
@@ -16593,7 +16608,15 @@ public class GatewayServer extends NanoHTTPD {
         return workBuddyChatSignatures;
     }
 
-    private Attempt aggregateWorkBuddyChat(InputStream is, Attempt out, String providerId, String requestedModel,
+    /**
+     * 上游只走 SSE、客户端却要非流式时的聚合器。
+     *
+     * <p>WorkBuddy 一直这样（腾讯上游强制流式），WPS Comate 同样只喂事件流，
+     * 所以这条路径按「强制流式供应商」共用：累加 content / reasoning / tool_calls
+     * 分片，拼回一个完整的 OpenAI chat.completion，再走与普通非流式相同的
+     * 中间件、Guard 和 Anthropic 转换出口。
+     */
+    private Attempt aggregateForcedStreamChat(InputStream is, Attempt out, String providerId, String requestedModel,
                                            PrivacyMasker.Session maskSession, ContextGuard.Result guardResult) throws IOException {
         StringBuilder contentAcc = new StringBuilder();
         StringBuilder reasonAcc = new StringBuilder();
@@ -17146,6 +17169,19 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 foldLoomyReasoning(payload);
             }
+            if ("comate".equals(target.providerId)) {
+                // WPS Comate 反代策略（移植 dsh-connect-comate）：强制流式、developer→system、
+                // tool_choice 压平、图片整形；标题请求的预算下限只在 Guard 关闭时兜底，
+                // 否则本地 Guard 写下的 max_tokens 才是唯一权威。
+                try {
+                    ComateUpstream.Prepared prepared = ComateUpstream.prepareChat(payload, !guardCfg.enabled);
+                    payload = prepared.payload;
+                } catch (IllegalArgumentException invalid) {
+                    recordRowFailureMeta(U_ROW.get(), "request_preparation", "local_rejection", "conversion_validation_failed");
+                    out.localRejection = true; out.stopFallback = true; out.status = 400;
+                    out.body = invalid.getMessage(); out.response = errorResponse(400, out.body); return out;
+                }
+            }
             String targetUrl = target.baseUrl.replaceAll("/+$", "")
                     + (target.isAnthropic ? "/messages" : "/chat/completions");
             if ("loomy".equals(target.providerId)) {
@@ -17185,6 +17221,7 @@ public class GatewayServer extends NanoHTTPD {
             boolean okStatus;
             InputStream is;
             String preReadError = null;
+            String preReadRaw = null;   // 未脱敏的上游错误片段，只给本地分类用（不记录、不回显）
             boolean completeWorkBuddyRejection = false;
             RaccoonHttpResponse raccoonError=null;
             boolean workBuddySignInRenewed = false;
@@ -17233,6 +17270,15 @@ public class GatewayServer extends NanoHTTPD {
                 conn.setRequestProperty("X-Initiator", CopilotAuth.isAgentCall(payload) ? "agent" : "user");
                 if (CopilotAuth.isVisionRequest(payload)) {
                     conn.setRequestProperty("Copilot-Vision-Request", "true");
+                }
+            } else if ("comate".equals(target.providerId)) {
+                // 反代鉴权是 WPS 登录态（wps_sid Cookie），不是 Bearer；账号里的 token 存的就是 Cookie。
+                try {
+                    ComateUpstream.applyHeaders(conn, ComateUpstream.normalizeCookie(target.apiKey));
+                } catch (IllegalArgumentException invalid) {
+                    recordRowFailureMeta(U_ROW.get(), "request_preparation", "local_rejection", "no_credential");
+                    out.localRejection = true; out.stopFallback = true; out.status = 401;
+                    out.body = invalid.getMessage(); out.response = errorResponse(401, out.body); return out;
                 }
             } else {
                 conn.setRequestProperty("Authorization", "Bearer " + target.apiKey);
@@ -17391,6 +17437,7 @@ public class GatewayServer extends NanoHTTPD {
                             conn.disconnect(); conn = null;
                             if (outboundTicket != null) { outboundTicket.close(); outboundTicket = null; }
                             preReadError = null;
+                            preReadRaw = null;
                             continue;
                         }
                     } catch (Exception ignored) { }
@@ -17398,6 +17445,8 @@ public class GatewayServer extends NanoHTTPD {
             }
             WorkBuddyError error = readWorkBuddyError(conn, target, out);
             preReadError = error.safe;
+            preReadRaw = error.raw != null && !error.raw.isEmpty() ? error.raw
+                    : (error.body == null || error.body.isEmpty() ? null : error.body);
             completeWorkBuddyRejection = error.complete;
             // Only a complete, structured capacity rejection proves no inference ran.
             // All ambiguous responses and signature/enterprise 400 paths retain markSent's fence.
@@ -17416,6 +17465,7 @@ public class GatewayServer extends NanoHTTPD {
             if (outboundTicket != null) { outboundTicket.close(); outboundTicket = null; }
             payload = candidate;
             preReadError = null;
+            preReadRaw = null;
             }
             out.status = statusCode;
             if (isWorkBuddy && statusCode == 400) out.stopFallback = true;
@@ -17447,8 +17497,22 @@ public class GatewayServer extends NanoHTTPD {
                     if(raccoonError==null) raccoonError=readRaccoonHttpResponse(conn,65536);
                     out.retryAfter=conn.getHeaderField("Retry-After");
                     errBody=raccoonError.json==null ? "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}" : safeUpstreamErrorJson(raccoonError.text,target);
+                } else if("comate".equals(target.providerId)) {
+                    // 原样读回上游报错：分类要靠正文里的会话/额度标记，而 safeUpstreamErrorJson
+                    // 会把 message 换成脱敏占位，标记随之消失。原文只在本地分类一次，绝不回显。
+                    errBody=readRawUpstreamError(conn,out);
                 } else errBody=readUpstreamError(conn, target, out, maskSession, statusCode);
                 if("raccoon".equals(target.providerId)) out.stopFallback=true;
+                if("comate".equals(target.providerId)) {
+                    // 上游报错体不透明（可能是 HTML 或带凭据片段）：只翻成可操作的中文提示，
+                    // 不回显任何上游正文。402/额度标记 = 积分不足；会话失效 = 重新粘贴 wps_sid。
+                    // 分类优先用 preReadRaw 里未脱敏的片段——safe 版本的消息已被换成占位；
+                    // 该片段只在本地用一次，绝不进入账本或响应。
+                    ComateUpstream.Failure failure=ComateUpstream.classify(statusCode,
+                            preReadRaw != null && !preReadRaw.isEmpty() ? preReadRaw : errBody);
+                    statusCode=failure.status; out.status=statusCode;
+                    errBody=ComateUpstream.errorJson(failure).toString();
+                }
                 if("zcode".equals(target.providerId)) {ZCodeRefusalPolicy.Kind kind=zcodeRefusals().observe(targetUrl,zcodeAccountScope(target),zcodeNetworkScope(),statusCode,errBody);out.safeZcodeRejection=kind==ZCodeRefusalPolicy.Kind.ACCOUNT||kind==ZCodeRefusalPolicy.Kind.EDGE;}
                 if (isCline) {
                     if (request != null) request.check();
@@ -17525,10 +17589,9 @@ public class GatewayServer extends NanoHTTPD {
             if (isCline && request != null) request.check();
             out.ok = true;
 
-            // WorkBuddy 上游强制流式，客户端要非流式时由网关聚合成一个完整回复
-            if (("workbuddy".equals(target.providerId) || "workbuddy-ai".equals(target.providerId))
-                    && !clientWantsStream) {
-                return aggregateWorkBuddyChat(is, out, target.providerId, requestedModel, maskSession, guardResult);
+            // 强制流式供应商（WorkBuddy / WPS Comate）：客户端要非流式时由网关聚合
+            if ((isWorkBuddy || "comate".equals(target.providerId)) && !clientWantsStream) {
+                return aggregateForcedStreamChat(is, out, target.providerId, requestedModel, maskSession, guardResult);
             }
 
             if (clientWantsStream) {
@@ -21253,6 +21316,86 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    /**
+     * WPS Comate 的模型清单是「本地维护」的：原插件从桌面端 {@code ~/.wpscomate/config.json}
+     * 读目录，手机端没有这份文件，llmproxy 也没有目录接口。所以这里只接受两种来源：
+     * POST {@code {"models":[...]}} 或 {@code {"text":"每行一个"}}；没有清单时返回现有内容
+     * 与手动添加提示，不把「上游没有目录」报成错误。
+     */
+    private Response syncComateModels(JSONObject prov, String rawBody) {
+        JSONArray parsed = new JSONArray();
+        try {
+            JSONObject req = rawBody == null || rawBody.trim().isEmpty() ? new JSONObject() : new JSONObject(rawBody);
+            JSONArray incoming = req.optJSONArray("models");
+            if (incoming != null) parsed = ComateUpstream.parseModels(joinModelIds(incoming));
+            else parsed = ComateUpstream.parseModels(req.optString("text", ""));
+        } catch (IllegalArgumentException invalid) {
+            return errorResponse(400, invalid.getMessage());
+        } catch (Exception ignored) {
+            parsed = new JSONArray();
+        }
+        if (parsed.length() > 0) {
+            synchronized (this) {
+                JSONObject staged = new JSONObject(configJson.toString());
+                JSONObject current = findProviderById(staged.optJSONArray("providers"), "comate");
+                if (current == null) return errorResponse(404, "供应商不存在: comate");
+                current.put("models", parsed);
+                if (!saveConfig(staged)) return errorResponse(500, "模型清单保存失败，未生效");
+            }
+            return jsonResponse(new JSONObject().put("ok", true).put("provider", "comate")
+                    .put("count", parsed.length()).put("models", parsed)
+                    .put("message", "已保存手工维护的 Comate 模型清单"));
+        }
+        JSONArray models = prov.optJSONArray("models");
+        return jsonResponse(new JSONObject().put("ok", true).put("provider", "comate")
+                .put("count", models == null ? 0 : models.length())
+                .put("models", models == null ? new JSONArray() : models)
+                .put("message", "WPS Comate 没有远端模型目录接口；请用「添加模型」粘贴模型 ID（形如 41000207/deepseek/deepseek-v4-flash//public）"));
+    }
+
+    private static String joinModelIds(JSONArray models) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; models != null && i < models.length(); i++) {
+            String id = models.optString(i, "").trim();
+            if (id.isEmpty()) continue;
+            if (text.length() > 0) text.append('\n');
+            text.append(id);
+        }
+        return text.toString();
+    }
+
+    /** 手动添加 Comate 模型：与 WorkBuddy 的 add-model 同语义，按模型 ID 去重后保存。 */
+    private Response addComateModel(String rawBody) {
+        try {
+            JSONObject req = rawBody == null || rawBody.trim().isEmpty() ? new JSONObject() : new JSONObject(rawBody);
+            JSONArray parsed = ComateUpstream.parseModels(req.optString("model", req.optString("text", "")));
+            if (parsed.length() == 0) return errorResponse(400, "请填写模型 ID");
+            JSONArray stored;
+            synchronized (this) {
+                JSONObject staged = new JSONObject(configJson.toString());
+                JSONObject prov = findProviderById(staged.optJSONArray("providers"), "comate");
+                if (prov == null) return errorResponse(404, "供应商不存在: comate");
+                JSONArray models = prov.optJSONArray("models");
+                if (models == null) { models = new JSONArray(); prov.put("models", models); }
+                boolean changed = false;
+                for (int i = 0; i < parsed.length(); i++) {
+                    String id = parsed.optString(i, "");
+                    boolean exists = false;
+                    for (int j = 0; j < models.length(); j++) if (id.equalsIgnoreCase(models.optString(j, ""))) { exists = true; break; }
+                    if (!exists) { models.put(id); changed = true; }
+                }
+                if (changed && !saveConfig(staged)) return errorResponse(500, "模型清单保存失败，未生效");
+                stored = models;
+            }
+            return jsonResponse(new JSONObject().put("ok", true).put("provider", "comate")
+                    .put("count", stored.length()).put("models", stored));
+        } catch (IllegalArgumentException invalid) {
+            return errorResponse(400, invalid.getMessage());
+        } catch (Exception failure) {
+            return errorResponse(500, "模型清单保存失败");
+        }
+    }
+
     private Response syncWorkBuddyCatalog(String providerId) {
         try {
             JSONObject snapshot;
@@ -23080,6 +23223,29 @@ public class GatewayServer extends NanoHTTPD {
             }
         } catch (Exception ignored) { }
         return safeUpstreamErrorJson(body, target);
+    }
+
+    /**
+     * 原样读上游错误体（最多 64 KiB），只给本地分类用。调用方必须随后把正文
+     * 替换成本地提示再记录/回给客户端，原文不进入账本或响应。
+     */
+    private static String readRawUpstreamError(HttpURLConnection conn, Attempt out) {
+        out.retryAfter = conn.getHeaderField("Retry-After");
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        try {
+            InputStream stream = conn.getErrorStream();
+            if (stream != null) try (InputStream input = stream) {
+                byte[] chunk = new byte[4096];
+                while (buffer.size() < 65536) {
+                    int n = input.read(chunk, 0, Math.min(chunk.length, 65536 - buffer.size()));
+                    if (n < 0) break;
+                    buffer.write(chunk, 0, n);
+                }
+            }
+            return buffer.toString("UTF-8");
+        } catch (Exception ignored) {
+            return "";
+        }
     }
 
     private Attempt loomyChatRefused(Attempt out, int upstreamStatus, String code, ContextGuard.Result guard) {

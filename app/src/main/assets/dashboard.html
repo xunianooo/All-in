@@ -6972,6 +6972,47 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
             <details class="ui-more-details"><summary>签到与额度说明</summary><div class="ui-more-body">每日签到仅做只读展示，如需领取每日 200 额度请使用豆包电脑版。</div></details>
           </div>
         </div>
+        <!-- WPS Comate 反代（dsh-connect-comate 移植） -->
+        <div class="card" data-provider-id="comate">
+          <div class="pv-head">
+            <div class="pv-brand">
+              <span data-provider-logo="comate"></span>
+              <div>
+                <b class="pv-name">WPS Comate</b>
+                <span class="pv-sub">复用 WPS 登录态反代 comate llmproxy · OpenAI 兼容 SSE</span>
+              </div>
+            </div>
+            <div class="pv-head-right">
+              <span id="badge-count-comate" class="badge" onclick="manageProviderAccounts('comate')">账号 0</span><span class="badge badge-success">已接入</span>
+            </div>
+          </div>
+          <div class="pv-dock">
+            <div class="pv-primary-row">
+              <button type="button" class="btn pv-btn-cta" onclick="promptPasteComateSid()"><span class="pv-btn-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span><span>粘贴 wps_sid</span></button>
+              <button type="button" class="btn pv-btn-glass" data-account-file-action="import" onclick="promptImportAccount('comate')"><span class="pv-btn-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
+            </div>
+            <div class="pv-util-dock">
+              <button type="button" id="endpoint-probe-button-comate" class="btn pv-util-btn" onclick="providerEndpointProbe('comate')"><span class="pv-util-dot" aria-hidden="true"></span><span class="pv-btn-label">端点探测</span></button>
+              <button type="button" class="btn pv-util-btn" onclick="promptAddComateModel()"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></span><span>添加模型</span></button>
+              <button type="button" class="btn pv-util-btn" onclick="syncUniversalModels('comate')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span><span>查看模型清单</span></button>
+              <button type="button" class="btn pv-util-btn" data-account-file-action="export" onclick="exportAccount('comate')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导出账号</span></button>
+            </div>
+          </div>
+          <div id="endpoint-probe-status-comate" class="pv-telemetry" role="status" aria-live="polite">仅探测官方固定地址，不改变路由。</div>
+          <div id="acc-pool-comate" class="pv-pool" hidden></div>
+          <div class="pv-models-box">
+            <div class="pv-models-head">
+              <span id="model-pool-summary-comate" class="pv-sub" style="margin:0;">手工维护模型清单:</span>
+            </div>
+            <div id="models-tags-comate" class="pv-models-tags">
+              <span style="font-size: 0.72rem; color: var(--text-muted);">尚未添加模型</span>
+            </div>
+          </div>
+          <div class="pv-card-note">
+            需要浏览器登录 <code>wps.cn</code> 后复制 <code>wps_sid</code> Cookie；Comate 不提供远端模型目录，模型 ID 用「添加模型」粘贴。
+            <details class="ui-more-details"><summary>反代说明</summary><div class="ui-more-body">请求发往 comate.wps.cn/llmproxy 并强制流式；developer 角色改写为 system、tool_choice 压平成字符串、图片按上游形状整形。登录态失效时错误会提示重新粘贴 wps_sid。</div></details>
+          </div>
+        </div>
         <!-- 卡片列表结束 -->
       </div>
 
@@ -8657,7 +8698,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
 
     // Pre-login endpoint probes share the native gateway's network policy.
     const endpointProbePending = new Set();
-    const ENDPOINT_PROBE_PROVIDERS = new Set(['workbuddy','workbuddy-ai','raccoon','catpaw','deepseek_web','zcode','qoder_cn','cline','codex','antigravity','trae-cn','doubao-work','github-copilot','minimax-code','deepseek','siliconflow','openai','anthropic','openrouter','tencent','loomy']);
+    const ENDPOINT_PROBE_PROVIDERS = new Set(['workbuddy','workbuddy-ai','raccoon','catpaw','deepseek_web','zcode','qoder_cn','cline','codex','antigravity','trae-cn','doubao-work','github-copilot','minimax-code','deepseek','siliconflow','openai','anthropic','openrouter','tencent','loomy','comate']);
     const endpointProbeState = new Map();
     const endpointProbeScope = '仅探测官方固定地址，不代表用户自定义 base、地区或动态项目的实际地址；不改变路由。';
     function hydrateEndpointProbe(provider) {
@@ -9386,7 +9427,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     /** 供应商卡片的统一清单：两处 render 循环共用，避免新增供应商时漏改一处 */
     const PROVIDER_CARD_IDS = ['workbuddy', 'workbuddy-ai', 'raccoon', 'loomy', 'catpaw', 'deepseek_web',
       'zcode', 'qoder_cn', 'cline', 'codex', 'antigravity', 'trae-cn', 'doubao-work',
-      'github-copilot', 'minimax-code'];
+      'github-copilot', 'minimax-code', 'comate'];
 
     function permRow(ok, title, desc, target, btnLabel) {
       const safeTarget = String(target || '').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -21016,7 +21057,8 @@ async function removeCustomProvider(id) {
       'workbuddy-ai': 'workbuddy-ai.svg', 'workbuddy': 'workbuddy.svg',
       'zcode': 'zcode.png',
       'catpaw': 'catpaw.png', 'tabbit': 'tabbit.png',
-      'agentmore': 'agentmore.png', 'loomy': 'loomy.png'
+      'agentmore': 'agentmore.png', 'loomy': 'loomy.png',
+      'comate': 'comate.svg'
     });
     function providerLogo(id, name, small) {
       const key = String(id || '');
@@ -21440,6 +21482,51 @@ async function removeCustomProvider(id) {
       }
     }
 
+    async function promptPasteComateSid() {
+      const raw = prompt('请粘贴 WPS 登录 Cookie（整串含 wps_sid，或只粘贴 wps_sid 的值）：');
+      if (!raw || !raw.trim()) return;
+      showToast('正在把 WPS 登录态加入 Comate 反代账号池…');
+      try {
+        const res = await fetch(API_BASE + '/api/auth/comate/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'comate', token: raw.trim(), cookie: raw.trim() })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast('Comate 入池失败：' + errText(data && (data.error || data.message), 'HTTP ' + res.status));
+          return;
+        }
+        await loadConfig();
+        renderAllModelsTags();
+        showToast('WPS Comate 账号已入池：' + (data.name || 'WPS Comate'));
+      } catch (e) {
+        showToast('Comate 入池异常：' + errText(e, '请检查网关状态'));
+      }
+    }
+
+    async function promptAddComateModel() {
+      const raw = prompt('粘贴 Comate 模型 ID（每行一个，形如 41000207/deepseek/deepseek-v4-flash//public）：');
+      if (!raw || !raw.trim()) return;
+      try {
+        const res = await fetch(API_BASE + '/api/auth/comate/add-model', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: raw.trim() })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast('模型添加失败：' + errText(data && (data.error || data.message), 'HTTP ' + res.status));
+          return;
+        }
+        await loadConfig();
+        renderAllModelsTags();
+        showToast('已保存 Comate 模型清单，共 ' + (data.count || 0) + ' 个');
+      } catch (e) {
+        showToast('模型添加异常：' + errText(e, '请检查网关状态'));
+      }
+    }
+
     function submitManualToken(providerId) {
       const input = document.getElementById('token-input-' + providerId);
       let raw = input ? input.value.trim() : '';
@@ -21485,6 +21572,7 @@ async function removeCustomProvider(id) {
         tabbit: 'Tabbit',
         agentmore: 'AgentMore',
         loomy: 'Loomy',
+        comate: 'WPS Comate',
         cline: 'Cline (cline.bot)',
         codex: 'Codex (ChatGPT 订阅)'
       };
@@ -21611,7 +21699,7 @@ async function removeCustomProvider(id) {
       if (typeof retry === 'function') retry();
     }
 
-    const ACCOUNT_FILE_PROVIDERS = new Set(['zcode','workbuddy','workbuddy-ai','trae-cn','doubao-work','catpaw','deepseek_web','raccoon','loomy','deepseek','siliconflow','openai','anthropic','openrouter','tencent','qoder_cn','cline','codex','antigravity','github-copilot','minimax-code']);
+    const ACCOUNT_FILE_PROVIDERS = new Set(['zcode','workbuddy','workbuddy-ai','trae-cn','doubao-work','catpaw','deepseek_web','raccoon','loomy','deepseek','siliconflow','openai','anthropic','openrouter','tencent','qoder_cn','cline','codex','antigravity','github-copilot','minimax-code','comate']);
     function openAccountFileTransfer(providerId, action) {
       if (!ACCOUNT_FILE_PROVIDERS.has(providerId) || !['import','export'].includes(action)) {
         showToast('此供应商尚不支持账号文件迁移'); return false;
