@@ -34,7 +34,7 @@ final class AccountTransferCodec {
         String label() {
             String name=value.optString("label", value.optString("name", ""));
             if(name.isEmpty()) name="账号 " + (index+1);
-            for(String k : new String[]{"token","access","access_token","accessToken","refresh","refresh_token","refreshToken","jwt","idToken","id_token","key","apiKey","api_key","deviceToken","deviceRefresh","devicePrivateKey","cookie"}) {
+            for(String k : new String[]{"token","access","access_token","accessToken","bizToken","refresh","refresh_token","refreshToken","jwt","idToken","id_token","key","apiKey","api_key","deviceToken","deviceRefresh","devicePrivateKey","cookie"}) {
                 String secret=value.optString(k, ""); if(!secret.isEmpty()) name=name.replace(secret,"[隐藏凭据]");
             }
             if(name.contains("allin-secret-ref:") || name.matches(".*eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\..*")) name="账号 " + (index+1);
@@ -212,7 +212,7 @@ final class AccountTransferCodec {
         e.provider=p;e.problem="";normalize(e);e.warning="用户指定供应商；登录有效性尚未验证";
     }
     private static boolean hasCredential(JSONObject a) {
-        for(String k:new String[]{"token","access","accessToken","access_token","refresh","refreshToken","refresh_token","jwt","key","apiKey","api_key","OPENAI_API_KEY","deviceToken","cookie"})
+        for(String k:new String[]{"token","access","accessToken","access_token","bizToken","refresh","refreshToken","refresh_token","jwt","key","apiKey","api_key","OPENAI_API_KEY","deviceToken","cookie"})
             if(a.opt(k) instanceof String && !a.optString(k).trim().isEmpty())return true;
         return false;
     }
@@ -262,13 +262,14 @@ final class AccountTransferCodec {
                 }
                 if(!a.has("email")&&a.optString("accountId").contains("@"))a.put("email",a.optString("accountId"));
             }
-            for(String field:new String[]{"device","deviceId","machineId","clientId","site","domain","enterpriseId","authHost","project"}) {
+            for(String field:new String[]{"device","deviceId","machineId","clientId","site","domain","enterpriseId","authHost","project","patOrigin","patOrg","patProject","patApiKeyId"}) {
                 Object v=a.opt(field);if(v!=null&&v!=JSONObject.NULL&&(!(v instanceof String)||((String)v).matches("(?s).*[\\x00-\\x1f\\x7f].*")))throw invalid("账号身份或站点字段类型不正确");
             }
             if("Bearer".equalsIgnoreCase(a.optString("tokenType")))a.put("tokenType","Bearer");
             if(a.has("enabled")&&!(a.opt("enabled") instanceof Boolean))throw invalid("启用状态必须是布尔值");
             if(a.has("off")&&!(a.opt("off") instanceof Boolean))throw invalid("停用状态必须是布尔值");
-            for(String k:new String[]{"token","access","refresh","jwt","idToken","deviceToken","deviceRefresh","key","devicePrivateKey","devicePublicKey","cookie"}) {
+            if(a.has("pat")&&!(a.opt("pat") instanceof Boolean))throw invalid("PAT状态必须是布尔值");
+            for(String k:new String[]{"token","access","bizToken","refresh","jwt","idToken","deviceToken","deviceRefresh","key","devicePrivateKey","devicePublicKey","cookie"}) {
                 Object v=a.opt(k);if(v!=null&&v!=JSONObject.NULL&&!(v instanceof String))throw invalid("凭据字段类型不正确");
                 if(v instanceof String && ((String)v).length()>256*1024)throw invalid("单项凭据过长");
                 if(v instanceof String && !k.endsWith("Key") && !k.equals("refresh") && ((String)v).matches("(?s).*[\\x00-\\x1f\\x7f].*"))throw invalid("凭据包含非法控制字符");
@@ -287,11 +288,25 @@ final class AccountTransferCodec {
                 if(a.optString("key").trim().isEmpty())throw invalid("API Key为空");e.value=key;return;
             }
             if("keys".equals(e.kind))throw invalid("API Key字段缺失");
-            if(a.optString("token").isEmpty()&&!a.optString("access").isEmpty())a.put("token",a.optString("access"));
-            if(a.optString("token").isEmpty()&&!a.optString("jwt").isEmpty())a.put("token",a.optString("jwt"));
-            if(a.optString("token").isEmpty()&&!a.optString("cookie").isEmpty())a.put("token",a.optString("cookie"));
+            boolean zcodePat="zcode".equals(e.provider)&&a.optBoolean("pat",false);
+            if("zcode".equals(e.provider)) {
+                String patOrigin=a.optString("patOrigin","").trim();
+                if(!patOrigin.isEmpty()&&!ZCodeAuth.isAllowedPatOrigin(patOrigin))throw invalid("ZCode PAT 站点不受支持");
+                if(zcodePat&&!ZCodeAuth.hasPatLocation(a))throw invalid("ZCode PAT 账号缺少项目或登录资料");
+                if(zcodePat) {
+                    String site="https://bigmodel.cn".equals(patOrigin)?"bigmodel":"zai";
+                    String existingSite=a.optString("site","").trim();
+                    if(!existingSite.isEmpty()&&!site.equals(existingSite))throw invalid("ZCode PAT 与账号站点不一致");
+                    a.put("site",site).put("token","");
+                }
+            }
+            if(!zcodePat) {
+                if(a.optString("token").isEmpty()&&!a.optString("access").isEmpty())a.put("token",a.optString("access"));
+                if(a.optString("token").isEmpty()&&!a.optString("jwt").isEmpty())a.put("token",a.optString("jwt"));
+                if(a.optString("token").isEmpty()&&!a.optString("cookie").isEmpty())a.put("token",a.optString("cookie"));
+            }
             if("doubao-work".equals(e.provider)&&a.optString("cookie").isEmpty()&&!a.optString("token").isEmpty())a.put("cookie",a.optString("token"));
-            if(a.optString("token").isEmpty())throw invalid("缺少访问凭据；仅刷新令牌需先在原软件完成续期");
+            if(!zcodePat&&a.optString("token").isEmpty())throw invalid("缺少访问凭据；仅刷新令牌需先在原软件完成续期");
             if(KEY_PROVIDERS.contains(e.provider)) {
                 e.kind="keys";e.value=new JSONObject().put("key",a.getString("token")).put("enabled",a.optBoolean("enabled",true));return;
             }
@@ -303,7 +318,7 @@ final class AccountTransferCodec {
             }
             if("zcode".equals(e.provider)) {
                 if(!a.optString("jwt").isEmpty()&&a.optString("device").isEmpty())throw invalid("ZCode会话缺少原设备标识，请使用完整账号导出");
-                if(a.optString("jwt").isEmpty()&&!"api".equals(a.optString("type")))throw invalid("ZCode需要明确的会话与设备资料或API Key字段，不能猜测凭据类型");
+                if(!zcodePat&&a.optString("jwt").isEmpty()&&!"api".equals(a.optString("type")))throw invalid("ZCode需要明确的会话与设备资料或API Key字段，不能猜测凭据类型");
             }
             if("trae-cn".equals(e.provider)) {
                 String host=a.optString("authHost");if(!host.isEmpty()&&!Arrays.asList("api.trae.cn","api.trae.com.cn").contains(host))throw invalid("Trae认证站点不受支持");

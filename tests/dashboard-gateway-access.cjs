@@ -35,7 +35,28 @@ const model=(id,provider='pool')=>({id,name:id.split('/').slice(1).join('/'),pro
  access=false;assert.equal(delayContext.dashboardPollDelay(),3000);
  hidden=true;assert.equal(delayContext.dashboardPollDelay(),30000);
  assert(html.includes('if (document.hidden) return;'));
- assert(html.includes("if (tabId === 'gateway') { gatewayAccessLast = 0; refreshGatewayAccess(false); }"));
+ // Enter the real gateway tab and read the inventory once, only after the lens settles.
+ const tabStart = html.indexOf('    let switchTabSeq =');
+ const switchTabCode = html.slice(tabStart, html.indexOf('    // Gateway access inventory:', tabStart));
+ let settleGatewayLens, gatewayRefreshCalls = 0, gatewayResetAtRefresh = null;
+ const gatewayLensWait = new Promise(resolve => { settleGatewayLens = resolve; });
+ const gatewayPane = {classList:{add(){}},style:{},offsetWidth:1};
+ const gatewayTabContext = {
+   document:{querySelectorAll:()=>[],getElementById:id=>id.startsWith('tab-')?gatewayPane:null,querySelector:()=>null,body:{dataset:{}}},
+   window:{scrollTo(){}},moveNavPill(){},dockLens:{settling:()=>gatewayLensWait},
+   gatewayAccessLast:1,
+   refreshGatewayAccess:manual => { gatewayRefreshCalls++; gatewayResetAtRefresh = gatewayTabContext.gatewayAccessLast; },
+   loadConfig:()=>Promise.resolve(),console
+ };
+ vm.createContext(gatewayTabContext); vm.runInContext(switchTabCode, gatewayTabContext);
+ const gatewaySwitch = gatewayTabContext.switchTab('gateway', null, true);
+ assert.equal(gatewayTabContext.gatewayAccessLast, 0, 'gateway entry resets the inventory before settling');
+ await Promise.resolve();
+ assert.equal(gatewayRefreshCalls, 0, 'gateway inventory read must wait for lens settling');
+ settleGatewayLens();
+ await gatewaySwitch;
+ assert.equal(gatewayRefreshCalls, 1, 'gateway inventory read happens exactly once after settling');
+ assert.equal(gatewayResetAtRefresh, 0, 'the settled read uses the reset inventory marker');
  // New upstream catalogs must finish before obtaining the authoritative inventory.
  p.queue.push({providers:[{id:'workbuddy',accounts:[{token:'redacted-reference'}]},{id:'trae-cn',accounts:[{token:'redacted-reference'}]},{id:'openai',keys:[]},{id:'raccoon',enabled:false,keys:['redacted-reference']}]},{ok:true},{ok:true},{ok:true,models:[model('workbuddy/current','workbuddy')],observedAt:234});
  await p.c.refreshGatewayAccess(true);

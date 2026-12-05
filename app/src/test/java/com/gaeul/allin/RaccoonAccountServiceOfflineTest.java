@@ -38,8 +38,10 @@ public final class RaccoonAccountServiceOfflineTest {
         m=new Mock().add("{\"data\":{\"items\":["+old+"]}}").add("{}").add("{\"data\":{\"items\":["+old+","+fresh+","+fresh+"]}}");
         JSONObject r=new RaccoonAccountService(m).checkIn(1794096000000L);
         ok(r.optString("outcome").equals("claimed") && r.optLong("credit")==20 && m.calls==3);
-        m=new Mock().fail(false).add("{}");
-        ok(new RaccoonAccountService(m).checkIn(1794096000000L).optString("outcome").equals("failed") && !m.desktop && m.calls==1);
+        m=new Mock().fail(false).fail(false).add("{}");
+        ok(new RaccoonAccountService(m).checkIn(1794096000000L).optString("outcome").equals("failed") && !m.desktop && m.calls==2);
+        m=new Mock().fail(true).add("{}");
+        ok(new RaccoonAccountService(m).checkIn(1794096000000L).optString("outcome").equals("auth_required") && !m.desktop && m.calls==1);
         m=new Mock().add("{\"data\":{\"granted\":true,\"popup\":{\"points\":30}}}");
         r=new RaccoonAccountService(m).claimDesktopOnboarding();
         ok(r.optBoolean("settled") && r.optLong("credit")==30 && m.desktop && m.last.startsWith("POST "));

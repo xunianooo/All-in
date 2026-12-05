@@ -56,6 +56,10 @@ ${tabMarkup}
 ${sheetMarkup}
 <pre id="result">WAIT</pre>
 <script>
+const nativeMatchMedia = window.matchMedia.bind(window);
+window.matchMedia = query => query === '(prefers-reduced-transparency: reduce)'
+  ? {matches: false, addEventListener() {}, removeEventListener() {}}
+  : nativeMatchMedia(query);
 const API_BASE = '';
 const toasts = [];
 const copied = [];
@@ -300,6 +304,45 @@ ${routeUiAndGroupsSlice}
     assertTrue(!!eagerApi && eagerNav.hasAttribute('data-lens-ready'), 'eager mountSegSlider must initialize without TDZ errors');
     eagerApi.destroy();
     eagerNav.remove();
+
+    // A failed GL creation must not take a slot in the bounded lazy pool.
+    const poolBefore = activeLazySegGL.length;
+    const realCompile = compileGlassLensGL;
+    compileGlassLensGL = () => null;
+    const failedNav = document.createElement('div');
+    failedNav.className = 'route-seg';
+    failedNav.innerHTML = '<div class="route-seg-pill"></div>'
+      + '<button class="route-seg-btn" aria-selected="true">A</button>'
+      + '<button class="route-seg-btn" aria-selected="false">B</button>';
+    shell.appendChild(failedNav);
+    const failedApi = mountSegSlider(failedNav, { pillClass: 'route-seg-pill', btnClass: 'route-seg-btn', activeAttr: 'aria-selected', lazyGL: true });
+    failedApi.select(1);
+    assertTrue(!!failedApi && !failedNav.querySelector('.glass-lens-gl'), 'failed GL creation must remove its canvas');
+    assertTrue(activeLazySegGL.length === poolBefore, 'failed GL creation must not occupy the lazy pool');
+    compileGlassLensGL = realCompile;
+    failedApi.destroy();
+    failedNav.remove();
+
+    // A late context event from a disposed canvas must not clear the current slider state.
+    document.querySelectorAll('canvas').forEach(canvas => {
+      try { canvas.getContext('webgl')?.getExtension?.('WEBGL_lose_context')?.loseContext(); } catch (_) {}
+    });
+    const staleNav = document.createElement('div');
+    staleNav.className = 'route-seg';
+    staleNav.innerHTML = '<div class="route-seg-pill"></div>'
+      + '<button class="route-seg-btn" aria-selected="true">A</button>'
+      + '<button class="route-seg-btn" aria-selected="false">B</button>';
+    shell.appendChild(staleNav);
+    const staleApi = mountSegSlider(staleNav, { pillClass: 'route-seg-pill', btnClass: 'route-seg-btn', activeAttr: 'aria-selected', lazyGL: true });
+    staleApi.select(1);
+    const staleCanvas = staleNav.querySelector('.glass-lens-gl');
+    assertTrue(!!staleCanvas, 'lazy slider did not create a GL canvas');
+    staleApi.destroy();
+    staleNav.setAttribute('data-lens-gl', 'current');
+    staleCanvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    staleCanvas.dispatchEvent(new Event('webglcontextrestored'));
+    assertTrue(staleNav.hasAttribute('data-lens-gl'), 'late event from a disposed canvas must not clear current GL state');
+    staleNav.remove();
 
     document.getElementById('result').textContent = 'PASS';
   } catch (err) {

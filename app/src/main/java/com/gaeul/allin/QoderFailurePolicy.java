@@ -368,7 +368,7 @@ public final class QoderFailurePolicy {
             retry = (Double.isNaN(n) || Double.isInfinite(n) || n <= 0.0d) ? 30 : (int) Math.min(3600.0d, Math.ceil(n));
         }
         else if (QUOTA.contains(found)) { status = 429; kind = "quota"; message = "Qoder usage limit reached"; }
-        else if (REQUEST.contains(found)) { status = 400; kind = "request"; message = "Qoder refused the request"; }
+        else if (REQUEST.contains(found) || (answered == 406 && found.isEmpty())) { status = 400; kind = "request"; message = "Qoder refused the request"; }
         else if (rangeFailure) { status = 400; kind = "request"; message = "Qoder refused the request max_tokens"; }
         else if (vendorFailure) { status = 502; kind = "upstream"; message = "Qoder upstream provider failed"; }
         // (:1651) The lapsed sign-in is the answered status and nothing else, and this branch is the

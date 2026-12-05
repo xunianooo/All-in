@@ -18,6 +18,7 @@ public final class DoubaoWorkProtocolOfflineTest {
         testImageSniffAndSigning();
         testCookieAuthErrorsAndAllowance();
         testStreamDecoderModes();
+        testCleanupQueueBound();
         testRegistryIntegration();
         System.out.println("DoubaoWorkProtocolOfflineTest PASS");
     }
@@ -113,19 +114,173 @@ public final class DoubaoWorkProtocolOfflineTest {
         check(DoubaoWorkProtocol.decided("好的") && !DoubaoWorkProtocol.looksLikeToolJson("好的，这是答案"), "prose is text");
         check(!DoubaoWorkProtocol.looksLikeToolJson("举例：{a:1}"), "example colon not tool json");
 
-        // 5. decodeReply: fenced JSON, truncated salvage, unknown tool rejection
+        // 5. decodeReply: fenced JSON, truncated salvage, issue #27 malformed tool-call drop vs required rejection
         JSONObject mOk = DoubaoWorkProtocol.decodeReply("```json\n{\"content\":\"查询中\",\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"北京\"}}]}\n```", p3);
         check("查询中".equals(mOk.optString("content")) && mOk.getJSONArray("tool_calls").length() == 1, "fenced tool reply decoded");
         JSONObject mSalvage = DoubaoWorkProtocol.decodeReply("{\"content\":\"正在查\",\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"上海\"}},{\"name\":\"get_weather\",\"arguments\":{\"city\":\"半截", p3);
         check(mSalvage.getJSONArray("tool_calls").length() == 1 && "正在查".equals(mSalvage.optString("content")), "truncated tool JSON salvaged");
 
-        boolean rejectedUnknown = false;
+        // 0.5.4 #27: tool_choice=auto 时丢弃缺 name / null / 未声明的坏调用，保留好调用或回退正文
+        JSONObject mMixed = DoubaoWorkProtocol.decodeReply(
+                "{\"content\":\"继续\",\"tool_calls\":[{\"name\":null,\"arguments\":{}},{\"name\":\"evil_tool\",\"arguments\":{}},{\"name\":\"get_weather\",\"arguments\":{\"city\":\"深圳\"}}]}", p3);
+        check(mMixed.getJSONArray("tool_calls").length() == 1
+                        && "get_weather".equals(mMixed.getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function").getString("name")),
+                "bad tool calls dropped while keeping valid call under auto");
+        JSONObject mAllBadAuto = DoubaoWorkProtocol.decodeReply(
+                "{\"content\":\"回退正文\",\"tool_calls\":[{\"name\":\"evil_tool\",\"arguments\":{}},{\"arguments\":{}}]}", p3);
+        check(!mAllBadAuto.has("tool_calls") && "回退正文".equals(mAllBadAuto.optString("content")),
+                "all-bad tool calls fall back to content under auto");
+
+        JSONObject reqToolInput = new JSONObject(toolReq.toString()).put("tool_choice", "required");
+        DoubaoWorkProtocol.Prepared p3Req = DoubaoWorkProtocol.prepareRequest(reqToolInput, "deepseek-v4-1-flash");
+        boolean rejectedRequiredBad = false;
         try {
-            DoubaoWorkProtocol.decodeReply("{\"content\":\"\",\"tool_calls\":[{\"name\":\"evil_tool\",\"arguments\":{}}]}", p3);
+            DoubaoWorkProtocol.decodeReply("{\"content\":\"\",\"tool_calls\":[{\"name\":\"evil_tool\",\"arguments\":{}}]}", p3Req);
         } catch (DoubaoWorkAuth.Failure f) {
-            rejectedUnknown = f.status == 502 && "invalid_tool_response".equals(f.code);
+            rejectedRequiredBad = f.status == 502 && "invalid_tool_response".equals(f.code);
         }
-        check(rejectedUnknown, "unknown tool rejected with 502");
+        check(rejectedRequiredBad, "all-bad tool calls STILL rejected with 502 when tool_choice=required");
+
+        // 5b. 0.5.6 纯图片消息（无文字）自动补默认指令，有文字时不覆盖
+        Map<String, DoubaoWorkModels.Entry> fbCatalog = DoubaoWorkModels.fallbackModels();
+        DoubaoWorkModels.Selected selModel = DoubaoWorkModels.selectModel(fbCatalog, "deepseek-v4-1-flash", "");
+        JSONObject imgOnlyReq = new JSONObject()
+                .put("model", "deepseek-v4-1-flash")
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", new JSONArray()
+                        .put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/png;base64,AA=="))))));
+        DoubaoWorkProtocol.Prepared pImgOnly = DoubaoWorkProtocol.prepareRequest(imgOnlyReq, "deepseek-v4-1-flash");
+        JSONObject upImgOnly = DoubaoWorkProtocol.upstreamBody("7338286299411103781", pImgOnly, selModel, new JSONArray());
+        String imgOnlyText = upImgOnly.getJSONArray("messages").getJSONObject(0).getJSONArray("content_block")
+                .getJSONObject(0).getJSONObject("content").getJSONObject("text_block").getString("text");
+        check(DoubaoWorkProtocol.DEFAULT_IMAGE_PROMPT.equals(imgOnlyText), "image-only message gets default prompt even if attachments empty");
+
+        JSONObject imgTextReq = new JSONObject()
+                .put("model", "deepseek-v4-1-flash")
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", new JSONArray()
+                        .put(new JSONObject().put("type", "text").put("text", "解释这张图"))
+                        .put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/png;base64,AA=="))))));
+        DoubaoWorkProtocol.Prepared pImgText = DoubaoWorkProtocol.prepareRequest(imgTextReq, "deepseek-v4-1-flash");
+        JSONObject upImgText = DoubaoWorkProtocol.upstreamBody("7338286299411103781", pImgText, selModel, new JSONArray());
+        String imgCustomText = upImgText.getJSONArray("messages").getJSONObject(0).getJSONArray("content_block")
+                .getJSONObject(0).getJSONObject("content").getJSONObject("text_block").getString("text");
+        check("解释这张图".equals(imgCustomText), "image message with text preserves user text");
+
+        // 5c. 会话复用：Turn 1 -> Turn 2 -> Turn 3 连续命中 + 并行 tool 结果完整保留 + LRU 淘汰 + cached_tokens 估算
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong();
+        java.util.concurrent.BlockingQueue<String> deleted = new java.util.concurrent.LinkedBlockingQueue<>();
+        DoubaoWorkContext ctx = new DoubaoWorkContext(2, DoubaoWorkContext.TTL_MS, clock::get);
+        JSONObject t1Req = new JSONObject().put("model", "deepseek-v4-1-flash")
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "第一问")));
+        DoubaoWorkProtocol.Prepared pt1 = DoubaoWorkProtocol.prepareRequest(t1Req, "deepseek-v4-1-flash");
+        DoubaoWorkContext.Turn turn1 = ctx.begin("u1", "auth1", "client/chat", pt1, selModel, deleted::add);
+        check(turn1.reuse == null, "turn 1 misses reuse");
+        turn1.finish("500001", true, new JSONObject().put("role", "assistant").put("content", "第一答"));
+
+        JSONObject t2Req = new JSONObject().put("model", "deepseek-v4-1-flash")
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "user").put("content", "第一问"))
+                        .put(new JSONObject().put("role", "assistant").put("content", "第一答"))
+                        .put(new JSONObject().put("role", "user").put("content", "第二问")));
+        DoubaoWorkProtocol.Prepared pt2 = DoubaoWorkProtocol.prepareRequest(t2Req, "deepseek-v4-1-flash");
+        check(ctx.begin("u1", "auth1", "other/chat", pt2, selModel, deleted::add).reuse == null, "client isolated");
+        check(ctx.begin("u1", "auth2", "client/chat", pt2, selModel, deleted::add).reuse == null, "credential isolated");
+        check(ctx.begin("u2", "auth1", "client/chat", pt2, selModel, deleted::add).reuse == null, "account isolated");
+        check(ctx.begin("u1", "auth1", "", pt2, selModel, deleted::add).reuse == null, "no trusted client scope");
+        DoubaoWorkContext.Turn turn2 = ctx.begin("u1", "auth1", "client/chat", pt2, selModel, deleted::add);
+        DoubaoWorkContext.Reuse r2 = turn2.reuse;
+        check(r2 != null && "500001".equals(r2.conversationId) && r2.messageIndex == 2 && r2.deltaStartIndex == 2,
+                "turn 2 hits turn 1 conversation");
+        java.util.concurrent.CompletableFuture<Boolean> concurrent = java.util.concurrent.CompletableFuture.supplyAsync(
+                () -> ctx.begin("u1", "auth1", "client/chat", pt2, selModel, deleted::add).reuse == null);
+        check(concurrent.get(3, java.util.concurrent.TimeUnit.SECONDS), "a concurrent turn cannot acquire the in-flight id");
+        JSONObject up2 = DoubaoWorkProtocol.upstreamBody("7338286299411103781", pt2, selModel, new JSONArray(), r2);
+        check(!up2.getJSONObject("option").getBoolean("need_create_conversation")
+                        && "500001".equals(up2.getJSONObject("client_meta").getString("conversation_id"))
+                        && up2.getJSONObject("client_meta").getInt("last_message_index") == 2,
+                "reused upstreamBody sets conversation_id / need_create_conversation=false / last_message_index");
+        String deltaText2 = up2.getJSONArray("messages").getJSONObject(0).getJSONArray("content_block")
+                .getJSONObject(0).getJSONObject("content").getJSONObject("text_block").getString("text");
+        check("第二问".equals(deltaText2), "reused turn 2 sends only delta text: " + deltaText2);
+        turn2.finish("500001", true, new JSONObject().put("role", "assistant").put("content", "第二答"));
+        check(ctx.begin("u1", "auth1", "client/chat", pt2, selModel, deleted::add).reuse == null, "prior prefix starts a fresh branch");
+
+        JSONObject t3Req = new JSONObject().put("model", "deepseek-v4-1-flash")
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "user").put("content", "第一问"))
+                        .put(new JSONObject().put("role", "assistant").put("content", "第一答"))
+                        .put(new JSONObject().put("role", "user").put("content", "第二问"))
+                        .put(new JSONObject().put("role", "assistant").put("content", "第二答"))
+                        .put(new JSONObject().put("role", "user").put("content", "第三问")));
+        DoubaoWorkProtocol.Prepared pt3 = DoubaoWorkProtocol.prepareRequest(t3Req, "deepseek-v4-1-flash");
+        DoubaoWorkContext.Turn turn3 = ctx.begin("u1", "auth1", "client/chat", pt3, selModel, deleted::add);
+        DoubaoWorkContext.Reuse r3 = turn3.reuse;
+        check(r3 != null && "500001".equals(r3.conversationId) && r3.messageIndex == 4 && r3.deltaStartIndex == 4,
+                "turn 3 consecutively hits turn 2 conversation");
+
+        turn3.finish(null, false, null);
+        turn3.finish(null, false, null);
+        check("500001".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS)), "failed turn without ACK deletes the claimed id");
+
+        // 两条并行工具结果都保留，并按完整工具调用历史匹配。
+        JSONObject parallelToolTurn2 = new JSONObject(toolReq.toString())
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "user").put("content", "北京天气"))
+                        .put(new JSONObject().put("role", "assistant").put("content", "调用两个工具")
+                                .put("tool_calls", new JSONArray()
+                                        .put(new JSONObject().put("id", "c1").put("type", "function").put("function", new JSONObject().put("name", "get_weather").put("arguments", "{\"city\":\"北京\"}")))
+                                        .put(new JSONObject().put("id", "c2").put("type", "function").put("function", new JSONObject().put("name", "get_weather").put("arguments", "{\"city\":\"上海\"}")))))
+                        .put(new JSONObject().put("role", "tool").put("tool_call_id", "c1").put("content", "晴20度"))
+                        .put(new JSONObject().put("role", "tool").put("tool_call_id", "c2").put("content", "雨18度")));
+        DoubaoWorkProtocol.Prepared pParallel = DoubaoWorkProtocol.prepareRequest(parallelToolTurn2, "deepseek-v4-1-flash");
+        JSONObject assistant = pParallel.conversation.get(1);
+        ctx.begin("u1", "auth1", "client/chat", p3, selModel, deleted::add).finish("500002", true, assistant);
+        JSONObject changedToolTurn = new JSONObject(parallelToolTurn2.toString());
+        changedToolTurn.getJSONArray("messages").getJSONObject(1).getJSONArray("tool_calls").getJSONObject(0)
+                .getJSONObject("function").put("arguments", "{}");
+        DoubaoWorkProtocol.Prepared changedTools = DoubaoWorkProtocol.prepareRequest(changedToolTurn, pParallel.model);
+        check(ctx.begin("u1", "auth1", "client/chat", changedTools, selModel, deleted::add).reuse == null,
+                "same number of tool calls with changed arguments is a different history");
+        DoubaoWorkContext.Turn parallel = ctx.begin("u1", "auth1", "client/chat", pParallel, selModel, deleted::add);
+        DoubaoWorkContext.Reuse rParallel = parallel.reuse;
+        check(rParallel != null && "500002".equals(rParallel.conversationId) && rParallel.deltaStartIndex == 2,
+                "parallel tool turn hits conversation reuse");
+        String deltaParallel = DoubaoWorkProtocol.buildDelta(pParallel, rParallel.deltaStartIndex);
+        check(deltaParallel.contains("晴20度") && deltaParallel.contains("雨18度") && deltaParallel.contains("get_weather"),
+                "parallel tool delta preserves BOTH tool results and tools schema");
+
+        parallel.finish(null, false, null);
+        check("500002".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS)), "in-flight tool context deleted on failure");
+
+        JSONObject answer = new JSONObject().put("role", "assistant").put("content", "第一答");
+        ctx.begin("u1", "auth1", "client/chat", pt1, selModel, deleted::add).finish("500003", true, answer);
+        ctx.begin("u1", "auth1", "client/chat", pt1, selModel, deleted::add).finish("500004", true, answer);
+        check("500003".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS)), "same-key replacement cleans the old conversation");
+        ctx.begin("u1", "auth1", "client/other", pt1, selModel, deleted::add).finish("500005", true, answer);
+        ctx.begin("u1", "auth1", "client/third", pt1, selModel, deleted::add).finish("500006", true, answer);
+        check("500004".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS)), "per-account LRU cleans the oldest conversation");
+        clock.set(DoubaoWorkContext.TTL_MS);
+        check(ctx.begin("u1", "auth1", "client/other", pt2, selModel, deleted::add).reuse == null, "2h idle TTL expires at the boundary");
+        check("500005".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS))
+                && "500006".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS)), "expired sessions are queued for cleanup");
+        DoubaoWorkContext.Turn retiring = ctx.begin("u1", "auth1", "client/chat", pt1, selModel, deleted::add);
+        ctx.clearAccount("u1");
+        retiring.finish("500007", true, answer);
+        check("500007".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS)), "account clear fences an in-flight completion");
+
+        DoubaoWorkContext defaultLimit = new DoubaoWorkContext();
+        for (int i = 0; i < 33; i++) {
+            defaultLimit.begin("u1", "auth1", "client/chat-" + i, pt1, selModel, deleted::add)
+                    .finish(Integer.toString(600000 + i), true, answer);
+        }
+        check("600000".equals(deleted.poll(3, java.util.concurrent.TimeUnit.SECONDS))
+                && defaultLimit.begin("u1", "auth1", "client/chat-0", pt2, selModel, deleted::add).reuse == null,
+                "33rd idle session evicts the oldest from the default cache");
+        for (int i = 1; i < 33; i++) {
+            DoubaoWorkContext.Reuse retained = defaultLimit.begin("u1", "auth1", "client/chat-" + i,
+                    pt2, selModel, deleted::add).reuse;
+            check(retained != null && Integer.toString(600000 + i).equals(retained.conversationId),
+                    "default cache retains the 32 newest idle sessions");
+        }
 
         // 6. Compaction triggers above SAFE_CHARS
         StringBuilder big = new StringBuilder();
@@ -137,10 +292,14 @@ public final class DoubaoWorkProtocolOfflineTest {
         DoubaoWorkProtocol.Prepared compacted = DoubaoWorkProtocol.prepareRequest(bigReq, "deepseek-v4-1-flash");
         check(compacted.promptTruncated && compacted.prompt.length() <= DoubaoWorkProtocol.MAX_CHARS, "oversized request compacted safely");
 
-        // 7. Usage with real context_window_usage vs estimated
+        // 7. Usage with real context_window_usage vs estimated + cached_tokens on reused delta
         JSONObject reported = new JSONObject().put("system_prompt", 4800).put("messages", 1200).put("tools", 300);
         JSONObject usage = DoubaoWorkProtocol.buildUsage(p1, "你好hello", reported);
         check(usage.getInt("prompt_tokens") == 6300 && usage.getInt("completion_tokens") > 0, "real context_window_usage applied");
+        check(usage.getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 0, "fresh request cached_tokens=0");
+        JSONObject cachedUsage = DoubaoWorkProtocol.buildUsage(p2, "3", reported, 3);
+        check(cachedUsage.getJSONObject("prompt_tokens_details").getInt("cached_tokens") > 0,
+                "reused delta estimates positive cached_tokens");
     }
 
     private static void testImageSniffAndSigning() throws Exception {
@@ -207,6 +366,9 @@ public final class DoubaoWorkProtocolOfflineTest {
         DoubaoWorkAuth.Failure fRateCap = DoubaoWorkAuth.mapUpstreamError(new JSONObject().put("code", 710012004L)
                 .put("extra", new JSONObject().put("decision", "{\"subtype\":\"captcha\"}")), 200);
         check(fRateCap.captchaRequired && "captcha_required".equals(fRateCap.code), "710012004 + decision -> captcha");
+        DoubaoWorkAuth.Failure fCheckin = DoubaoWorkAuth.mapUpstreamError(new JSONObject().put("code", 710010702L).put("msg", "rejected"), 200);
+        check(fCheckin.status == 403 && "checkin_rejected".equals(fCheckin.code) && fCheckin.getMessage().contains("豆包电脑版"),
+                "710010702 -> 403 checkin_rejected with desktop hint");
 
         JSONObject summary = new JSONObject().put("window_limit_section", new JSONObject()
                 .put("window_limit_groups", new JSONArray().put(new JSONObject()
@@ -254,6 +416,58 @@ public final class DoubaoWorkProtocolOfflineTest {
             check(agg.getJSONObject("usage").getInt("prompt_tokens") == 1200, "patch_object=50 real usage");
         }
         check("778899".equals(capturedCid[0]), "SSE_ACK conversation_id captured for cleanup");
+
+        String scopedSse = sse.replace("\"conversation_id\":\"778899\"",
+                "\"conversation_id\":\"778899\",\"local_conversation_id\":\"local_this\"");
+        for (boolean consume : new boolean[]{false, true}) {
+            int[] hooks = {0};
+            DoubaoWorkStream stream = new DoubaoWorkStream(
+                    new ByteArrayInputStream(scopedSse.getBytes(StandardCharsets.UTF_8)), p, p.model,
+                    null, null, (cid, complete, captcha, assistant) -> {
+                        if ("778899".equals(cid) && complete == consume && (assistant != null) == consume) hooks[0]++;
+                    }, -1, "local_this", "778899");
+            try (DoubaoWorkStream closable = stream) {
+                if (consume) closable.aggregate();
+                else closable.prime();
+            }
+            stream.close();
+            check(hooks[0] == 1, "close publishes owned completion once and only for a drained reply");
+        }
+        try (DoubaoWorkStream stream = new DoubaoWorkStream(
+                new ByteArrayInputStream(scopedSse.getBytes(StandardCharsets.UTF_8)), p, p.model,
+                null, null, (cid, complete, captcha, assistant) -> capturedCid[0] = cid,
+                -1, "local_other", null)) {
+            try {
+                stream.prime();
+                throw new AssertionError("mismatched ACK must fail before returning output");
+            } catch (DoubaoWorkAuth.Failure failure) {
+                check("conversation_ownership_error".equals(failure.code), "ownership failure is explicit");
+            }
+        }
+        check(capturedCid[0].isEmpty(), "mismatched ACK is never published for remote cleanup");
+    }
+
+    private static void testCleanupQueueBound() throws Exception {
+        java.util.concurrent.CountDownLatch running = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch drained = new java.util.concurrent.CountDownLatch(32);
+        java.util.concurrent.atomic.AtomicInteger overflow = new java.util.concurrent.atomic.AtomicInteger();
+        DoubaoWorkContext.enqueueCleanup(() -> {
+            running.countDown();
+            try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        try {
+            check(running.await(3, java.util.concurrent.TimeUnit.SECONDS), "cleanup worker started");
+            for (int i = 0; i < 32; i++) DoubaoWorkContext.enqueueCleanup(drained::countDown);
+            for (int i = 0; i < 8; i++) DoubaoWorkContext.enqueueCleanup(overflow::incrementAndGet);
+        } finally {
+            release.countDown();
+        }
+        check(drained.await(3, java.util.concurrent.TimeUnit.SECONDS), "all 32 queued jobs executed");
+        java.util.concurrent.CountDownLatch barrier = new java.util.concurrent.CountDownLatch(1);
+        DoubaoWorkContext.enqueueCleanup(barrier::countDown);
+        check(barrier.await(3, java.util.concurrent.TimeUnit.SECONDS) && overflow.get() == 0,
+                "saturation drops excess cleanup without running it on the caller");
     }
 
     private static void testRegistryIntegration() throws Exception {

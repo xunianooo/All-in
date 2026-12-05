@@ -75,7 +75,8 @@ const scripts=[
   "tests/trae-login-recovery.cjs",
   "scripts/beta-dashboard-xss.cjs",
   "tests/dashboard-legacy-key-migration.cjs",
-  "tests/dashboard-provider-cards-buttons.cjs"
+  "tests/dashboard-provider-cards-buttons.cjs",
+  "tests/dashboard-csv-export.cjs"
 ];
 const build=path.join(root,'build');fs.mkdirSync(build,{recursive:true});
 const temporary=fs.mkdtempSync(path.join(build,'dashboard-regression-'));

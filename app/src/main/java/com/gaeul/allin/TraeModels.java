@@ -9,7 +9,7 @@ import com.gaeul.allin.json.JSONObject;
 
 /** Read-only account-specific live model catalog. Unknown capabilities are omitted. */
 public final class TraeModels {
-    private static final String[] FUNCTIONS={"chat_v3","solo_work_lite","solo_agent","solo_agent_lite","solo_coder"};
+    private static final String[] FUNCTIONS={"chat_v3","solo_work_lite","solo_agent","solo_agent_lite","solo_coder","builder_v3","builder"};
     private static final int LIMIT=512;
     private static final String MAX_SUFFIX="-max";
     private TraeModels() {}
@@ -24,26 +24,25 @@ public final class TraeModels {
     private static boolean unauthorized(Exception e) { return e instanceof TraeAuth.Failure && "http_401".equals(((TraeAuth.Failure)e).code); }
     private static JSONArray groups(JSONObject r) { JSONArray a=r.optJSONArray("function_configs"); JSONObject data=r.optJSONObject("data"); return a!=null?a:data==null?null:data.optJSONArray("function_configs"); }
     public static JSONObject sync(JSONObject account, NetworkPolicy.Snapshot network, RequestContext request) throws Exception {
-        JSONObject lists=null; Exception last=null;
+        Exception last=null;
         try {
             JSONObject body=new JSONObject().put("functions",new JSONArray(FUNCTIONS)).put("agent_type","").put("current_config_info",new JSONObject().put("config_name","").put("is_custom_model",false)).put("mode_type",0).put("access_type",0).put("ab_force_vids","").put("ab_autotest_advanced_mode",0).put("show_custom_model",true);
             JSONObject response=TraeAuth.modelRequest(account,"/api/ide/v1/batch_get_detail_param",body,network,request); check(response);
-            if(groups(response)!=null) { JSONArray gs=groups(response); for(int i=0;i<Math.min(gs.length(),LIMIT);i++){JSONObject g=gs.optJSONObject(i);if(g!=null&&allowed(g.optString("function"))&&g.optJSONArray("config_info_list")!=null){lists=response;break;}} }
+            JSONObject parsed=parse(response,System.currentTimeMillis());
+            if(parsed.getJSONArray("models").length()>0)return parsed;
         } catch(Exception e) { if(unauthorized(e))throw e; if(request!=null)request.check(); last=e; }
-        if(lists==null) {
-            JSONArray all=new JSONArray(); int success=0;
-            for(String fn:FUNCTIONS) try {
-                JSONObject b=new JSONObject().put("function",fn).put("config_names",JSONObject.NULL).put("need_prompt",false).put("current_config_info",JSONObject.NULL).put("poly_prompt",true).put("mode_type",JSONObject.NULL).put("agent_type",JSONObject.NULL);
-                JSONObject r=TraeAuth.modelRequest(account,"/api/ide/v1/get_detail_param",b,network,request); check(r);
-                JSONArray a=r.optJSONArray("config_info_list"); JSONObject data=r.optJSONObject("data"); if(a==null&&data!=null)a=data.optJSONArray("config_info_list");
-                if(a!=null) { success++; all.put(new JSONObject().put("function",fn).put("config_info_list",a)); }
-            } catch(Exception e) { if(unauthorized(e))throw e; if(request!=null)request.check(); last=e; }
-            if(success==0) { if(last!=null)throw last; throw new TraeAuth.Failure("invalid_response"); }
-            lists=new JSONObject().put("function_configs",all);
-        }
-        return parse(lists, System.currentTimeMillis());
+        JSONArray all=new JSONArray();
+        for(String fn:FUNCTIONS) try {
+            JSONObject b=new JSONObject().put("function",fn).put("config_names",JSONObject.NULL).put("need_prompt",false).put("current_config_info",JSONObject.NULL).put("poly_prompt",true).put("mode_type",JSONObject.NULL).put("agent_type",JSONObject.NULL);
+            JSONObject r=TraeAuth.modelRequest(account,"/api/ide/v1/get_detail_param",b,network,request); check(r);
+            JSONArray a=r.optJSONArray("config_info_list"); JSONObject data=r.optJSONObject("data"); if(a==null&&data!=null)a=data.optJSONArray("config_info_list");
+            if(a!=null)all.put(new JSONObject().put("function",fn).put("config_info_list",a));
+        } catch(Exception e) { if(unauthorized(e))throw e; if(request!=null)request.check(); last=e; }
+        if(all.length()==0) { if(last!=null)throw last; throw new TraeAuth.Failure("invalid_response"); }
+        JSONObject parsed=parse(new JSONObject().put("function_configs",all),System.currentTimeMillis());
+        if(parsed.getJSONArray("models").length()==0)throw new TraeAuth.Failure("empty_catalog");
+        return parsed;
     }
-    private static boolean allowed(String f) { for(String s:FUNCTIONS)if(s.equals(f))return true; return false; }
     private static boolean valid(JSONObject m) { String id=m.optString("config_name"); JSONObject d=m.optJSONObject("display_config"); return !id.isEmpty()&&!id.toLowerCase(java.util.Locale.ROOT).startsWith("custom_model") && (m.optString("usage").isEmpty()||"chat_completion".equals(m.optString("usage"))) && !Boolean.FALSE.equals(m.opt("config_switch")) && !Boolean.TRUE.equals(m.opt("is_custom_model")) && !(d!=null&&Boolean.TRUE.equals(d.opt("is_custom_model"))) && !Boolean.TRUE.equals(m.opt("is_invisible_to_user")); }
     private static JSONObject detail(JSONObject m,String suffix) { JSONArray a=m.optJSONArray("model_detail_list"); if(a!=null)for(int i=0;i<Math.min(a.length(),LIMIT);i++){JSONObject d=a.optJSONObject(i);if(d!=null&&d.optString("model_name").endsWith(suffix))return d;}return null; }
     private static JSONObject metadata(JSONObject m,String fn,JSONObject d,long catalogObservedAt) throws Exception {

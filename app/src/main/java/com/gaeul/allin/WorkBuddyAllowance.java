@@ -12,9 +12,52 @@ final class WorkBuddyAllowance {
     static final String SUMMARY="/billing/meter/get-user-resource-summary";
     static final String ENTERPRISE="/billing/meter/get-enterprise-user-usage";
     static final String ACCOUNTS="/v2/plugin/accounts";
+    /** WorkBuddy APISIX 边缘对超过 2 MiB 且 token 失效的请求会直接 TCP reset（对齐 0.2.54 EDGE_READS）。 */
+    static final int EDGE_READS_BYTES = 2 * 1024 * 1024;
+
+    /**
+     * 对齐 opencode-workbuddy-auth 0.2.54 {@code unanswered()}：大请求遭遇连接重置时，
+     * 探测只读额度接口确认是否为 401 {@code invalid_token}；任何非 401 或网络异常均返回 false。
+     */
+    static boolean probeEdgeInvalidToken(String provider, JSONObject a, WorkBuddyLogin.ConnectionFactory factory) {
+        if (a == null || !eligible(a) || factory == null) return false;
+        String key = a.optString("access", a.optString("token", ""));
+        if (key.isEmpty()) return false;
+        HttpURLConnection c = null;
+        try {
+            String url = WorkBuddyAuth.origin(provider) + SUMMARY;
+            Map<String, String> headers = WorkBuddyPolicy.catalogHeaders(provider, WorkBuddyAuth.origin(provider) + "/v3/config", key, a);
+            if (headers.isEmpty()) return false;
+            c = factory.open(url);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(15000);
+            for (Map.Entry<String, String> h : headers.entrySet()) c.setRequestProperty(h.getKey(), h.getValue());
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setDoOutput(true);
+            c.setFixedLengthStreamingMode(2);
+            try (OutputStream out = c.getOutputStream()) { out.write(new byte[]{'{', '}'}); }
+            int status = c.getResponseCode();
+            if (status != 401) return false;
+            String challenge = c.getHeaderField("WWW-Authenticate");
+            return challenge != null && challenge.toLowerCase(java.util.Locale.ROOT).contains("invalid_token");
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
     static final class Failure extends IOException {
         final String kind; final boolean invalidToken;
-        Failure(String kind, boolean invalidToken) { super("WorkBuddy allowance "+kind); this.kind=kind; this.invalidToken=invalidToken; }
+        final FailureLayers.Kind failureKind;
+        Failure(String kind, boolean invalidToken) { this(kind, invalidToken, FailureLayers.Kind.OTHER); }
+        Failure(String kind, boolean invalidToken, FailureLayers.Kind failureKind) {
+            super("WorkBuddy allowance "+kind);
+            this.kind=kind;
+            this.invalidToken=invalidToken;
+            this.failureKind=failureKind;
+        }
     }
     private WorkBuddyAllowance() {}
     static boolean eligible(JSONObject a) {
@@ -118,7 +161,7 @@ final class WorkBuddyAllowance {
             if(status<200 || status>=300) {
                 String challenge=c.getHeaderField("WWW-Authenticate");
                 boolean invalidToken=status==401 && challenge!=null && challenge.toLowerCase(java.util.Locale.ROOT).contains("invalid_token");
-                throw new Failure(invalidToken?"sign_in_required":"unavailable",invalidToken);
+                throw new Failure(invalidToken?"sign_in_required":"unavailable",invalidToken,FailureLayers.http(status));
             }
             ByteArrayOutputStream bytes=new ByteArrayOutputStream(); long deadline=System.nanoTime()+5000000000L;
             try(InputStream in=c.getInputStream()) {

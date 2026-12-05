@@ -1935,9 +1935,33 @@ public final class GatewayReleaseHardeningOfflineTest {
         return (String) staticCall("refreshFenceDigest", new Class<?>[]{String.class, String.class}, provider, value);
     }
     static File fenceFile(File configFile) { return new File(configFile.getAbsoluteFile().getParentFile(), "refresh-uncertain.fence"); }
+    static File fenceFile(File configFile, String provider) { return new File(configFile.getAbsoluteFile().getParentFile(), "refresh-uncertain." + provider + ".fence"); }
     static String fenceText(File configFile) throws Exception {
-        File fence = fenceFile(configFile);
-        return fence.isFile() ? read(fence) : "";
+        File dir = configFile.getAbsoluteFile().getParentFile();
+        StringBuilder all = new StringBuilder();
+        File legacy = fenceFile(configFile);
+        if (legacy.isFile()) {
+            String t = read(legacy);
+            if (!t.isEmpty()) {
+                all.append(t);
+                if (!t.endsWith("\n")) all.append('\n');
+            }
+        }
+        File[] files = dir == null ? null : dir.listFiles();
+        if (files != null) {
+            java.util.Arrays.sort(files, java.util.Comparator.comparing(File::getName));
+            for (File f : files) {
+                String n = f.getName();
+                if (f.isFile() && n.startsWith("refresh-uncertain.") && n.endsWith(".fence") && !n.equals("refresh-uncertain.fence")) {
+                    String t = read(f);
+                    if (!t.isEmpty()) {
+                        all.append(t);
+                        if (!t.endsWith("\n")) all.append('\n');
+                    }
+                }
+            }
+        }
+        return all.toString();
     }
     static boolean fenced(File configFile, String provider, String value) throws Exception {
         String digest = fenceDigest(provider, value);
@@ -2294,7 +2318,7 @@ public final class GatewayReleaseHardeningOfflineTest {
         File dir = tempDir("hardening-fence-unwritable-");
         File durable = new File(dir, "config.json");
         write(durable, clineDurable());
-        File blocked = new File(dir, "refresh-uncertain.fence");
+        File blocked = new File(dir, "refresh-uncertain.cline.fence");
         check(blocked.mkdir(), "the fixture needs a directory where the fence belongs");
         GatewayServer server = fixture(new JSONObject(clineDurable()), durable);
         final int[] exchanges = {0};
@@ -3291,7 +3315,7 @@ public final class GatewayReleaseHardeningOfflineTest {
         File fenceDir = tempDir("hardening-ag-spent-memory-");
         File fenceLive = new File(fenceDir, "config.json");
         check(fenceLive.mkdir(), "the fixture needs an unwritable live target");
-        File blockedFence = new File(fenceDir, "refresh-uncertain.fence");
+        File blockedFence = new File(fenceDir, "refresh-uncertain.antigravity.fence");
         check(blockedFence.mkdir(), "the fixture needs an unwritable fence path");
         GatewayServer memoryOnly = fixture(new JSONObject(antigravityDurable()), fenceLive);
         final int[] memoryExchanges = {0};
@@ -3307,7 +3331,7 @@ public final class GatewayReleaseHardeningOfflineTest {
             check(expected.getMessage().contains("新凭据只保留在本进程内存中"),
                     "the record still says where the new value is: " + expected.getMessage());
         }
-        check(!fenceFile(fenceLive).isFile(), "the fence really could not be written");
+        check(!fenceFile(fenceLive, "antigravity").isFile(), "the fence really could not be written");
         check((Boolean) invoke(memoryOnly, "refreshValueRecordedAsSpent",
                         new Class<?>[]{String.class, String.class}, "antigravity", "ag-refresh"),
                 "a spent value stays known in this process even when the fence cannot be written");

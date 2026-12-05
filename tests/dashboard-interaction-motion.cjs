@@ -41,7 +41,8 @@ async function checks() {
     await switchTab('providers', dockB);
     const dockIncoming = b.getAnimations()[0];
     check(b.classList.contains('active') && window.scrollY === 0, 'dock navigation or incoming scroll');
-    check(dockIncoming?.effect.getTiming().duration === 240 && !a.getAnimations().length && !a.hasAttribute('data-tab-departing'), 'dock animated the outgoing page');
+    check(dockIncoming?.effect.getTiming().duration === 180 && dockIncoming.effect.getKeyframes().every(frame => !frame.transform)
+      && !a.getAnimations().length && !a.hasAttribute('data-tab-departing'), 'dock used a fixed 180ms fade without animating the outgoing page');
     await switchTab('overview', dockA);
     check(window.scrollY === 205 && !b.getAnimations().length && dockIncoming.playState === 'idle', 'dock retarget did not restore scroll or cancel the old animation');
     const settled = tabMotion.settling();

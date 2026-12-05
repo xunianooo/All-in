@@ -182,6 +182,7 @@ public class GatewayServer extends NanoHTTPD {
         List<java.util.concurrent.ScheduledFuture<?>> futures=Collections.emptyList();
         synchronized(this) {
             stopping=true;
+            if (tokenMaintenance != null) tokenMaintenance.close();
             closeOAuthListeners();
             if(workBuddyCatalogWorker!=null)workBuddyCatalogWorker.shutdownNow();
             if(workBuddyFlows!=null)workBuddyFlows.clear();
@@ -446,6 +447,7 @@ public class GatewayServer extends NanoHTTPD {
                         JSONObject next=ensureRaccoonToken(accountId,activeToken,0); String nextToken=storedAccess(next);
                         if(!nextToken.isEmpty() && !nextToken.equals(activeToken)) {
                             refreshed=true; activeToken=nextToken; response=sendRaccoonAccountRequest(method,path,desktop,activeToken);
+                            CheckinEvidence.reply(response.status,response.json==null?"":response.json.optString("code",""));
                         }
                     } catch(Exception ignored) { }
                 }
@@ -463,6 +465,13 @@ public class GatewayServer extends NanoHTTPD {
             connection.setRequestMethod(method); connection.setRequestProperty("Authorization","Bearer "+token);
             connection.setRequestProperty("Accept","application/json"); connection.setRequestProperty("Accept-Encoding","identity");
             connection.setRequestProperty("User-Agent",desktop ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XiaoHuanXiong/1.0" : "Mozilla/5.0");
+            if (desktop) {
+                connection.setRequestProperty("X-Client-Platform", "desktop-windows");
+                connection.setRequestProperty("X-Client-Version", "v1.0.0");
+                if ("/api/web/office/v3/setting_info".equals(path)) {
+                    connection.setRequestProperty("X-Raccoon-Language", "zh");
+                }
+            }
             return readRaccoonHttpResponse(connection,RACCOON_MAX_RESPONSE_BYTES);
         } finally { connection.disconnect(); }
     }
@@ -748,6 +757,9 @@ public class GatewayServer extends NanoHTTPD {
           catch(Exception e) { return errorResponse(502,"账号请求失败"); }
     }
 
+    /** 测试缝隙：默认 2 MiB，与 WorkBuddyAllowance.EDGE_READS_BYTES 一致。 */
+    static volatile int workBuddyEdgeProbeMinBytes = WorkBuddyAllowance.EDGE_READS_BYTES;
+
     private volatile WorkBuddyRefusalPolicy.Cache workBuddyRefusalCache;
     private synchronized WorkBuddyRefusalPolicy.Cache workBuddyRefusalCache() {
         if (workBuddyRefusalCache == null) workBuddyRefusalCache = new WorkBuddyRefusalPolicy.Cache();
@@ -792,6 +804,51 @@ public class GatewayServer extends NanoHTTPD {
     private synchronized SessionAffinity affinity() { if(affinity==null) affinity=new SessionAffinity(); return affinity; }
     private volatile ConversationHistory historyAffinity;
     private synchronized ConversationHistory historyAffinity() {if(historyAffinity==null)historyAffinity=new ConversationHistory();return historyAffinity;}
+    private CopilotOpaqueStore copilotOpaqueStore;
+    private synchronized CopilotOpaqueStore copilotOpaque() {
+        if (copilotOpaqueStore == null) {
+            File storeFile = (configFile != null && configFile.getParentFile() != null)
+                    ? new File(configFile.getParentFile(), "copilot-opaque.json") : null;
+            copilotOpaqueStore = new CopilotOpaqueStore(storeFile);
+        }
+        return copilotOpaqueStore;
+    }
+    private static String copilotAccountScope(RouteTarget target) {
+        RequestContext request = REQUEST_CONTEXT.get();
+        if (target == null || request == null || request.copilotConversationScope.isEmpty()) return "";
+        if (target.account == null && (target.apiKey == null || target.apiKey.trim().isEmpty())) return "";
+        return request.copilotConversationScope + ":"
+                + CredentialIdentity.credential(target.providerId, target.baseUrl, null, target.account, target.apiKey);
+    }
+
+    private PrivacyKeyStore copilotScopeKeyStore;
+    private synchronized PrivacyKeyStore copilotScopeKeyStore() {
+        if (copilotScopeKeyStore == null) {
+            copilotScopeKeyStore = new PrivacyKeyStore(configFile.getAbsoluteFile().getParentFile());
+        }
+        return copilotScopeKeyStore;
+    }
+
+    private String copilotConversationScope(IHTTPSession session, String presented, String conversation) {
+        if (conversation.isEmpty() || presented.isEmpty() || !constantTimeEquals(configuredAuthKey(), presented)
+                || configFile == null || configFile.getAbsoluteFile().getParentFile() == null) return "";
+        byte[] key = null;
+        try {
+            key = copilotScopeKeyStore().key();
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+            byte[] scope = new JSONArray().put("allin-copilot-conversation-v1").put(presented)
+                    .put(session.getRemoteIpAddress()).put(conversation).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] digest = mac.doFinal(scope);
+            StringBuilder out = new StringBuilder(64);
+            for (byte b : digest) out.append(Character.forDigit((b & 255) >>> 4, 16)).append(Character.forDigit(b & 15, 16));
+            return out.toString();
+        } catch (Exception unavailable) {
+            return "";
+        } finally {
+            if (key != null) java.util.Arrays.fill(key, (byte) 0);
+        }
+    }
     private volatile long affinityEpoch;
 
     private AccountGenerations accountGenerations;
@@ -815,6 +872,7 @@ public class GatewayServer extends NanoHTTPD {
         if (catPawRelogin != null) catPawRelogin.observeConfig(next);
         configJson = next;
         configRevision = (configRevision == null ? java.math.BigInteger.ZERO : configRevision).add(java.math.BigInteger.ONE);
+        signalTokenMaintenance();
     }
     private synchronized String configRevision() {
         if (configRevisionEpoch == null) configRevisionEpoch = java.util.UUID.randomUUID().toString();
@@ -911,6 +969,8 @@ public class GatewayServer extends NanoHTTPD {
         if ("cline".equals(provider)) return "Cline";
         if ("github-copilot".equals(provider)) return "GitHub Copilot";
         if ("antigravity".equals(provider)) return "Antigravity";
+        if ("workbuddy".equals(provider)) return "WorkBuddy";
+        if ("workbuddy-ai".equals(provider)) return "WorkBuddy AI";
         if (RaccoonRefreshService.PROVIDER.equals(provider)) return "小浣熊";
         if ("qoder_cn".equals(provider)) return "Qoder";
         return provider == null ? "账号" : provider;
@@ -994,8 +1054,16 @@ public class GatewayServer extends NanoHTTPD {
      * the value is still current and reusing it is not a replay.
      */
     private static final String REFRESH_FENCE_FILE = "refresh-uncertain.fence";
-    /** Hard limit: no entry is ever evicted, so this is a fail-closed capacity, not a cache. */
+    private static final String REFRESH_FENCE_PREFIX = "refresh-uncertain.";
+    private static final String REFRESH_FENCE_ARCHIVE_INFIX = ".archive.";
+    private static final String REFRESH_FENCE_SUFFIX = ".fence";
+    /** Hard limit per active fence segment: no entry is ever evicted; spent entries rotate to immutable archive segments. */
     private static final int REFRESH_FENCE_LIMIT = 4096;
+    private static final int REFRESH_FENCE_MAX_SEGMENTS = 16;
+    private static final int REFRESH_FENCE_TOTAL_LIMIT = REFRESH_FENCE_LIMIT * REFRESH_FENCE_MAX_SEGMENTS;
+    /** 提前续期高水位预算闸门（90%）：活跃分片或总容量达到 90% 时暂停非紧急提前续期，将尾部槽位保留给到期/401 必选刷新。 */
+    private static final int REFRESH_FENCE_AHEAD_BUDGET = (REFRESH_FENCE_LIMIT * 9) / 10;
+    private static final int REFRESH_FENCE_TOTAL_AHEAD_BUDGET = (REFRESH_FENCE_TOTAL_LIMIT * 9) / 10;
     /** Sized for the limit above with room to spare; a larger file is treated as damaged. */
     private static final int REFRESH_FENCE_MAX_BYTES = 512 * 1024;
     /** The fence file was replaced, and its directory was fsynced. */
@@ -1013,20 +1081,71 @@ public class GatewayServer extends NanoHTTPD {
     private static volatile Runnable refreshFenceSyncHookForTests;
     static void setRefreshFenceSyncHookForTests(Runnable hook) { refreshFenceSyncHookForTests = hook; }
 
-    /** Digest to provider label, in write order. Presence alone means "must not be sent". */
-    private java.util.LinkedHashMap<String, String> refreshFence;
-    private boolean refreshFenceLoaded;
-    /** The file exists but cannot be read as a fence: nothing about it can be proven. */
-    private boolean refreshFenceCorrupt;
-    private synchronized java.util.LinkedHashMap<String, String> refreshFenceRecords() {
-        if (refreshFence == null) refreshFence = new java.util.LinkedHashMap<String, String>();
-        return refreshFence;
+    /** Identity of one write-ahead reservation; only this attempt may release itself if proven unsent. */
+    private static final class FenceReservation {
+        final String provider, digest;
+        final long attemptId;
+        FenceReservation(String provider, String digest, long attemptId) {
+            this.provider = provider;
+            this.digest = digest;
+            this.attemptId = attemptId;
+        }
     }
-    private File refreshFenceFile() {
+
+    /** Isolated per-provider fence state: own active segment + immutable archive segments + read-only legacy rows. */
+    private static final class ProviderFenceState {
+        final java.util.LinkedHashMap<String, String> own = new java.util.LinkedHashMap<String, String>();
+        final java.util.LinkedHashMap<String, String> archived = new java.util.LinkedHashMap<String, String>();
+        final java.util.LinkedHashMap<String, String> legacy = new java.util.LinkedHashMap<String, String>();
+        final java.util.Map<String, Long> activeReservations = new java.util.HashMap<String, Long>();
+        int archiveSegmentCount;
+        int maxArchiveIndex;
+        boolean loaded;
+        boolean corrupt;
+    }
+
+    /** Per-provider fence compartments (lazily allocated for Unsafe test fixtures). */
+    private java.util.Map<String, ProviderFenceState> refreshFenceCompartments;
+    /** Legacy 1-field bare digests (no provider label) loaded read-only from refresh-uncertain.fence. */
+    private java.util.LinkedHashMap<String, String> legacyUntaggedFences;
+    private boolean legacyRefreshFenceLoaded;
+    private boolean legacyRefreshFenceCorrupt;
+    private long refreshFenceAttemptSeq;
+
+    private synchronized java.util.Map<String, ProviderFenceState> refreshFenceCompartments() {
+        if (refreshFenceCompartments == null) refreshFenceCompartments = new java.util.LinkedHashMap<String, ProviderFenceState>();
+        return refreshFenceCompartments;
+    }
+    private synchronized java.util.LinkedHashMap<String, String> legacyUntaggedFences() {
+        if (legacyUntaggedFences == null) legacyUntaggedFences = new java.util.LinkedHashMap<String, String>();
+        return legacyUntaggedFences;
+    }
+    private static String refreshFenceBucket(String provider) {
+        String p = provider == null ? "" : provider.trim();
+        return p.matches("[a-zA-Z0-9_-]{1,64}") ? p : "other";
+    }
+    private synchronized ProviderFenceState providerFenceState(String provider) {
+        String bucket = refreshFenceBucket(provider);
+        java.util.Map<String, ProviderFenceState> map = refreshFenceCompartments();
+        ProviderFenceState state = map.get(bucket);
+        if (state == null) {
+            state = new ProviderFenceState();
+            map.put(bucket, state);
+        }
+        return state;
+    }
+    private File refreshFenceDir() {
         File config = configFile;
         if (config == null) return null;
-        File parent = config.getAbsoluteFile().getParentFile();
+        return config.getAbsoluteFile().getParentFile();
+    }
+    private File refreshFenceFile() {
+        File parent = refreshFenceDir();
         return parent == null ? null : new File(parent, REFRESH_FENCE_FILE);
+    }
+    private File refreshFenceFile(String provider) {
+        File parent = refreshFenceDir();
+        return parent == null ? null : new File(parent, REFRESH_FENCE_PREFIX + refreshFenceBucket(provider) + REFRESH_FENCE_SUFFIX);
     }
     /**
      * The material a refresh actually puts on the wire. Raccoon trims the stored value and strips a
@@ -1069,68 +1188,214 @@ public class GatewayServer extends NanoHTTPD {
             return new String(text);
         } catch (Exception unavailable) { return null; }
     }
+    private static byte[] readBoundedFenceFile(File file) throws IOException {
+        if (file.length() > REFRESH_FENCE_MAX_BYTES) throw new IOException("fence file exceeds max size");
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.io.InputStream in = new java.io.FileInputStream(file)) {
+            byte[] buffer = new byte[8192];
+            int count, total = 0;
+            while ((count = in.read(buffer)) != -1) {
+                total += count;
+                // Never keep a prefix: a partial fence would look complete and could be rewritten.
+                if (total > REFRESH_FENCE_MAX_BYTES) throw new IOException("fence file exceeds max size");
+                bytes.write(buffer, 0, count);
+            }
+        }
+        return bytes.toByteArray();
+    }
     /**
-     * Read the fence once per gateway generation. The file is never parsed from a truncated or
-     * partially understood view: an over-long or malformed file is flagged as damaged and nothing
-     * may be written over it afterwards, because a rewritten file would silently drop the records
-     * that were not understood - exactly the records that must keep blocking.
+     * Read the legacy shared fence once per gateway generation as a read-only baseline.
+     * Existing entries are partitioned by provider without deleting or rewriting the legacy file.
+     * Bare 1-field digests (no provider) stay in legacyUntaggedFences and apply to every provider.
      */
-    private synchronized void loadRefreshFence() {
-        if (refreshFenceLoaded) return;
-        refreshFenceLoaded = true;
+    private synchronized void loadLegacyRefreshFence() {
+        if (legacyRefreshFenceLoaded) return;
+        legacyRefreshFenceLoaded = true;
         File file = refreshFenceFile();
         if (file == null || !file.isFile()) return;
         byte[] raw;
-        try {
-            if (file.length() > REFRESH_FENCE_MAX_BYTES) { refreshFenceCorrupt = true; return; }
-            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
-            try (java.io.InputStream in = new java.io.FileInputStream(file)) {
-                byte[] buffer = new byte[8192];
-                int count, total = 0;
-                while ((count = in.read(buffer)) != -1) {
-                    total += count;
-                    // Never keep a prefix: a partial fence would look complete and could be rewritten.
-                    if (total > REFRESH_FENCE_MAX_BYTES) { refreshFenceCorrupt = true; return; }
-                    bytes.write(buffer, 0, count);
+        try { raw = readBoundedFenceFile(file); }
+        catch (Exception unreadable) { legacyRefreshFenceCorrupt = true; return; }
+        java.util.LinkedHashMap<String, String> untagged = new java.util.LinkedHashMap<String, String>();
+        java.util.Map<String, java.util.LinkedHashMap<String, String>> byProvider = new java.util.LinkedHashMap<String, java.util.LinkedHashMap<String, String>>();
+        for (String line : new String(raw, java.nio.charset.StandardCharsets.US_ASCII).split("\n")) {
+            if (line.trim().isEmpty()) continue;
+            String[] parts = line.trim().split(" ");
+            if (parts.length == 1 && parts[0].matches("[0-9a-f]{64}")) {
+                if (!untagged.containsKey(parts[0])) untagged.put(parts[0], "");
+            } else if (parts.length == 2 && parts[1].matches("[0-9a-f]{64}")) {
+                String bucket = refreshFenceBucket(parts[0]);
+                java.util.LinkedHashMap<String, String> map = byProvider.get(bucket);
+                if (map == null) { map = new java.util.LinkedHashMap<String, String>(); byProvider.put(bucket, map); }
+                if (!map.containsKey(parts[1])) map.put(parts[1], FENCE_UNKNOWN + " " + parts[0]);
+            } else if (parts.length == 3 && parts[2].matches("[0-9a-f]{64}")
+                    && (FENCE_UNKNOWN.equals(parts[0]) || FENCE_SPENT.equals(parts[0]))) {
+                String bucket = refreshFenceBucket(parts[1]);
+                java.util.LinkedHashMap<String, String> map = byProvider.get(bucket);
+                if (map == null) { map = new java.util.LinkedHashMap<String, String>(); byProvider.put(bucket, map); }
+                String label = parts[0] + " " + parts[1];
+                String existing = map.get(parts[2]);
+                if (existing == null || (FENCE_SPENT.equals(parts[0]) && !FENCE_SPENT.equals(refreshFenceTag(existing)))) {
+                    map.put(parts[2], label);
                 }
+            } else {
+                legacyRefreshFenceCorrupt = true;
+                return;
             }
-            raw = bytes.toByteArray();
-        } catch (Exception unreadable) { refreshFenceCorrupt = true; return; }
-        java.util.LinkedHashMap<String, String> parsed = new java.util.LinkedHashMap<String, String>();
+        }
+        legacyUntaggedFences().clear();
+        legacyUntaggedFences().putAll(untagged);
+        for (java.util.Map.Entry<String, java.util.LinkedHashMap<String, String>> entry : byProvider.entrySet()) {
+            ProviderFenceState state = providerFenceState(entry.getKey());
+            state.legacy.clear();
+            state.legacy.putAll(entry.getValue());
+        }
+    }
+    private static String parseProviderBucketFromFenceName(String name) {
+        if (name == null || !name.startsWith(REFRESH_FENCE_PREFIX) || !name.endsWith(REFRESH_FENCE_SUFFIX)) return null;
+        if (name.length() <= REFRESH_FENCE_PREFIX.length() + REFRESH_FENCE_SUFFIX.length()) return null;
+        String mid = name.substring(REFRESH_FENCE_PREFIX.length(), name.length() - REFRESH_FENCE_SUFFIX.length());
+        int arch = mid.indexOf(REFRESH_FENCE_ARCHIVE_INFIX);
+        if (arch > 0) {
+            String bucket = mid.substring(0, arch);
+            String seq = mid.substring(arch + REFRESH_FENCE_ARCHIVE_INFIX.length());
+            return seq.matches("[0-9]{4}") ? bucket : null;
+        }
+        return mid;
+    }
+    private static int parseFenceFileInto(File file, String provider, java.util.LinkedHashMap<String, String> target) throws IOException {
+        byte[] raw = readBoundedFenceFile(file);
+        int count = 0;
         for (String line : new String(raw, java.nio.charset.StandardCharsets.US_ASCII).split("\n")) {
             if (line.trim().isEmpty()) continue;
             String[] parts = line.trim().split(" ");
             String label, digest;
             if (parts.length == 1 && parts[0].matches("[0-9a-f]{64}")) {
-                // Written by the release that recorded unknowns only, with no provider label.
-                label = ""; digest = parts[0];
+                label = FENCE_UNKNOWN + " " + refreshFenceBucket(provider);
+                digest = parts[0];
             } else if (parts.length == 2 && parts[1].matches("[0-9a-f]{64}")) {
-                // Two fields: either a write-ahead reservation or a spent value of an earlier
-                // release, which did not tell them apart. Kept as unknown, never as spent, so it
-                // cannot lock an account whose provider still accepts the value.
-                label = FENCE_UNKNOWN + " " + parts[0]; digest = parts[1];
+                label = FENCE_UNKNOWN + " " + parts[0];
+                digest = parts[1];
             } else if (parts.length == 3 && parts[2].matches("[0-9a-f]{64}")
                     && (FENCE_UNKNOWN.equals(parts[0]) || FENCE_SPENT.equals(parts[0]))) {
-                // Written by the release that tracked unknown versus spent separately.
-                label = parts[0] + " " + parts[1]; digest = parts[2];
-            } else { refreshFenceCorrupt = true; return; }
-            if (parsed.containsKey(digest)) continue;
-            parsed.put(digest, label);
+                label = parts[0] + " " + parts[1];
+                digest = parts[2];
+            } else {
+                throw new IOException("malformed fence record");
+            }
+            count++;
+            String existing = target.get(digest);
+            if (existing == null || (FENCE_SPENT.equals(refreshFenceTag(label)) && !FENCE_SPENT.equals(refreshFenceTag(existing)))) {
+                target.put(digest, label);
+            }
         }
-        java.util.LinkedHashMap<String, String> records = refreshFenceRecords();
-        records.clear();
-        records.putAll(parsed);
+        return count;
+    }
+    /** Load a single provider's isolated compartment fence file + immutable archives once per gateway generation. */
+    private synchronized void loadProviderRefreshFence(String provider) {
+        loadLegacyRefreshFence();
+        ProviderFenceState state = providerFenceState(provider);
+        if (state.loaded) return;
+        state.loaded = true;
+        String bucket = refreshFenceBucket(provider);
+        File dir = refreshFenceDir();
+        if (dir != null && dir.isDirectory()) {
+            File[] files = dir.listFiles();
+            if (files == null) { state.corrupt = true; return; }
+            String archPrefix = REFRESH_FENCE_PREFIX + bucket + REFRESH_FENCE_ARCHIVE_INFIX;
+            java.util.List<File> archives = new java.util.ArrayList<File>();
+            for (File f : files) {
+                String name = f.getName();
+                if (name.startsWith(archPrefix) && name.endsWith(REFRESH_FENCE_SUFFIX)) {
+                    String seq = name.substring(archPrefix.length(), name.length() - REFRESH_FENCE_SUFFIX.length());
+                    if (!seq.matches("[0-9]{4}") || Integer.parseInt(seq) <= 0) { state.corrupt = true; return; }
+                    archives.add(f);
+                }
+            }
+            java.util.Collections.sort(archives, java.util.Comparator.comparing(File::getName));
+            java.util.LinkedHashMap<String, String> parsedArchives = new java.util.LinkedHashMap<String, String>();
+            int maxIdx = 0;
+            for (File af : archives) {
+                String name = af.getName();
+                int idx = Integer.parseInt(name.substring(archPrefix.length(), name.length() - REFRESH_FENCE_SUFFIX.length()));
+                if (idx > maxIdx) maxIdx = idx;
+                try { parseFenceFileInto(af, provider, parsedArchives); }
+                catch (Exception unreadable) { state.corrupt = true; return; }
+            }
+            state.archived.putAll(parsedArchives);
+            state.archiveSegmentCount = archives.size();
+            state.maxArchiveIndex = maxIdx;
+        }
+        File file = refreshFenceFile(provider);
+        if (file == null || !file.isFile()) return;
+        java.util.LinkedHashMap<String, String> parsed = new java.util.LinkedHashMap<String, String>();
+        try { parseFenceFileInto(file, provider, parsed); }
+        catch (Exception unreadable) { state.corrupt = true; return; }
+        // Preserve any in-memory spent record that could not be written earlier.
+        for (java.util.Map.Entry<String, String> entry : parsed.entrySet()) {
+            String mem = state.own.get(entry.getKey());
+            if (mem == null || (FENCE_SPENT.equals(refreshFenceTag(entry.getValue())) && !FENCE_SPENT.equals(refreshFenceTag(mem)))) {
+                state.own.put(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+    /** Scan disk compartments so global inspection (export/diagnostics) sees every provider fence. */
+    private synchronized void loadAllDiscoveredRefreshFences() {
+        loadLegacyRefreshFence();
+        File dir = refreshFenceDir();
+        if (dir == null || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            String bucket = parseProviderBucketFromFenceName(f.getName());
+            if (bucket != null) loadProviderRefreshFence(bucket);
+        }
+    }
+    private int unarchivedProviderFenceCount(ProviderFenceState state) {
+        if (state.legacy.isEmpty()) return state.own.size();
+        if (state.own.isEmpty()) return state.legacy.size();
+        int count = state.own.size();
+        for (String digest : state.legacy.keySet()) {
+            if (!state.own.containsKey(digest)) count++;
+        }
+        return count;
+    }
+    private int providerFenceCount(ProviderFenceState state) {
+        if (state.legacy.isEmpty() && state.archived.isEmpty()) return state.own.size();
+        java.util.HashSet<String> keys = new java.util.HashSet<String>(state.own.size() + state.archived.size() + state.legacy.size());
+        keys.addAll(state.own.keySet());
+        keys.addAll(state.archived.keySet());
+        keys.addAll(state.legacy.keySet());
+        return keys.size();
     }
     /**
-     * True when nothing about the fence can be proven (damaged or over-long). Refreshes then fail
-     * closed: an unreadable fence must never be read as "no value was ever sent".
+     * True when nothing about this provider's fence can be proven (its own compartment or the
+     * shared legacy baseline is damaged). Another provider's damaged compartment does not poison this one.
      */
+    private synchronized boolean refreshFenceDamaged(String provider) {
+        loadProviderRefreshFence(provider);
+        return legacyRefreshFenceCorrupt || providerFenceState(provider).corrupt;
+    }
+    /** 提前续期高水位预算闸门：未归档分片或总容量达 90%、或围栏异常时暂停非紧急提前续期，保留尾部额度给必选刷新。 */
+    private synchronized boolean workBuddyAheadBudgetAvailable(String provider) {
+        loadProviderRefreshFence(provider);
+        if (legacyRefreshFenceCorrupt) return false;
+        ProviderFenceState state = providerFenceState(provider);
+        return !state.corrupt
+                && unarchivedProviderFenceCount(state) < REFRESH_FENCE_AHEAD_BUDGET
+                && providerFenceCount(state) < REFRESH_FENCE_TOTAL_AHEAD_BUDGET;
+    }
+    /** True when the legacy fence or any provider compartment is damaged. */
     private synchronized boolean refreshFenceDamaged() {
-        loadRefreshFence();
-        return refreshFenceCorrupt;
+        loadAllDiscoveredRefreshFences();
+        if (legacyRefreshFenceCorrupt) return true;
+        for (ProviderFenceState state : refreshFenceCompartments().values()) {
+            if (state.corrupt) return true;
+        }
+        return false;
     }
     private synchronized void requireRefreshFenceUsable(String provider) throws IOException {
-        if (!refreshFenceDamaged()) return;
+        if (!refreshFenceDamaged(provider)) return;
         throw new RefreshFenceBlocked(refreshFenceUnavailable(provider,
                 "安全围栏文件损坏或超出容量上限，无法证明该凭据未被消费，且不会覆盖原文件"));
     }
@@ -1148,37 +1413,278 @@ public class GatewayServer extends NanoHTTPD {
         if (tag == null || tag.isEmpty()) return name;
         return tag + " " + name;
     }
-    /** True when this exact value is fenced and must not be exchanged. */
+    /** True when this exact value is fenced for this provider and must not be exchanged. */
     private synchronized boolean refreshFenceHit(String provider, String refresh) {
-        if (refreshFenceDamaged()) return true;
+        if (refreshFenceDamaged(provider)) return true;
         String digest = refreshFenceDigest(provider, refresh);
-        return digest != null && (refreshFenceRecords().containsKey(digest) || !AccountTransferProtection.tag(configJson,provider,refresh).isEmpty());
+        if (digest == null) return false;
+        ProviderFenceState state = providerFenceState(provider);
+        return state.own.containsKey(digest)
+                || state.archived.containsKey(digest)
+                || state.legacy.containsKey(digest)
+                || legacyUntaggedFences().containsKey(digest)
+                || !AccountTransferProtection.tag(configJson, provider, refresh).isEmpty();
     }
     /** True only when this value carries a record that says the provider already replaced it. */
     private synchronized boolean refreshValueRecordedAsSpent(String provider, String refresh) {
-        loadRefreshFence();
+        loadProviderRefreshFence(provider);
+        ProviderFenceState state = providerFenceState(provider);
         // A damaged fence proves nothing about any single value; blocking on it would recreate the
         // permanent lock this record exists to avoid (see refreshValueRotatesOnExchange).
-        if (refreshFenceCorrupt) return false;
+        if (legacyRefreshFenceCorrupt || state.corrupt) return false;
         String digest = refreshFenceDigest(provider, refresh);
         if (digest == null) return false;
-        String label = refreshFenceRecords().get(digest);
-        return (label != null && FENCE_SPENT.equals(refreshFenceTag(label))) || "spent".equals(AccountTransferProtection.tag(configJson,provider,refresh));
+        String ownLabel = state.own.get(digest);
+        String archLabel = state.archived.get(digest);
+        String legacyLabel = state.legacy.get(digest);
+        return (ownLabel != null && FENCE_SPENT.equals(refreshFenceTag(ownLabel)))
+                || (archLabel != null && FENCE_SPENT.equals(refreshFenceTag(archLabel)))
+                || (legacyLabel != null && FENCE_SPENT.equals(refreshFenceTag(legacyLabel)))
+                || "spent".equals(AccountTransferProtection.tag(configJson, provider, refresh));
     }
-    private int writeRefreshFence() throws IOException {
-        if (refreshFenceCorrupt) throw new IOException("refresh fence damaged; refusing to overwrite it");
-        File file = refreshFenceFile();
+    /** Combined digest->tag map across legacy baseline, immutable archives and all provider compartments for safe account export. */
+    private synchronized java.util.Map<String, String> allRefreshFenceRecordsForTransfer() {
+        loadAllDiscoveredRefreshFences();
+        java.util.LinkedHashMap<String, String> combined = new java.util.LinkedHashMap<String, String>();
+        for (String digest : legacyUntaggedFences().keySet()) combined.put(digest, "unknown");
+        for (ProviderFenceState state : refreshFenceCompartments().values()) {
+            for (java.util.Map.Entry<String, String> e : state.legacy.entrySet()) {
+                boolean spent = FENCE_SPENT.equals(refreshFenceTag(e.getValue()));
+                if (spent || !combined.containsKey(e.getKey())) combined.put(e.getKey(), spent ? "spent" : "unknown");
+            }
+            for (java.util.Map.Entry<String, String> e : state.archived.entrySet()) {
+                boolean spent = FENCE_SPENT.equals(refreshFenceTag(e.getValue()));
+                if (spent || !combined.containsKey(e.getKey())) combined.put(e.getKey(), spent ? "spent" : "unknown");
+            }
+            for (java.util.Map.Entry<String, String> e : state.own.entrySet()) {
+                boolean spent = FENCE_SPENT.equals(refreshFenceTag(e.getValue()));
+                if (spent || !combined.containsKey(e.getKey())) combined.put(e.getKey(), spent ? "spent" : "unknown");
+            }
+        }
+        return combined;
+    }
+    /** Synchronized live capture for whole-device v2 backup (prevents TOCTOU rotation miss & includes in-memory spent records). */
+    synchronized byte[] captureBackupProtection(byte[] configBytes) throws Exception {
+        if (refreshFenceDamaged()) throw new IOException("refresh fence damaged; refusing incomplete backup protection");
+        return BackupProtectionState.capture(refreshFenceDir(), configBytes, allRefreshFenceRecordsForTransfer(), miniMaxJournal());
+    }
+    /** Read-only fence visibility for /api/providers/diagnostics (counts & health only, never credentials or digests). */
+    private synchronized void attachRefreshFenceDiagnostics(JSONObject snapshot, JSONArray configProviders) {
+        if (snapshot == null) return;
+        loadAllDiscoveredRefreshFences();
+        java.util.Set<String> seenBuckets = new java.util.LinkedHashSet<String>();
+        JSONArray providers = snapshot.optJSONArray("providers");
+        for (int i = 0; providers != null && i < providers.length(); i++) {
+            JSONObject row = providers.optJSONObject(i);
+            if (row == null) continue;
+            String id = row.optString("provider", "");
+            if (id.isEmpty()) continue;
+            if ("minimax-code".equals(id)) {
+                row.put("fence", buildMiniMaxJournalDiagnostic());
+                continue;
+            }
+            loadProviderRefreshFence(id);
+            seenBuckets.add(refreshFenceBucket(id));
+            row.put("fence", buildProviderFenceDiagnostic(id));
+        }
+        for (String bucket : refreshFenceCompartments().keySet()) seenBuckets.add(bucket);
+        int totalEntries = legacyUntaggedFences().size();
+        JSONArray damagedProviders = new JSONArray();
+        for (String bucket : seenBuckets) {
+            ProviderFenceState state = providerFenceState(bucket);
+            totalEntries += providerFenceCount(state);
+            if (state.corrupt) damagedProviders.put(bucket);
+        }
+        File legacyFile = refreshFenceFile();
+        JSONObject summary = new JSONObject()
+                .put("isolatedByProvider", true)
+                .put("limitPerProvider", REFRESH_FENCE_TOTAL_LIMIT)
+                .put("segmentLimitPerProvider", REFRESH_FENCE_LIMIT)
+                .put("maxSegmentsPerProvider", REFRESH_FENCE_MAX_SEGMENTS)
+                .put("legacyFilePresent", legacyFile != null && legacyFile.exists())
+                .put("legacyDamaged", legacyRefreshFenceCorrupt)
+                .put("legacyUntaggedCount", legacyUntaggedFences().size())
+                .put("totalEntries", totalEntries)
+                .put("damagedProviders", damagedProviders)
+                .put("miniMaxJournal", buildMiniMaxJournalDiagnostic());
+        snapshot.put("refreshFence", summary);
+    }
+    private JSONObject buildMiniMaxJournalDiagnostic() {
+        try {
+            MiniMaxRefreshJournal.Stats stats = miniMaxJournal().stats();
+            boolean full = stats.full;
+            boolean nearActiveUnarchivable = stats.activeSpent == 0
+                    && stats.activeFences >= (MiniMaxRefreshJournal.SEGMENT_RECORDS * 4) / 5;
+            String status = full ? "full"
+                    : (stats.fences >= (stats.capacity * 4) / 5 || nearActiveUnarchivable ? "near_limit" : "ok");
+            return new JSONObject()
+                    .put("entries", stats.fences)
+                    .put("unknown", stats.pending)
+                    .put("spent", stats.spent)
+                    .put("limit", stats.capacity)
+                    .put("segmentLimit", MiniMaxRefreshJournal.SEGMENT_RECORDS)
+                    .put("segments", stats.segments)
+                    .put("activeEntries", stats.activeFences)
+                    .put("full", full)
+                    .put("damaged", false)
+                    .put("journalPresent", stats.journalPresent)
+                    .put("keyPresent", stats.keyPresent)
+                    .put("status", status);
+        } catch (IOException damaged) {
+            return new JSONObject()
+                    .put("entries", 0)
+                    .put("unknown", 0)
+                    .put("spent", 0)
+                    .put("limit", MiniMaxRefreshJournal.MAX_RECORDS)
+                    .put("segmentLimit", MiniMaxRefreshJournal.SEGMENT_RECORDS)
+                    .put("segments", 0)
+                    .put("activeEntries", 0)
+                    .put("full", false)
+                    .put("damaged", true)
+                    .put("status", "damaged");
+        }
+    }
+    private boolean miniMaxJournalAheadBudgetAvailable() {
+        try {
+            MiniMaxRefreshJournal.Stats stats = miniMaxJournal().stats();
+            if (stats.full) return false;
+            if (stats.fences >= (stats.capacity * 9) / 10) return false;
+            return stats.activeSpent > 0 || stats.activeFences < (MiniMaxRefreshJournal.SEGMENT_RECORDS * 9) / 10;
+        } catch (IOException damaged) {
+            return false;
+        }
+    }
+    private JSONObject buildProviderFenceDiagnostic(String provider) {
+        ProviderFenceState state = providerFenceState(provider);
+        int spent = 0, unknown = 0;
+        java.util.LinkedHashMap<String, String> merged = new java.util.LinkedHashMap<String, String>();
+        merged.putAll(state.legacy);
+        for (java.util.Map.Entry<String, String> e : state.archived.entrySet()) {
+            String prev = merged.get(e.getKey());
+            if (prev == null || FENCE_SPENT.equals(refreshFenceTag(e.getValue())) || !FENCE_SPENT.equals(refreshFenceTag(prev))) {
+                merged.put(e.getKey(), e.getValue());
+            }
+        }
+        for (java.util.Map.Entry<String, String> e : state.own.entrySet()) {
+            String prev = merged.get(e.getKey());
+            if (prev == null || FENCE_SPENT.equals(refreshFenceTag(e.getValue())) || !FENCE_SPENT.equals(refreshFenceTag(prev))) {
+                merged.put(e.getKey(), e.getValue());
+            }
+        }
+        for (String label : merged.values()) {
+            if (FENCE_SPENT.equals(refreshFenceTag(label))) spent++;
+            else unknown++;
+        }
+        int entries = merged.size();
+        int unarchived = unarchivedProviderFenceCount(state);
+        int ownSpent = 0;
+        for (String label : state.own.values()) {
+            if (FENCE_SPENT.equals(refreshFenceTag(label))) ownSpent++;
+        }
+        boolean canRotate = state.archiveSegmentCount < REFRESH_FENCE_MAX_SEGMENTS - 1
+                && state.maxArchiveIndex < 9999 && ownSpent > 0 && state.own.size() >= REFRESH_FENCE_LIMIT;
+        boolean damaged = state.corrupt || legacyRefreshFenceCorrupt;
+        boolean full = entries >= REFRESH_FENCE_TOTAL_LIMIT || (unarchived >= REFRESH_FENCE_LIMIT && !canRotate);
+        String status = damaged ? "damaged"
+                : full ? "full"
+                : (entries >= (REFRESH_FENCE_TOTAL_LIMIT * 4) / 5 || unarchived >= (REFRESH_FENCE_LIMIT * 4) / 5 ? "near_limit" : "ok");
+        int segments = (state.own.isEmpty() ? 0 : 1) + state.archiveSegmentCount;
+        return new JSONObject()
+                .put("entries", entries)
+                .put("unknown", unknown)
+                .put("spent", spent)
+                .put("limit", REFRESH_FENCE_TOTAL_LIMIT)
+                .put("segmentLimit", REFRESH_FENCE_LIMIT)
+                .put("segments", segments)
+                .put("full", full)
+                .put("damaged", state.corrupt)
+                .put("legacyDamaged", legacyRefreshFenceCorrupt)
+                .put("status", status);
+    }
+    /**
+     * Crash-safe monotonic archive rotation for per-provider fence compartments: seals durable spent
+     * entries into an immutable archive segment FIRST before removing them from active. Never drops any record.
+     */
+    private void rotateProviderRefreshFenceLocked(String provider, ProviderFenceState state) throws IOException {
+        if (state.own.size() < REFRESH_FENCE_LIMIT) return;
+        // First prune any crash-overlap spent entries already durably archived.
+        for (java.util.Iterator<java.util.Map.Entry<String, String>> it = state.own.entrySet().iterator(); it.hasNext(); ) {
+            java.util.Map.Entry<String, String> e = it.next();
+            String arch = state.archived.get(e.getKey());
+            if (arch != null && FENCE_SPENT.equals(refreshFenceTag(arch)) && FENCE_SPENT.equals(refreshFenceTag(e.getValue()))) {
+                it.remove();
+            }
+        }
+        if (state.own.size() < REFRESH_FENCE_LIMIT) return;
+        if (state.archiveSegmentCount >= REFRESH_FENCE_MAX_SEGMENTS - 1) return;
+        java.util.LinkedHashMap<String, String> spentToArchive = new java.util.LinkedHashMap<String, String>();
+        for (java.util.Map.Entry<String, String> e : state.own.entrySet()) {
+            if (FENCE_SPENT.equals(refreshFenceTag(e.getValue()))) {
+                spentToArchive.put(e.getKey(), e.getValue());
+            }
+        }
+        if (spentToArchive.isEmpty()) return;
+        File dir = refreshFenceDir();
+        if (dir == null) throw new IOException("refresh fence directory unavailable");
+        int nextIdx = state.maxArchiveIndex + 1;
+        if (nextIdx > 9999) return;
+        File archiveFile = new File(dir, String.format(java.util.Locale.US, "%s%s%s%04d%s",
+                REFRESH_FENCE_PREFIX, refreshFenceBucket(provider), REFRESH_FENCE_ARCHIVE_INFIX, nextIdx, REFRESH_FENCE_SUFFIX));
+        if (archiveFile.exists()) throw new IOException("refresh fence archive collision");
+        StringBuilder text = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : spentToArchive.entrySet()) {
+            String label = e.getValue() == null ? "" : e.getValue();
+            if (!label.isEmpty()) text.append(label).append(' ');
+            text.append(e.getKey()).append('\n');
+        }
+        boolean metadataDurable = AtomicConfigFile.writeFence(archiveFile, text.toString());
+        // Archive file is already on disk: advance index immediately so a subsequent dir-sync
+        // failure cannot wedge this process into permanent archive-filename collision.
+        state.archiveSegmentCount++;
+        state.maxArchiveIndex = nextIdx;
+        try {
+            syncRefreshFenceDirectory(dir, metadataDurable);
+        } catch (IOException syncFailed) {
+            state.loaded = false;
+            throw syncFailed;
+        }
+        for (java.util.Map.Entry<String, String> e : spentToArchive.entrySet()) {
+            state.archived.put(e.getKey(), e.getValue());
+            state.own.remove(e.getKey());
+        }
+    }
+    private int writeProviderRefreshFence(String provider, ProviderFenceState state) throws IOException {
+        if (state.corrupt) throw new IOException("refresh fence damaged; refusing to overwrite it");
+        File file = refreshFenceFile(provider);
         if (file == null) throw new IOException("refresh fence location unavailable");
         StringBuilder text = new StringBuilder();
-        for (java.util.Map.Entry<String, String> entry : refreshFenceRecords().entrySet()) {
+        for (java.util.Map.Entry<String, String> entry : state.own.entrySet()) {
             String label = entry.getValue() == null ? "" : entry.getValue();
             if (!label.isEmpty()) text.append(label).append(' ');
             text.append(entry.getKey()).append('\n');
         }
         // Throws only when the live file was not replaced, so callers can tell "not written" apart
         // from "written but possibly not durable" instead of guessing.
-        boolean metadataDurable=AtomicConfigFile.writeFence(file, text.toString());
-        try { syncRefreshFenceDirectory(file.getAbsoluteFile().getParentFile(),metadataDurable); }
+        boolean metadataDurable = AtomicConfigFile.writeFence(file, text.toString());
+        try { syncRefreshFenceDirectory(file.getAbsoluteFile().getParentFile(), metadataDurable); }
+        catch (IOException notDurable) { return FENCE_PERSISTED_UNSYNCED; }
+        return FENCE_PERSISTED;
+    }
+    private int writeLegacyRefreshFence() throws IOException {
+        if (legacyRefreshFenceCorrupt) throw new IOException("legacy refresh fence damaged; refusing to overwrite it");
+        File file = refreshFenceFile();
+        if (file == null) throw new IOException("refresh fence location unavailable");
+        StringBuilder text = new StringBuilder();
+        for (String digest : legacyUntaggedFences().keySet()) text.append(digest).append('\n');
+        for (ProviderFenceState state : refreshFenceCompartments().values()) {
+            for (java.util.Map.Entry<String, String> entry : state.legacy.entrySet()) {
+                String label = entry.getValue() == null ? "" : entry.getValue();
+                if (!label.isEmpty()) text.append(label).append(' ');
+                text.append(entry.getKey()).append('\n');
+            }
+        }
+        boolean metadataDurable = AtomicConfigFile.writeFence(file, text.toString());
+        try { syncRefreshFenceDirectory(file.getAbsoluteFile().getParentFile(), metadataDurable); }
         catch (IOException notDurable) { return FENCE_PERSISTED_UNSYNCED; }
         return FENCE_PERSISTED;
     }
@@ -1191,6 +1697,9 @@ public class GatewayServer extends NanoHTTPD {
             try { hook.run(); }
             catch (RuntimeException injected) { throw new IOException("refresh fence directory sync failed", injected); }
         }
+        syncCredentialDirectory(directory, metadataDurable);
+    }
+    private static void syncCredentialDirectory(File directory, boolean metadataDurable) throws IOException {
         if (metadataDurable) return; // The actual MoveFileExW call succeeded with WRITE_THROUGH.
         if (AtomicConfigFile.isAndroidRuntime(System.getProperty("java.vm.name", ""))) {
             try {
@@ -1211,66 +1720,116 @@ public class GatewayServer extends NanoHTTPD {
      * when this throws, and memory is only ever left in a state the file also holds.
      */
     private void reserveRefreshFence(String provider, String value) throws IOException {
+        reserveRefreshFenceToken(provider, value);
+    }
+    private FenceReservation reserveRefreshFenceToken(String provider, String value) throws IOException {
         requireRefreshFenceUsable(provider);
         String digest = refreshFenceDigest(provider, value);
         if (digest == null)
             throw new RefreshFenceBlocked(refreshFenceUnavailable(provider, "一次性凭据为空，无法建立安全围栏"));
         synchronized (this) {
-            java.util.LinkedHashMap<String, String> records = refreshFenceRecords();
-            if (records.containsKey(digest) || !AccountTransferProtection.tag(configJson,provider,value).isEmpty()) throw refreshAlreadyUncertain(provider);
-            if (records.size() >= REFRESH_FENCE_LIMIT)
+            loadProviderRefreshFence(provider);
+            ProviderFenceState state = providerFenceState(provider);
+            if (state.own.containsKey(digest) || state.archived.containsKey(digest) || state.legacy.containsKey(digest)
+                    || legacyUntaggedFences().containsKey(digest)
+                    || !AccountTransferProtection.tag(configJson, provider, value).isEmpty()) {
+                throw refreshAlreadyUncertain(provider);
+            }
+            if (providerFenceCount(state) >= REFRESH_FENCE_TOTAL_LIMIT) {
                 throw new RefreshFenceBlocked(refreshFenceUnavailable(provider,
-                        "安全围栏容量已满（已保存 " + REFRESH_FENCE_LIMIT
+                        "安全围栏容量已满（已保存 " + REFRESH_FENCE_TOTAL_LIMIT
                                 + " 条已发送的一次性凭据；为防旧备份重放，不会淘汰任何一条）"));
-            String previous = records.put(digest, provider);
+            }
+            if (state.own.size() >= REFRESH_FENCE_LIMIT) {
+                try { rotateProviderRefreshFenceLocked(provider, state); }
+                catch (IOException archiveFailed) {
+                    throw new RefreshFenceBlocked(refreshFenceUnavailable(provider, "安全围栏归档失败，拒绝发送刷新请求"));
+                }
+            }
+            if (unarchivedProviderFenceCount(state) >= REFRESH_FENCE_LIMIT) {
+                throw new RefreshFenceBlocked(refreshFenceUnavailable(provider,
+                        "安全围栏容量已满（已保存 " + providerFenceCount(state)
+                                + " 条已发送的一次性凭据；为防旧备份重放，不会淘汰任何一条）"));
+            }
+            String label = refreshFenceLabel(FENCE_UNKNOWN, provider);
+            String previous = state.own.put(digest, label);
             int persisted;
-            try { persisted = writeRefreshFence(); }
+            try { persisted = writeProviderRefreshFence(provider, state); }
             catch (IOException notWritten) {
                 // The live file was not replaced, so memory must not claim a fence it does not have.
-                if (previous == null) records.remove(digest); else records.put(digest, previous);
+                if (previous == null) state.own.remove(digest); else state.own.put(digest, previous);
                 throw new RefreshFenceBlocked(refreshFenceUnavailable(provider, "安全围栏无法写入"));
             }
             if (persisted == FENCE_PERSISTED_UNSYNCED) {
                 // The bytes are visible now but a power loss could drop the rename, so this
                 // reservation cannot be relied on. Send nothing and leave no trace behind.
-                records.remove(digest);
-                try { writeRefreshFence(); }
-                catch (IOException stillOnDisk) { records.put(digest, provider); }
+                state.own.remove(digest);
+                try { writeProviderRefreshFence(provider, state); }
+                catch (IOException stillOnDisk) { state.own.put(digest, label); }
                 throw new RefreshFenceBlocked(refreshFenceUnavailable(provider, "安全围栏目录未能同步，无法保证落盘"));
+            }
+            long attemptId = ++refreshFenceAttemptSeq;
+            state.activeReservations.put(digest, attemptId);
+            return new FenceReservation(provider, digest, attemptId);
+        }
+    }
+    /**
+     * Precisely cancel only THIS attempt's write-ahead reservation when proven nothing was sent.
+     * Never touches prior entries, legacy records, or any entry already promoted to spent.
+     */
+    private void releaseReservedRefreshFence(FenceReservation reservation) {
+        if (reservation == null) return;
+        synchronized (this) {
+            loadProviderRefreshFence(reservation.provider);
+            ProviderFenceState state = providerFenceState(reservation.provider);
+            if (state.corrupt) return;
+            Long active = state.activeReservations.get(reservation.digest);
+            if (active == null || active.longValue() != reservation.attemptId) return;
+            String current = state.own.get(reservation.digest);
+            if (current == null || FENCE_SPENT.equals(refreshFenceTag(current))) {
+                state.activeReservations.remove(reservation.digest);
+                return;
+            }
+            state.activeReservations.remove(reservation.digest);
+            state.own.remove(reservation.digest);
+            try { writeProviderRefreshFence(reservation.provider, state); }
+            catch (IOException notWritten) {
+                // The file still holds it, so keep memory aligned (fail closed).
+                state.own.put(reservation.digest, current);
             }
         }
     }
     /**
      * Keep a value fenced forever. Called for every value that was actually sent, including a
      * rotation observed on a provider whose value is reusable and was therefore never reserved.
-     *
-     * <p>The record is tagged spent: that is the one fact a provider whose value the exchange does
-     * not consume is allowed to act on, because it is an observation and not a guess.
-     *
-     * <p>When the file cannot take it, the record still stays in memory. Dropping it there would
-     * lose the only in-process knowledge that this value is already replaced - the opposite of the
-     * safe direction - so the value keeps being blocked until a later write makes it durable.
      */
     private void noteSpentRefreshFence(String provider, String value) {
         String digest = refreshFenceDigest(provider, value);
         if (digest == null) return;
         synchronized (this) {
-            loadRefreshFence();
-            if (refreshFenceCorrupt) return;
-            java.util.LinkedHashMap<String, String> records = refreshFenceRecords();
-            String previous = records.get(digest);
-            if (FENCE_SPENT.equals(refreshFenceTag(previous))) return;
+            loadProviderRefreshFence(provider);
+            ProviderFenceState state = providerFenceState(provider);
+            if (legacyRefreshFenceCorrupt || state.corrupt) return;
+            state.activeReservations.remove(digest);
+            String ownPrev = state.own.get(digest);
+            String archPrev = state.archived.get(digest);
+            String legacyPrev = state.legacy.get(digest);
+            if (FENCE_SPENT.equals(refreshFenceTag(ownPrev)) || FENCE_SPENT.equals(refreshFenceTag(archPrev)) || FENCE_SPENT.equals(refreshFenceTag(legacyPrev))) return;
             String label = refreshFenceLabel(FENCE_SPENT, provider);
-            if (previous == null && records.size() >= REFRESH_FENCE_LIMIT) {
+            boolean alreadyPresent = ownPrev != null || archPrev != null || legacyPrev != null;
+            if (!alreadyPresent && state.own.size() >= REFRESH_FENCE_LIMIT) {
+                try { rotateProviderRefreshFenceLocked(provider, state); } catch (IOException ignored) { }
+            }
+            if (!alreadyPresent && (providerFenceCount(state) >= REFRESH_FENCE_TOTAL_LIMIT || unarchivedProviderFenceCount(state) >= REFRESH_FENCE_LIMIT)) {
                 // No room left and the value is already spent upstream: keep it for this process
                 // (the safe direction) and say plainly that it is not durable.
-                records.put(digest, label);
+                state.own.put(digest, label);
                 try { android.util.Log.w("Magpie", "refresh fence full; spent value kept in memory only"); }
                 catch (Throwable ignored) { }
                 return;
             }
-            records.put(digest, label);
-            try { writeRefreshFence(); }
+            state.own.put(digest, label);
+            try { writeProviderRefreshFence(provider, state); }
             catch (IOException notWritten) {
                 // 写不进去就不谎称已落盘：本进程内仍然按「已作废」处理（安全方向），
                 // 调用方得到的错误会说明需要重新登录。
@@ -1287,16 +1846,29 @@ public class GatewayServer extends NanoHTTPD {
         String digest = refreshFenceDigest(provider, value);
         if (digest == null) return;
         synchronized (this) {
-            loadRefreshFence();
-            if (refreshFenceCorrupt) return;
-            java.util.LinkedHashMap<String, String> records = refreshFenceRecords();
-            String previous = records.get(digest);
-            if (previous == null) return;
-            records.remove(digest);
-            try { writeRefreshFence(); }
-            catch (IOException notWritten) {
-                // The file still holds it, so the value stays blocked in memory too.
-                records.put(digest, previous);
+            loadProviderRefreshFence(provider);
+            ProviderFenceState state = providerFenceState(provider);
+            state.activeReservations.remove(digest);
+            if (!state.corrupt) {
+                String previous = state.own.get(digest);
+                if (previous != null) {
+                    state.own.remove(digest);
+                    try { writeProviderRefreshFence(provider, state); }
+                    catch (IOException notWritten) {
+                        // The file still holds it, so the value stays blocked in memory too.
+                        state.own.put(digest, previous);
+                    }
+                }
+            }
+            if (!legacyRefreshFenceCorrupt) {
+                String legacyPrev = state.legacy.get(digest);
+                if (legacyPrev != null) {
+                    state.legacy.remove(digest);
+                    try { writeLegacyRefreshFence(); }
+                    catch (IOException notWritten) {
+                        state.legacy.put(digest, legacyPrev);
+                    }
+                }
             }
         }
     }
@@ -1503,20 +2075,96 @@ public class GatewayServer extends NanoHTTPD {
      */
     private static final ThreadLocal<String> ROUTE_SIGN_IN_HINT = new ThreadLocal<String>();
 
+    private static final class WorkBuddyAheadHold {
+        final int failures;
+        final long untilMs;
+        WorkBuddyAheadHold(int failures, long untilMs) { this.failures = failures; this.untilMs = untilMs; }
+    }
+    private static final int WORKBUDDY_AHEAD_HOLD_LIMIT = 512;
+    private java.util.LinkedHashMap<String, WorkBuddyAheadHold> workBuddyAheadHeld;
+    private synchronized java.util.LinkedHashMap<String, WorkBuddyAheadHold> workBuddyAheadHeld() {
+        if (workBuddyAheadHeld == null) workBuddyAheadHeld = new java.util.LinkedHashMap<String, WorkBuddyAheadHold>(16, .75f, true);
+        return workBuddyAheadHeld;
+    }
+    private static String workBuddyAheadKey(String provider, JSONObject account) {
+        return account == null ? null : refreshFenceDigest(provider, account.optString("refresh", ""));
+    }
+    private synchronized boolean workBuddyAheadWaiting(String provider, JSONObject account, long now) {
+        WorkBuddyAheadHold hold = workBuddyAheadHeld().get(workBuddyAheadKey(provider, account));
+        return hold != null && hold.untilMs > now;
+    }
+    private synchronized void workBuddyAheadFailed(String provider, JSONObject account, long now) {
+        String key = workBuddyAheadKey(provider, account);
+        if (key == null) return;
+        java.util.LinkedHashMap<String, WorkBuddyAheadHold> holds = workBuddyAheadHeld();
+        WorkBuddyAheadHold prev = holds.get(key);
+        int n = prev == null || now - prev.untilMs > WorkBuddyAuth.AHEAD_RETRY_MOST
+                ? 1 : Math.min(7, prev.failures + 1);
+        long wait = Math.min(WorkBuddyAuth.AHEAD_RETRY_MOST, WorkBuddyAuth.AHEAD_RETRY_MS << (n - 1));
+        holds.put(key, new WorkBuddyAheadHold(n, now + wait));
+        if (holds.size() > WORKBUDDY_AHEAD_HOLD_LIMIT) holds.remove(holds.keySet().iterator().next());
+    }
+    private synchronized void workBuddyAheadCleared(String provider, JSONObject account) {
+        workBuddyAheadHeld().remove(workBuddyAheadKey(provider, account));
+    }
+    private static boolean isWorkBuddyProvider(String provider) {
+        return "workbuddy".equals(provider) || "workbuddy-ai".equals(provider);
+    }
+
     private JSONObject ensureStoredToken(String provider, JSONObject account, String failedAccess) throws Exception {
-        if (!"github-copilot".equals(provider) && !"antigravity".equals(provider)
-                && !"workbuddy".equals(provider) && !"workbuddy-ai".equals(provider))
+        return ensureStoredToken(provider, account, failedAccess, null);
+    }
+
+    private JSONObject ensureStoredToken(String provider, JSONObject account, String failedAccess,
+                                         ScheduledRefresh scheduled) throws Exception {
+        final boolean isWorkBuddy = isWorkBuddyProvider(provider);
+        if (!"github-copilot".equals(provider) && !"antigravity".equals(provider) && !isWorkBuddy)
             throw new IllegalArgumentException("unsupported token provider");
-        if (("workbuddy".equals(provider) || "workbuddy-ai".equals(provider)) && !"oauth".equals(account.optString("type")))
+        if (isWorkBuddy && !"oauth".equals(account.optString("type")))
             return new JSONObject(account.toString());
         final long[] generation = new long[1];
         final String id = storedTokenIdentity(account);
         if (id == null) throw new IOException("Account has no stable identity");
+        final boolean[] workBuddyAheadMode = new boolean[1];
+        final JSONObject[] workBuddyPreSnapshot = new JSONObject[1];
+        long marginMs = "github-copilot".equals(provider) ? COPILOT_REFRESH_LEAD_MS
+                : (isWorkBuddy ? WorkBuddyAuth.EARLY_MS : 180000L);
+        if (isWorkBuddy && failedAccess == null) {
+            long now = System.currentTimeMillis();
+            JSONObject live;
+            synchronized (this) {
+                live = (backupRetired || stopping) ? null : storedTokenAccount(configJson, provider, id);
+                if (live != null) live = new JSONObject(live.toString());
+            }
+            if (live != null) {
+                workBuddyPreSnapshot[0] = live;
+                if (scheduled != null) {
+                    long due = scheduledTokenDeadline(provider, live);
+                    if (due <= now) {
+                        long exp = live.optLong("expires", 0L);
+                        marginMs = Math.max(WorkBuddyAuth.EARLY_MS, Math.max(0L, exp - now) + 1L);
+                    }
+                } else if (WorkBuddyAuth.isAccessUsable(live, now)) {
+                    if (WorkBuddyAuth.needsAheadRenewal(live, now)) {
+                        if (!workBuddyAheadBudgetAvailable(provider)) return live;
+                        String refreshVal = live.optString("refresh", "");
+                        if (workBuddyAheadWaiting(provider, live, now)) return live;
+                        if (!refreshVal.isEmpty() && refreshFenceHit(provider, refreshVal)) {
+                            workBuddyAheadFailed(provider, live, now);
+                            return live;
+                        }
+                        workBuddyAheadMode[0] = true;
+                        long exp = live.optLong("expires", 0L);
+                        marginMs = Math.max(WorkBuddyAuth.EARLY_MS, Math.max(0L, exp - now) + 1L);
+                    }
+                }
+            }
+        }
         AccountTokenCoordinator.Store store = new AccountTokenCoordinator.Store() {
             public JSONObject read(String p, String key) throws Exception {
                 synchronized (GatewayServer.this) {
                     if (backupRetired || stopping) throw new IOException("Account configuration changed");
-                    JSONObject a = storedTokenAccount(configJson, p, key);
+                    JSONObject a = scheduled == null ? storedTokenAccount(configJson, p, key) : scheduled.requireCurrent();
                     generation[0] = accountRevision(p, key);
                     return a == null ? null : new JSONObject(a.toString());
                 }
@@ -1536,6 +2184,13 @@ public class GatewayServer extends NanoHTTPD {
                         forgetPendingRotation(p, key);
                         throw new IOException("Account changed during refresh");
                     }
+                    // 对齐 opencode-workbuddy-auth 0.2.50+ (plugins#1670)：刷新返回相同 token 时免写盘
+                    if (isWorkBuddyProvider(p) && !WorkBuddyAuth.tokensChanged(expected, candidate)) {
+                        settleRefreshFence(p, commitValue, false);
+                        forgetPendingRotation(p, key);
+                        if (scheduled != null) scheduled.unchanged = true;
+                        return new JSONObject(current.toString());
+                    }
                     JSONObject copy = new JSONObject(configJson.toString());
                     JSONObject dest = storedTokenAccount(copy, p, key);
                     for (String name : tokenFields(p)) {
@@ -1544,18 +2199,25 @@ public class GatewayServer extends NanoHTTPD {
                     // All four coordinated providers can have account-owned key mirrors.
                     // Rotate those in the same transaction so deletion cannot leave the old access behind.
                     synchronizeAccountKeyMirrors(copy,p);
-                    try { writeConfigFileGuarded(copy); }
-                    catch (ConfigRecoveryBlockedException recoveryBlocked) {
+                    final boolean metadataDurable;
+                    try {
+                        if (configRecoveryRequired || backupRetired) throw new ConfigRecoveryBlockedException();
+                        metadataDurable = writeConfigWithTransientRetry(copy.toString(2));
+                    } catch (ConfigRecoveryBlockedException recoveryBlocked) {
                         // Upstream already returned updated/rotated credentials while config is read-only.
                         // Fence any consumed one-use refresh value and keep the live token in memory
                         // without writing configFile or rolling back to the consumed refresh.
                         settleRefreshFence(p, commitValue, rotated);
                         forgetPendingRotation(p, key);
                         publishConfig(copy);
+                        providerDiagnostics().recordRenewal(p, ProviderDiagnostics.Renewal.MEMORY_ONLY, FailureLayers.Kind.LOCAL_REJECTION);
+                        if (scheduled != null) scheduled.persistenceUnconfirmed = true;
                         generation[0] = accountRevision(p, key);
                         return new JSONObject(dest.toString());
                     }
                     catch (Exception writeFailure) {
+                        providerDiagnostics().recordRenewal(p, ProviderDiagnostics.Renewal.PERSIST_FAILED, FailureLayers.Kind.LOCAL_REJECTION);
+                        if (scheduled != null) scheduled.persistenceUnconfirmed = true;
                         // The exchange already happened; an unchanged value stays retryable.
                         if (!rotated) {
                             resolveRefreshFence(p, commitValue);
@@ -1571,9 +2233,22 @@ public class GatewayServer extends NanoHTTPD {
                         boolean retained = rememberPendingRotation(p, key, expected, candidate);
                         throw refreshRotationNotStored(p, retained);
                     }
+                    boolean durable = false;
+                    try {
+                        syncCredentialDirectory(configFile.getAbsoluteFile().getParentFile(), metadataDurable);
+                        durable = true;
+                    } catch (IOException unconfirmed) {
+                        // The replacement already landed. Keep the live snapshot aligned with disk.
+                    }
                     settleRefreshFence(p, commitValue, rotated);
                     forgetPendingRotation(p, key);
                     publishConfig(copy);
+                    providerDiagnostics().recordRenewal(p, durable ? ProviderDiagnostics.Renewal.COMMITTED : ProviderDiagnostics.Renewal.PERSIST_FAILED,
+                            durable ? FailureLayers.Kind.NONE : FailureLayers.Kind.LOCAL_REJECTION);
+                    if (scheduled != null) {
+                        scheduled.committed = durable;
+                        scheduled.persistenceUnconfirmed = !durable;
+                    }
                     generation[0] = accountRevision(p, key);
                     return new JSONObject(dest.toString());
                 }
@@ -1592,39 +2267,285 @@ public class GatewayServer extends NanoHTTPD {
         // token) is neither fenced nor blocked by the fence: a record left behind by an older
         // release must not lock an account the provider still accepts.
         AccountTokenCoordinator.Refresher refresh = (snapshot, force) -> {
+            if (isWorkBuddy && !force) {
+                long nowCheck = System.currentTimeMillis();
+                if (workBuddyAheadMode[0]) {
+                    if (WorkBuddyAuth.isAccessUsable(snapshot, nowCheck)
+                            && (!WorkBuddyAuth.needsAheadRenewal(snapshot, nowCheck)
+                                || !workBuddyAheadBudgetAvailable(provider)
+                                || workBuddyAheadWaiting(provider, snapshot, nowCheck))) {
+                        return snapshot;
+                    }
+                } else if (scheduled != null) {
+                    if (scheduledTokenDeadline(provider, snapshot) > nowCheck) {
+                        return snapshot;
+                    }
+                }
+            }
+            // 必须先完成调度前置状态校验再预登记围栏，避免未发包时因 Deferred 残留围栏条目。
+            if (scheduled != null) scheduled.requireCurrent();
             String value = snapshot.optString("refresh", "");
-            boolean reserved = false;
+            FenceReservation reservation = null;
             if (refreshValueRotatesOnExchange(provider) && !value.isEmpty()) {
                 // Fail closed on the fence, but only for the provider whose value it protects.
-                requireRefreshFenceUsable(provider);
-                if (refreshFenceHit(provider, value)) throw refreshAlreadyUncertain(provider);
-                reserveRefreshFence(provider, value);
-                reserved = true;
+                try {
+                    requireRefreshFenceUsable(provider);
+                    if (refreshFenceHit(provider, value)) throw refreshAlreadyUncertain(provider);
+                    reservation = reserveRefreshFenceToken(provider, value);
+                } catch (RefreshUncertain uncertain) {
+                    providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.OUTCOME_UNKNOWN, FailureLayers.Kind.LOCAL_REJECTION);
+                    throw uncertain;
+                } catch (RefreshFenceBlocked blocked) {
+                    providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.SKIPPED, FailureLayers.Kind.LOCAL_REJECTION);
+                    throw blocked;
+                }
             } else if (!value.isEmpty() && refreshValueRecordedAsSpent(provider, value)) {
                 // 上游已经明确换掉了这个值（登记时写下过 spent），再发只可能被拒绝。
                 // 只有「观测到轮换」的记录会拦；旧版预写记录与损坏的围栏都不带这个标记，
                 // 因此不会重新把账号锁死。
+                providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.OUTCOME_UNKNOWN, FailureLayers.Kind.LOCAL_REJECTION);
                 throw refreshSpentValueNeedsSignIn(provider);
             }
             try {
+                // 落盘 fsync 间隙若发生断网/停服/配置变化，精准撤销本次预登记（一字节未发送）。
+                if (scheduled != null) scheduled.requireCurrent();
                 return delegate.refresh(snapshot, force);
+            } catch (TokenMaintenance.Deferred deferred) {
+                releaseReservedRefreshFence(reservation);
+                throw deferred;
+            } catch (CopilotAuth.TypedAuthException failure) {
+                FailureLayers.Kind kind = failure.needsSignIn ? FailureLayers.Kind.AUTH : FailureLayers.http(failure.status);
+                providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.FAILED, kind);
+                throw failure;
+            } catch (WorkBuddyAuth.Failure failure) {
+                if (reservation != null && refreshSendProvenNotSent(provider, failure)) releaseReservedRefreshFence(reservation);
+                FailureLayers.Kind kind = failure.refreshRefused ? FailureLayers.Kind.AUTH
+                        : (failure.status > 0 ? FailureLayers.http(failure.status) : FailureLayers.transport(failure));
+                providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.FAILED, kind);
+                throw failure;
             } catch (IOException failure) {
-                // 只有传输层证明「一个请求字节都没写」才解围栏（没有围栏时无从解）；
+                // 只有传输层证明「一个请求字节都没写」才精准撤销本次预登记；
                 // 开始写、读完没结果、以及任何未知异常都保留围栏。
-                if (reserved && refreshSendProvenNotSent(provider, failure)) resolveRefreshFence(provider, value);
+                if (reservation != null && refreshSendProvenNotSent(provider, failure)) releaseReservedRefreshFence(reservation);
                 throw failure;
             } catch (RuntimeException crash) {
                 // 崩溃不能证明厂商没收到请求：保留围栏。
                 throw crash;
             }
         };
-        JSONObject result = tokenCoordinator().ensure(provider, id, "github-copilot".equals(provider)?300000L:("workbuddy".equals(provider) || "workbuddy-ai".equals(provider)?60000L:180000L), failedAccess, store, refresh);
+        JSONObject result;
+        try {
+            result = tokenCoordinator().ensure(provider, id, marginMs, failedAccess, store, refresh);
+        } catch (Exception failure) {
+            if (workBuddyAheadMode[0]) {
+                long nowFail = System.currentTimeMillis();
+                JSONObject fallbackAccount;
+                synchronized (this) {
+                    JSONObject current = (backupRetired || stopping) ? null : storedTokenAccount(configJson, provider, id);
+                    fallbackAccount = current == null ? null : new JSONObject(current.toString());
+                }
+                if (fallbackAccount != null && WorkBuddyAuth.isAccessUsable(fallbackAccount, nowFail)) {
+                    workBuddyAheadFailed(provider, fallbackAccount, nowFail);
+                    return fallbackAccount;
+                }
+            }
+            throw failure;
+        }
+        if (workBuddyAheadMode[0] && result != null) {
+            JSONObject prior = workBuddyPreSnapshot[0];
+            if (prior != null && !WorkBuddyAuth.tokensChanged(prior, result)) {
+                workBuddyAheadFailed(provider, prior, System.currentTimeMillis());
+            } else {
+                if (prior != null) workBuddyAheadCleared(provider, prior);
+                workBuddyAheadCleared(provider, result);
+            }
+        }
         synchronized (this) {
             JSONObject current=storedTokenAccount(configJson,provider,id);
             if (backupRetired || stopping || current==null || result==null || generation[0] != accountRevision(provider, id)
                     || !AccountGenerations.sameState(current,result)) throw new IOException("Account configuration changed");
         }
         return result;
+    }
+
+    /** 对齐 opencode-workbuddy-auth 0.2.50+ saveRenewed：遇瞬时写盘异常最多重试 2 次（共 3 次）。 */
+    private boolean writeConfigWithTransientRetry(String content) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+                File parent = configFile == null ? null : configFile.getAbsoluteFile().getParentFile();
+                if (parent == null || !parent.isDirectory()) break;
+                try { Thread.sleep(100L * attempt); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+            }
+            try {
+                return AtomicConfigFile.writeFence(configFile, content);
+            } catch (IOException io) {
+                last = io;
+            }
+        }
+        throw last != null ? last : new IOException("Failed to persist configuration");
+    }
+
+    private static final long COPILOT_REFRESH_LEAD_MS = 5 * 60_000L;
+    private static final long MINIMAX_SCHEDULED_LEAD_MS = 2 * 60_000L;
+    private volatile TokenMaintenance tokenMaintenance;
+
+    synchronized void startTokenMaintenance(java.util.function.BooleanSupplier network) {
+        if (stopping || backupRetired || tokenMaintenance != null) return;
+        tokenMaintenance = newTokenMaintenance(network, android.os.SystemClock::elapsedRealtime);
+        tokenMaintenance.start();
+    }
+
+    void signalTokenMaintenance() {
+        TokenMaintenance maintenance = tokenMaintenance;
+        if (maintenance != null) maintenance.signal();
+    }
+
+    TokenMaintenance newTokenMaintenance(java.util.function.BooleanSupplier network,
+                                         java.util.function.LongSupplier elapsed) {
+        return new TokenMaintenance(this::scheduledTokenCandidates, this::refreshScheduledToken, network, elapsed,
+                System::currentTimeMillis, providerDiagnostics());
+    }
+
+    private long scheduledTokenDeadline(String provider, JSONObject account) {
+        if (!AccountGenerations.enabled(account) || (account.has("type") && !"oauth".equals(account.optString("type")))
+                || account.optString("id", "").trim().isEmpty() || storedAccess(account).isEmpty()
+                || account.optString("refresh", "").trim().isEmpty()) return Long.MAX_VALUE;
+        if (isWorkBuddyProvider(provider)) {
+            if (!"oauth".equals(account.optString("type"))) return Long.MAX_VALUE;
+            long now = System.currentTimeMillis();
+            if (workBuddyAheadBudgetAvailable(provider)) {
+                return WorkBuddyAuth.scheduledDeadlineMs(account, now);
+            }
+            if (!WorkBuddyAuth.isRefreshable(account, now)) return Long.MAX_VALUE;
+            long expires = account.optLong("expires", 0L);
+            return expires > 0L ? expires - WorkBuddyAuth.LEAD_MS : Long.MAX_VALUE;
+        }
+        if ("minimax-code".equals(provider) && !miniMaxJournalAheadBudgetAvailable()) {
+            return Long.MAX_VALUE;
+        }
+        long expires = account.optLong("expires", 0L);
+        long lead = "github-copilot".equals(provider) ? COPILOT_REFRESH_LEAD_MS : MINIMAX_SCHEDULED_LEAD_MS;
+        return expires > 0 ? expires - lead : Long.MAX_VALUE;
+    }
+
+    private synchronized List<TokenMaintenance.Candidate> scheduledTokenCandidates() {
+        List<TokenMaintenance.Candidate> candidates = new ArrayList<>();
+        if (backupRetired || stopping || configRecoveryRequired || configJson == null) return candidates;
+        if (accountGenerations == null) accountGenerations = new AccountGenerations();
+        accountGenerations.observe(configJson);
+        for (String provider : new String[]{"github-copilot", "minimax-code", "workbuddy", "workbuddy-ai"}) {
+            JSONObject config = getProviderById(provider);
+            JSONArray accounts = AccountGenerations.enabled(config) ? config.optJSONArray("accounts") : null;
+            if (accounts == null) continue;
+            Set<String> seenRefresh = new HashSet<>();
+            Set<String> duplicates = new HashSet<>();
+            for (int i = 0; i < accounts.length(); i++) {
+                JSONObject account = accounts.optJSONObject(i);
+                if (account == null) continue;
+                String refresh = account.optString("refresh", "");
+                if (!seenRefresh.add(refresh)) duplicates.add(refresh);
+            }
+            for (int i = 0; i < accounts.length(); i++) {
+                JSONObject account = accounts.optJSONObject(i);
+                long deadline = scheduledTokenDeadline(provider, account);
+                if (deadline == Long.MAX_VALUE || duplicates.contains(account.optString("refresh"))) continue;
+                String identity = storedTokenIdentity(account);
+                long revision = accountGenerations.revision(provider, identity);
+                if (revision != 0) candidates.add(new TokenMaintenance.Candidate(provider, identity, revision,
+                        account.optLong("expires"), deadline));
+            }
+        }
+        candidates.sort(java.util.Comparator.comparingLong(candidate -> candidate.expires));
+        return candidates;
+    }
+
+    private final class ScheduledRefresh {
+        final TokenMaintenance.Candidate candidate;
+        final java.util.function.BooleanSupplier ready;
+        boolean committed, persistenceUnconfirmed, unchanged;
+
+        ScheduledRefresh(TokenMaintenance.Candidate candidate, java.util.function.BooleanSupplier ready) {
+            this.candidate = candidate;
+            this.ready = ready;
+        }
+
+        JSONObject requireCurrent() throws TokenMaintenance.Deferred {
+            synchronized (GatewayServer.this) {
+                if (stopping || backupRetired || configRecoveryRequired || !ready.getAsBoolean()) {
+                    throw new TokenMaintenance.Deferred();
+                }
+                JSONObject account = storedTokenAccount(configJson, candidate.provider, candidate.identity);
+                if (scheduledTokenDeadline(candidate.provider, account) > System.currentTimeMillis()
+                        || candidate.revision != accountRevision(candidate.provider, candidate.identity)) {
+                    throw new TokenMaintenance.Deferred();
+                }
+                JSONArray accounts = getProviderById(candidate.provider).optJSONArray("accounts");
+                String refresh = account.optString("refresh");
+                for (int i = 0; i < accounts.length(); i++) {
+                    JSONObject other = accounts.optJSONObject(i);
+                    if (other != null && other != account && refresh.equals(other.optString("refresh"))) {
+                        throw new TokenMaintenance.Deferred();
+                    }
+                }
+                return account;
+            }
+        }
+    }
+
+    private boolean refreshScheduledToken(TokenMaintenance.Candidate candidate,
+                                       java.util.function.BooleanSupplier ready) throws Exception {
+        ScheduledRefresh scheduled = new ScheduledRefresh(candidate, ready);
+        final JSONObject current;
+        final NetworkPolicy.Snapshot network;
+        synchronized (this) {
+            current = scheduled.requireCurrent();
+            network = NetworkPolicy.parse(networkFromConfig(configJson));
+        }
+        try (NetworkPolicy.Scope scope = NetworkPolicy.use(network)) {
+            if ("github-copilot".equals(candidate.provider) || isWorkBuddyProvider(candidate.provider)) {
+                ensureStoredToken(candidate.provider, current, null, scheduled);
+            } else {
+                MiniMaxLifecycle.Lease lease;
+                synchronized (this) { lease = acquireMiniMaxLease(scheduled.requireCurrent(), null); }
+                refreshMiniMaxLease(lease, false, null, scheduled);
+            }
+        } catch (CopilotAuth.TypedAuthException failure) {
+            FailureLayers.Kind kind = failure.needsSignIn ? FailureLayers.Kind.AUTH : FailureLayers.http(failure.status);
+            throw new TokenMaintenance.AttemptFailure(kind, !failure.needsSignIn, false);
+        } catch (WorkBuddyAuth.Failure failure) {
+            FailureLayers.Kind kind = failure.refreshRefused ? FailureLayers.Kind.AUTH
+                    : (failure.status > 0 ? FailureLayers.http(failure.status) : FailureLayers.transport(failure));
+            throw new TokenMaintenance.AttemptFailure(kind, failure.notSent && !failure.refreshRefused, false);
+        } catch (RefreshBlocked failure) {
+            throw new TokenMaintenance.AttemptFailure(FailureLayers.Kind.LOCAL_REJECTION, false, true);
+        } catch (MiniMaxRefreshJournal.Blocked failure) {
+            throw new TokenMaintenance.AttemptFailure(FailureLayers.Kind.LOCAL_REJECTION, false, true);
+        } catch (MiniMaxAuth.RefreshFailure failure) {
+            if (failure.getCause() instanceof TokenMaintenance.Deferred) throw (TokenMaintenance.Deferred) failure.getCause();
+            throw new TokenMaintenance.AttemptFailure(miniMaxRenewalFailure(failure), failure.definitelyNotSent(), false);
+        } catch (MiniMaxLifecycle.RefreshNotSent failure) {
+            if (failure.getCause() instanceof TokenMaintenance.Deferred) throw (TokenMaintenance.Deferred) failure.getCause();
+            if (failure.getCause() instanceof MiniMaxRefreshJournal.CapacityExceeded) {
+                // 满额时立刻停止后台无意义轮询（retryable=false, blocked=true），避免 30 分钟周期空转耗电；
+                // 不清空凭据、不误判上游失效，用户清理/扩容或重新登录后恢复。
+                throw new TokenMaintenance.AttemptFailure(FailureLayers.Kind.LOCAL_REJECTION, false, true);
+            }
+            throw failure;
+        } catch (Exception failure) {
+            if (!scheduled.persistenceUnconfirmed) throw failure;
+        }
+        if (scheduled.persistenceUnconfirmed) {
+            throw new TokenMaintenance.AttemptFailure(FailureLayers.Kind.LOCAL_REJECTION,
+                    "github-copilot".equals(candidate.provider), false);
+        }
+        if (scheduled.unchanged) {
+            // 对齐 magpie host.js (failedRenewal on undefined) 与 opencode-workbuddy-auth：
+            // 后台到期刷新若上游返回相同 token，按 SKIPPED + 指数退避（2m->30m），避免每 2 分钟死循环轮询。
+            throw new TokenMaintenance.AttemptFailure(FailureLayers.Kind.NONE, true, true);
+        }
+        return scheduled.committed;
     }
 
     private static String storedAccess(JSONObject account) {
@@ -2096,8 +3017,8 @@ public class GatewayServer extends NanoHTTPD {
         byte[] current=accountTransferSnapshot();
         try {
             if(!java.security.MessageDigest.isEqual(expectedHash,AccountTransferCodec.digest(current)))throw AccountTransferCodec.invalid("账号已变化，请重新选择导出");
-            loadRefreshFence();if(refreshFenceCorrupt)throw AccountTransferCodec.invalid("刷新保护文件无法完整读取，暂不能安全导出账号");
-            JSONObject decorated=AccountTransferProtection.decorate(new JSONObject(new String(current,java.nio.charset.StandardCharsets.UTF_8)),refreshFenceRecords());
+            if(refreshFenceDamaged())throw AccountTransferCodec.invalid("刷新保护文件无法完整读取，暂不能安全导出账号");
+            JSONObject decorated=AccountTransferProtection.decorate(new JSONObject(new String(current,java.nio.charset.StandardCharsets.UTF_8)),allRefreshFenceRecordsForTransfer());
             return AccountTransferCodec.export(AccountTransferProtection.decorateMiniMax(decorated,selected,miniMaxJournal()),selected,now);
         } finally {java.util.Arrays.fill(current,(byte)0);}
     }
@@ -2231,7 +3152,20 @@ public class GatewayServer extends NanoHTTPD {
                 if(status!=null&&status.opt("checked_in") instanceof Boolean)return new JSONObject().put("verified",true).put("outcome",status.optBoolean("checked_in")?"done":"not_checked").put("message",status.optBoolean("checked_in")?"今日已签到，无需重复签到":"今日尚未签到");
                 return new JSONObject().put("outcome","failed").put("safeToRetry",true).put("claimPossible",false).put("message","上游状态缺少明确签到标记；本次未发送领取请求");
             }
-            if("minimax-code".equals(provider)){MiniMaxLifecycle.Lease lease=miniLease(account,false,null);return MiniMaxAuth.checkin(lease.credentials.access,account.optString("uid"),false);}
+            if("minimax-code".equals(provider)){
+                MiniMaxLifecycle.Lease lease=miniLease(account,false,null);
+                String uid=account.optString("uid","");
+                JSONObject res=MiniMaxAuth.checkin(lease.credentials.access,uid,false);
+                if(res!=null && res.optBoolean("_authRefusedBeforeClaim",false)) {
+                    MiniMaxLifecycle.Lease renewed=null;
+                    try { renewed=miniLease(account,true,lease); } catch(Exception ignored) { }
+                    if(renewed!=null && renewed.credentials!=null && !renewed.credentials.access.equals(lease.credentials.access)) {
+                        res=MiniMaxAuth.checkin(renewed.credentials.access,uid,false);
+                    }
+                    if(res!=null) res.remove("_authRefusedBeforeClaim");
+                }
+                return res;
+            }
             if("loomy".equals(provider)){LoomyAuth.Wallets w=loomyApi().usage(account.optString("token"));return loomyAvailability(w.dailyRemaining!=null?w.dailyRemaining:w.daily);}
             return new JSONObject().put("outcome","unknown").put("message","赠送领取请使用单独的手动入口");
         }
@@ -2483,6 +3417,7 @@ public class GatewayServer extends NanoHTTPD {
     private MiniMaxAuxTransport miniMaxAuxTransport;
     void setMiniMaxAuxForTests(MiniMaxAuxTransport transport) { miniMaxAuxTransport=transport; }
     private MiniMaxRefreshJournal miniMaxJournal;
+    synchronized void setMiniMaxJournalForTests(MiniMaxRefreshJournal journal) { miniMaxJournal=journal; }
     private synchronized MiniMaxRefreshJournal miniMaxJournal() throws IOException {
         if(configFile==null || configFile.getParentFile()==null) throw new IOException("MiniMax private storage unavailable");
         if(miniMaxJournal==null) miniMaxJournal=new MiniMaxRefreshJournal(configFile.getParentFile());
@@ -2493,7 +3428,17 @@ public class GatewayServer extends NanoHTTPD {
         if (minimaxLifecycle == null) minimaxLifecycle = new MiniMaxLifecycle(System::currentTimeMillis);
         return minimaxLifecycle;
     }
-    synchronized void retireForRestore() { backupRetired=true; if(catalogRefresh!=null)catalogRefresh.close(); if(workBuddyTasks!=null)workBuddyTasks.shutdown(); minimaxLifecycle().retire(); closeTrae(); affinityEpoch++; affinity().clear(); if(historyAffinity!=null)historyAffinity.clear(); }
+    synchronized void retireForRestore() {
+        backupRetired = true;
+        if (tokenMaintenance != null) tokenMaintenance.close();
+        if (catalogRefresh != null) catalogRefresh.close();
+        if (workBuddyTasks != null) workBuddyTasks.shutdown();
+        minimaxLifecycle().retire();
+        closeTrae();
+        affinityEpoch++;
+        affinity().clear();
+        if (historyAffinity != null) historyAffinity.clear();
+    }
 
     private static JSONObject miniAccount(JSONObject config, String id) {
         JSONArray providers=config.optJSONArray("providers"); JSONObject provider=null;
@@ -2559,11 +3504,22 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private MiniMaxLifecycle.Lease refreshMiniMaxLease(MiniMaxLifecycle.Lease lease, boolean force, MiniMaxSyncCandidate syncCandidate) throws Exception {
+        return refreshMiniMaxLease(lease, force, syncCandidate, null);
+    }
+
+    private MiniMaxLifecycle.Lease refreshMiniMaxLease(MiniMaxLifecycle.Lease lease, boolean force,
+                                                      MiniMaxSyncCandidate syncCandidate, ScheduledRefresh scheduled) throws Exception {
         final MiniMaxRefreshJournal.Ticket[] ticket=new MiniMaxRefreshJournal.Ticket[1];
         final String identity = "id:" + lease.id;
         final long[] incarnation = new long[1];
         try { return minimaxLifecycle().refresh(lease,force,600000, old -> {
             synchronized(GatewayServer.this) {
+                if (scheduled != null) {
+                    try { scheduled.requireCurrent(); }
+                    catch (TokenMaintenance.Deferred deferred) {
+                        throw new MiniMaxLifecycle.RefreshNotSent("MiniMax token maintenance deferred", deferred);
+                    }
+                }
                 if (syncCandidate != null) {
                     try {
                         checkMiniMaxSyncInterrupted();
@@ -2577,12 +3533,30 @@ public class GatewayServer extends NanoHTTPD {
                 incarnation[0] = accountIncarnation("minimax-code", identity);
                 if (incarnation[0] == 0) throw new MiniMaxLifecycle.RefreshNotSent("MiniMax account changed", null);
                 if(!AccountTransferProtection.tag(configJson,"minimax-code",old.refresh).isEmpty())throw new MiniMaxRefreshJournal.Blocked();
-                ticket[0]=miniMaxJournal().begin(lease.id,old.refresh);
+                // 手机端长运行保护：当独立日志达到 90% 高水位时，停止消耗额度做「非必需的提前 10 分钟续期」，
+                // 为真正到期或 401 强刷预留最后 10% 容量；未发送任何网络请求，绝不触发账号隔离。
+                if (!force && old.expires > System.currentTimeMillis() && !miniMaxJournalAheadBudgetAvailable()) {
+                    throw new MiniMaxLifecycle.RefreshNotSent(
+                            "MiniMax refresh journal approaching capacity",
+                            new MiniMaxRefreshJournal.CapacityExceeded("MiniMax refresh journal ahead budget exhausted"));
+                }
+                try {
+                    ticket[0]=miniMaxJournal().begin(lease.id,old.refresh);
+                } catch (MiniMaxRefreshJournal.CapacityExceeded full) {
+                    // CapacityExceeded 证明本机在写盘与发包前就已拒绝，零字节发出，绝不能把账号 poison 隔离。
+                    throw new MiniMaxLifecycle.RefreshNotSent(full.getMessage(), full);
+                }
             }
             MiniMaxRefreshTransport transport = miniMaxRefreshOverrideForTests;
             if (transport == null) transport = DEFAULT_MINIMAX_REFRESH;
             MiniMaxAuth.SignIn next;
             try {
+                if (scheduled != null) {
+                    try { scheduled.requireCurrent(); }
+                    catch (TokenMaintenance.Deferred deferred) {
+                        throw MiniMaxAuth.RefreshFailure.notSent("MiniMax token maintenance deferred", deferred);
+                    }
+                }
                 if (syncCandidate != null && Thread.currentThread().isInterrupted()) {
                     throw MiniMaxAuth.RefreshFailure.notSent("MiniMax model sync interrupted", new InterruptedException());
                 }
@@ -2621,16 +3595,46 @@ public class GatewayServer extends NanoHTTPD {
                         }
                     }
                     try { miniMaxJournal().complete(ticket[0]); } catch(IOException ignored) { /* durable rotated credential is authoritative */ }
+                    providerDiagnostics().recordRenewal("minimax-code", ProviderDiagnostics.Renewal.COMMITTED, FailureLayers.Kind.NONE);
+                    if (scheduled != null) scheduled.committed = true;
                     return true;
+                } catch (IOException failure) {
+                    providerDiagnostics().recordRenewal("minimax-code", ProviderDiagnostics.Renewal.PERSIST_FAILED, FailureLayers.Kind.LOCAL_REJECTION);
+                    if (scheduled != null) scheduled.persistenceUnconfirmed = true;
+                    throw failure;
                 } finally {
                     minimaxPublishing=false;
                     if (interrupted) Thread.currentThread().interrupt();
                 }
             }
         }); } catch(Exception failed) {
-            try { android.util.Log.w("Magpie", "MiniMax refresh unavailable; sign-in may be required"); } catch(Throwable ignored) {}
+            if (failed instanceof MiniMaxLifecycle.RefreshNotSent
+                    && failed.getCause() instanceof MiniMaxRefreshJournal.CapacityExceeded) {
+                providerDiagnostics().recordRenewal("minimax-code", ProviderDiagnostics.Renewal.FAILED, FailureLayers.Kind.LOCAL_REJECTION);
+                if (!force && scheduled == null && lease.credentials != null
+                        && lease.credentials.expires > System.currentTimeMillis()
+                        && minimaxLifecycle().isCurrent(lease)) {
+                    return lease;
+                }
+                throw failed;
+            }
+            if (!(failed.getCause() instanceof TokenMaintenance.Deferred)) {
+                if (failed instanceof MiniMaxAuth.RefreshFailure) {
+                    MiniMaxAuth.RefreshFailure failure = (MiniMaxAuth.RefreshFailure) failed;
+                    ProviderDiagnostics.Renewal outcome = failure.kind == MiniMaxAuth.RefreshFailure.Kind.OUTCOME_UNKNOWN
+                            ? ProviderDiagnostics.Renewal.OUTCOME_UNKNOWN : ProviderDiagnostics.Renewal.FAILED;
+                    providerDiagnostics().recordRenewal("minimax-code", outcome, miniMaxRenewalFailure(failure));
+                }
+                try { android.util.Log.w("Magpie", "MiniMax refresh unavailable; sign-in may be required"); } catch(Throwable ignored) {}
+            }
             throw failed;
         }
+    }
+
+    private static FailureLayers.Kind miniMaxRenewalFailure(MiniMaxAuth.RefreshFailure failure) {
+        if (failure.kind == MiniMaxAuth.RefreshFailure.Kind.OUTCOME_UNKNOWN) return FailureLayers.Kind.UNKNOWN_EXECUTION;
+        if (failure.signedOut) return FailureLayers.Kind.AUTH;
+        return failure.definitelyNotSent() ? FailureLayers.transport(failure) : FailureLayers.http(failure.httpStatus);
     }
 
     private final class MiniMaxSyncCandidate {
@@ -2932,6 +3936,17 @@ public class GatewayServer extends NanoHTTPD {
         scheduleLiveCountersFlush();
     }
 
+    private volatile ProviderDiagnostics providerDiagnosticStore;
+
+    ProviderDiagnostics providerDiagnostics() {
+        ProviderDiagnostics store = providerDiagnosticStore;
+        if (store == null) synchronized (this) {
+            store = providerDiagnosticStore;
+            if (store == null) providerDiagnosticStore = store = new ProviderDiagnostics();
+        }
+        return store;
+    }
+
     /**
      * Live request totals follow the exact UsageLedger terminal-row contract:
      * requests rejected before ledger entry (e.g., malformed JSON or early 400 validation)
@@ -2939,6 +3954,7 @@ public class GatewayServer extends NanoHTTPD {
      */
     void onLedgerRowRecorded(UsageLedger.Row r) {
         if (r == null) return;
+        providerDiagnostics().recordRequest(r);
         if (r.isTerminal() && (r.entryCounted == null || r.entryCounted.compareAndSet(false, true))) {
             if (totalRequests != null) totalRequests.incrementAndGet();
         }
@@ -3451,7 +4467,7 @@ public class GatewayServer extends NanoHTTPD {
             return result;
         }
         case "cline": return ProviderAllowance.fromCline(ClineAuth.fetchUsage(token, !"api".equals(account.optString("type", "oauth"))));
-        case "github-copilot": return ProviderAllowance.fromCopilot(CopilotAuth.fetchAllowance(account.optString("refresh", "")));
+        case "github-copilot": return CopilotAuth.fetchAllowance(account.optString("refresh", ""));
         case "catpaw": {
             JSONObject balance=CatPawAuth.balance(token);
             if("expired".equals(balance.optString("signIn")))throw new CatPawAuth.AccountFailure(401,balance.has("businessCode")?balance.optInt("businessCode"):null);
@@ -3767,10 +4783,24 @@ public class GatewayServer extends NanoHTTPD {
             } catch(Exception e) { item.put("errorKind","unavailable"); }
         } else if(!supported && billingTransport==null) item.put("errorKind",java.util.Arrays.asList("qoder_cn","workbuddy","workbuddy-ai","raccoon","trae-cn","trae-international","loomy","antigravity").contains(id)?"not_provided":"unsupported");
         else try { JSONObject allowance=safeAllowance(id,fetchBillingAllowance(id,a)); if(allowance==null) item.put("errorKind","unknown"); else item.put("allowance",allowance); }
-        catch(CatPawAuth.AccountFailure e) { item.put("errorKind",e.expired()?"sign_in_required":"unavailable"); }
-        catch(DoubaoWorkAuth.Failure e) { item.put("errorKind",e.signInExpired?"sign_in_required":e.captchaRequired?"forbidden":"unavailable"); }
-        catch(WorkBuddyAllowance.Failure e) { item.put("errorKind",e.kind); }
-        catch(Exception e) { item.put("errorKind","unavailable"); }
+        catch(CatPawAuth.AccountFailure e) {
+            item.put("errorKind", e.expired() ? "sign_in_required" : "unavailable")
+                    .put("failureKind", FailureLayers.name(FailureLayers.http(e.httpStatus)));
+        }
+        catch(DoubaoWorkAuth.Failure e) {
+            item.put("errorKind", e.signInExpired ? "sign_in_required" : e.captchaRequired ? "forbidden" : "unavailable")
+                    .put("failureKind", FailureLayers.name(FailureLayers.http(e.status)));
+        }
+        catch(WorkBuddyAllowance.Failure e) {
+            item.put("errorKind", e.kind).put("failureKind", FailureLayers.name(e.failureKind));
+        }
+        catch(CopilotAuth.TypedAuthException e) {
+            item.put("errorKind", e.needsSignIn ? "sign_in_required" : "unavailable")
+                    .put("failureKind", FailureLayers.name(FailureLayers.http(e.status)));
+        }
+        catch(Exception e) {
+            item.put("errorKind", "unavailable").put("failureKind", FailureLayers.transportName(e));
+        }
         if(Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
         if(billingTransport==null) {
             String accId = a.optString("id", "").trim();
@@ -3929,7 +4959,8 @@ public class GatewayServer extends NanoHTTPD {
                         JSONObject a = enabledAccounts.get(i);
                         if (billingAccountCurrent(id, a)) {
                             JSONObject fallback = new JSONObject().put("accountId", a.optString("id", ""))
-                                    .put("name", a.optString("name", "")).put("errorKind", "unavailable");
+                                    .put("name", a.optString("name", "")).put("errorKind", "unavailable")
+                                    .put("failureKind", FailureLayers.name(FailureLayers.Kind.TIMEOUT));
                             String cachedDn = cachedBillingDisplayNameOnly(id, a, snapshotEpochs);
                             if (!cachedDn.isEmpty()) fallback.put("displayName", cachedDn);
                             ordered[i] = fallback;
@@ -4194,6 +5225,22 @@ public class GatewayServer extends NanoHTTPD {
             snapshotEpochs = new HashMap<>(displayNameEpochs());
         }
         JSONArray snapshotAccounts = snapshot.optJSONArray("accounts");
+        List<String> accountIds = session.getParameters().get("accountId");
+        if (accountIds != null) {
+            if (accountIds.isEmpty() || accountIds.size() > 32
+                    || accountIds.stream().anyMatch(value -> value == null || value.isEmpty() || value.length() > 256)) {
+                return errorResponse(400, "Invalid account filter");
+            }
+            Set<String> requested = new HashSet<>(accountIds);
+            JSONArray selected = new JSONArray();
+            for (int i = 0; snapshotAccounts != null && i < snapshotAccounts.length(); i++) {
+                JSONObject account = snapshotAccounts.optJSONObject(i);
+                if (qoderEnabled(account) && requested.contains(account.optString("id"))) selected.put(account);
+            }
+            if (selected.length() == 0) return errorResponse(404, "Accounts unavailable");
+            snapshot.put("accounts", selected);
+            snapshotAccounts = selected;
+        }
         int enabledCount = 0;
         for (int i = 0; snapshotAccounts != null && i < snapshotAccounts.length(); i++) {
             if (qoderEnabled(snapshotAccounts.optJSONObject(i))) enabledCount++;
@@ -4202,7 +5249,11 @@ public class GatewayServer extends NanoHTTPD {
         long softMarginMs = Math.min(1500L, Math.max(100L, totalTimeoutMs / 5L));
         long softDeadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(50L, totalTimeoutMs - softMarginMs));
         final Object billingOperation=new Object();
-        if(billingBusyMap().putIfAbsent(id,billingOperation)!=null) return errorResponse(409,"Provider busy");
+        if (billingBusyMap().putIfAbsent(id, billingOperation) != null) {
+            Response busy = errorResponse(409, "Provider busy");
+            busy.addHeader("Retry-After", "1");
+            return busy;
+        }
         java.util.concurrent.FutureTask<JSONObject> task=new java.util.concurrent.FutureTask<>(() -> billingSnapshot(id,snapshot,snapshotEpochs,softDeadlineNs));
         try { dispatchBilling(id, billingOperation, task); }
         catch(Throwable failure) { billingBusyMap().remove(id,billingOperation); return errorResponse(503,"Billing unavailable"); }
@@ -4234,13 +5285,22 @@ public class GatewayServer extends NanoHTTPD {
                     for(int j=0;original!=null && j<original.length();j++) { JSONObject a=original.optJSONObject(j);
                         if(qoderEnabled(a) && !billingAccountCurrent(id,a)) return errorResponse(409,"Provider accounts changed"); }
                 }
+                providerDiagnostics().recordQuota(id, filtered, enabledCount == 0);
                 return jsonResponse(result);
             }
         }
-        catch(java.util.concurrent.TimeoutException timeout) { task.cancel(true); return errorResponse(504,"Billing timed out"); }
-        catch(java.util.concurrent.ExecutionException ee) {
+        catch (java.util.concurrent.TimeoutException timeout) {
+            task.cancel(true);
+            providerDiagnostics().recordQuotaFailure(id, FailureLayers.Kind.TIMEOUT);
+            return errorResponse(504,"Billing timed out");
+        }
+        catch (java.util.concurrent.ExecutionException ee) {
             billingBusyMap().remove(id,billingOperation);
-            if(ee.getCause() instanceof java.util.concurrent.TimeoutException) return errorResponse(504,"Billing timed out");
+            if (ee.getCause() instanceof java.util.concurrent.TimeoutException) {
+                providerDiagnostics().recordQuotaFailure(id, FailureLayers.Kind.TIMEOUT);
+                return errorResponse(504,"Billing timed out");
+            }
+            providerDiagnostics().recordQuotaFailure(id, FailureLayers.transport(ee.getCause()));
             return errorResponse(503,"Billing unavailable");
         }
         catch(Exception e) { return errorResponse(503,"Billing unavailable"); }
@@ -6460,8 +7520,11 @@ public class GatewayServer extends NanoHTTPD {
         final RequestContext request;
         try {
             JSONObject failover=failoverJson();
+            String explicitSession = pickSession(session.getHeaders());
+            String presented = presentedKey(session);
             request=new RequestContext(session.getUri(),NetworkPolicy.capture(),
-                    RequestTiming.requestMillis(failover), currentQuirksSnapshot(), affinity().fingerprint(pickSession(session.getHeaders())), affinity().fingerprint(presentedKey(session).isEmpty()?"local-anonymous":presentedKey(session)), affinityEpoch);
+                    RequestTiming.requestMillis(failover), currentQuirksSnapshot(), affinity().fingerprint(explicitSession), affinity().fingerprint(presented.isEmpty()?"local-anonymous":presented), affinityEpoch);
+            request.copilotConversationScope = copilotConversationScope(session, presented, explicitSession);
         } catch (RuntimeException | Error failed) {
             gate.leave();
             notifyRequestActivity();
@@ -7032,6 +8095,17 @@ public class GatewayServer extends NanoHTTPD {
                 return jsonResponse(ret);
             }
 
+            if ("/api/providers/diagnostics".equals(uri)) {
+                if (session.getMethod() != Method.GET) return errorResponse(405, "GET required");
+                if (!isLocalRequest(session)) return errorResponse(403, "Loopback only");
+                JSONArray configProviders = configJson.optJSONArray("providers");
+                JSONObject snapshot = providerDiagnostics().snapshot(configProviders);
+                attachRefreshFenceDiagnostics(snapshot, configProviders);
+                Response response = jsonResponse(snapshot);
+                response.addHeader("Cache-Control", "no-store");
+                return response;
+            }
+
             // 2.5 配额与用量看板（本地统计）
             // 用量账本：真实 per-request 记账（口径对齐上游 usage.Totals）
             if ("/api/usage".equals(uri) || "/api/usage/summary".equals(uri)
@@ -7051,9 +8125,21 @@ public class GatewayServer extends NanoHTTPD {
 
                 if ("/api/usage/heatmap".equals(uri)) return jsonResponse(UsageLedger.heatmap());
                 if ("/api/usage/csv".equals(uri)) {
-                    String csv = UsageLedger.csv(udays);
-                    Response r = newFixedLengthResponse(Status.OK, "text/csv; charset=UTF-8", csv);
-                    r.addHeader("Content-Disposition", "attachment; filename=\"usage-" + udays + "d.csv\"");
+                    UsageLedger.CsvQuery query;
+                    try {
+                        query = UsageLedger.CsvQuery.fromParameters(up);
+                    } catch (IllegalArgumentException badParam) {
+                        return errorResponse(400, "导出参数无效：" + badParam.getMessage());
+                    }
+                    UsageLedger.CsvResult res = UsageLedger.exportCsv(query);
+                    Response r = newFixedLengthResponse(Status.OK, "text/csv; charset=UTF-8", res.content);
+                    r.addHeader("Content-Disposition", "attachment; filename=\"" + res.suggestedFileName + "\"");
+                    r.addHeader("Cache-Control", "no-store");
+                    r.addHeader("X-AllIn-Export-Rows", String.valueOf(res.rows));
+                    r.addHeader("X-AllIn-Export-Truncated", String.valueOf(res.truncated));
+                    r.addHeader("X-AllIn-Export-Filename", res.suggestedFileName);
+                    r.addHeader("Access-Control-Expose-Headers",
+                            "Content-Disposition, X-AllIn-Export-Rows, X-AllIn-Export-Truncated, X-AllIn-Export-Filename");
                     addCorsHeaders(r);
                     return r;
                 }
@@ -7855,6 +8941,7 @@ public class GatewayServer extends NanoHTTPD {
                     ret.put("url", flow.authorizeUrl);
                     ret.put("flowId", flow.flowId);
                     ret.put("site", flow.site);
+                    ret.put("login", flow.login);
                     ret.put("intervalMs", flow.intervalMs);
                     ret.put("deadline", flow.deadline);
                 } catch (Exception e) {
@@ -7883,18 +8970,29 @@ public class GatewayServer extends NanoHTTPD {
                     if (pr.account != null && !pr.account.isEmpty()) ret.put("account", pr.account);
                     if ("ready".equals(pr.status) && pr.signIn != null) {
                         String site = zcodeSiteForBase(pr.signIn.base);
-                        // 有 api key 才算真正可用；没有 key 只有 jwt 时提示订阅
-                        if (pr.signIn.key == null || pr.signIn.key.isEmpty()) {
+                        boolean hasStaticKey = pr.signIn.key != null && !pr.signIn.key.isEmpty();
+                        boolean hasPat = pr.signIn.pat && pr.signIn.patApiKeyId != null && !pr.signIn.patApiKeyId.isEmpty()
+                                && pr.signIn.bizToken != null && !pr.signIn.bizToken.isEmpty();
+                        // 有静态 API Key 或 ZCode 4.0 PAT 定位信息才算可用；都没有时提示订阅
+                        if (!hasStaticKey && !hasPat) {
                             ret.put("ok", false);
                             ret.put("status", "no-plan");
                             ret.put("error", "该账号没有 GLM Coding Plan（ZCode 的免费额度只能用 App 自身会话，不支持 API Key 方式）");
                             return jsonResponse(ret);
                         }
-                        // 同名同账号已经在池里：不再重复入池，回一个 duplicate 状态让原生层提示
                         String zcName = (pr.account == null || pr.account.isEmpty())
                                 ? ("ZCode " + ("bigmodel".equals(site) ? "BigModel" : "Z.ai")) : pr.account;
-                        JSONObject zcDup = findDuplicateAccount(getProviderById("zcode"), zcName, pr.signIn.key);
-                        if (zcDup != null) {
+                        JSONObject zcDup = findZCodeDuplicate(getProviderById("zcode"), site, pr.signIn);
+                        boolean wasPat = zcDup != null && zcDup.optBoolean("pat", false);
+                        boolean patRefresh = zcDup != null && (wasPat != hasPat || (hasPat && (
+                                !java.util.Objects.equals(pr.signIn.bizToken, zcDup.optString("bizToken", ""))
+                                || !java.util.Objects.equals(pr.signIn.patOrigin, zcDup.optString("patOrigin", ""))
+                                || !java.util.Objects.equals(pr.signIn.patOrg, zcDup.optString("patOrg", ""))
+                                || !java.util.Objects.equals(pr.signIn.patProject, zcDup.optString("patProject", ""))
+                                || !java.util.Objects.equals(pr.signIn.patApiKeyId, zcDup.optString("patApiKeyId", ""))
+                                || !java.util.Objects.equals(pr.signIn.device, zcDup.optString("device", ""))
+                                || !java.util.Objects.equals(pr.signIn.jwt, zcDup.optString("jwt", "")))));
+                        if (zcDup != null && !patRefresh) {
                             String dupMsg = "ZCode 池内已经有同名同账号「"
                                     + zcDup.optString("name", zcName) + "」了，本次未重复加入。";
                             ret.put("ok", false);
@@ -7905,9 +9003,7 @@ public class GatewayServer extends NanoHTTPD {
                             return jsonResponse(ret);
                         }
 
-                        String accId = addZCodeKey(site, pr.signIn.key,
-                                pr.signIn.plan, pr.account,
-                                pr.signIn.jwt, pr.signIn.device);
+                        String accId = addZCodeAccount(site, pr.signIn, pr.account);
                         if (!accountAddSucceeded(accId)) {
                             ret.put("ok", false);
                             ret.put("error", "账号凭据已取到，但配置写入失败，未加入账号池，请重试");
@@ -8257,7 +9353,8 @@ public class GatewayServer extends NanoHTTPD {
                     if (pr.error != null && !pr.error.isEmpty()) ret.put("hint", pr.error);
                     if ("ready".equals(pr.status) && pr.signIn != null) {
                         MiniMaxAuth.SignIn si = pr.signIn;
-                        String accName = si.userId.isEmpty() ? "MiniMax Code 账号" : si.userId;
+                        String label = (si.displayName != null && !si.displayName.isEmpty()) ? si.displayName : si.userId;
+                        String accName = (label == null || label.isEmpty()) ? "MiniMax Code 账号" : label;
                         JSONObject dup = findDuplicateAccount(getProviderById("minimax-code"), accName, si.refresh);
                         if (dup != null) {
                             ret.put("ok", false);
@@ -9376,9 +10473,30 @@ public class GatewayServer extends NanoHTTPD {
                     return jsonResponse(new JSONObject().put("ok",true).put("provider",provId).put("count",list.length()).put("models",list).put("message","成功同步 Loomy 官方模型目录"));
                 }
                 String token = "";
+                JSONObject zcodePatAccount = null;
                 JSONArray accounts = prov.optJSONArray("accounts");
                 if (accounts != null && accounts.length() > 0) {
                     for (int i=0; i<accounts.length(); i++) { JSONObject a=accounts.optJSONObject(i); if (qoderEnabled(a) && !a.optString("token", "").trim().isEmpty()) { token=a.optString("token", ""); break; } }
+                    if (token.isEmpty() && "zcode".equals(provId)) {
+                        for (int i=0; i<accounts.length(); i++) {
+                            JSONObject a = accounts.optJSONObject(i);
+                            if (qoderEnabled(a) && ZCodeAuth.hasPatLocation(a)) {
+                                try {
+                                    token = ZCodeAuth.resolveAccountKey(a);
+                                    zcodePatAccount = a;
+                                    break;
+                                } catch (Exception patErr) {
+                                    int st = (patErr instanceof ZCodeAuth.ServiceException
+                                            && (((ZCodeAuth.ServiceException) patErr).status == 401
+                                            || ((ZCodeAuth.ServiceException) patErr).status == 403
+                                            || ((ZCodeAuth.ServiceException) patErr).status == 404)) ? 401 : 502;
+                                    return errorResponse(st, st == 401
+                                            ? "ZCode 登录态已过期，请重新登录 BigModel/Z.ai 后再同步模型"
+                                            : "ZCode 项目访问令牌获取失败，请检查网络后重试");
+                                }
+                            }
+                        }
+                    }
                 }
                 if (token.isEmpty()) {
                     JSONArray keys = prov.optJSONArray("keys");
@@ -9529,14 +10647,16 @@ public class GatewayServer extends NanoHTTPD {
                     r1.put("message", "成功从 Antigravity 拉到 " + fetched.size() + " 个模型（同系列思考档位已合并）");
                     return jsonResponse(r1);
                 } else if ("zcode".equals(provId)) {
-                    fetched = fetchZCodeModels(prov.optString("baseUrl", ""), token);
+                    String catalogBase = zcodePatAccount == null ? prov.optString("baseUrl", "") : zcodePatBase(zcodePatAccount);
+                    fetched = fetchZCodeModels(catalogBase, token, zcodePatAccount);
                     // ZCode's own provider config declares each model's reasoning levels, context
                     // window, output ceiling and image support; upstream reads it for the same
                     // reason. Only the ids this sync actually lists are carried forward, so the
                     // saved catalog stays exactly as wide as the list, and a read that fails keeps
                     // every capability already known instead of widening or shrinking anything.
                     JSONObject zcodeMeta = carriedZCodeCapabilities(prov, fetched);
-                    syncZCodeCapabilities(prov.optString("baseUrl", ""), zcodeSyncDevice(prov, token), zcodeMeta);
+                    syncZCodeCapabilities(catalogBase, zcodePatAccount == null
+                            ? zcodeSyncDevice(prov, token) : zcodePatAccount.optString("device", ""), zcodeMeta);
                     for (java.util.Iterator<String> key = zcodeMeta.keys(); key.hasNext(); ) {
                         String model = key.next();
                         modelMeta.put(model, zcodeMeta.opt(model));
@@ -10232,21 +11352,27 @@ public class GatewayServer extends NanoHTTPD {
                     // 同上：候选里没有任何账号能服务它，但上游对每个可用账号都点名关了它、且其中
                     // 一个账号的额度确实用尽 —— 那是额度，答 429 让路由组换家并歇着这个账号。
                     JSONObject qoderSpent = qoderDisabledModelQuota(requestedModel);
-                    if (qoderSpent != null)
+                    if (qoderSpent != null) {
+                        providerDiagnostics().recordRoutingFailure("qoder_cn", FailureLayers.Kind.QUOTA);
                         return errorResponse(qoderSpent.optInt("status", 429), qoderSpent.optString("error", ""));
+                    }
                     if (requestedModel != null && requestedModel.startsWith("group/") && !groupsEnabled()) {
                         return errorResponse(403, "路由组未启用（默认关闭）：请直接使用 provider/model 选具体模型，"
                                 + "或在面板「路由」页打开路由组再调用 " + requestedModel);
                     }
                     // 区分「供应商根本不存在（写错模型名）」和「供应商在但没有可用凭据」
                     String pid = providerIdOf(requestedModel);
-                    if (pid == null) return errorResponse(400, "裸模型未匹配可用供应商: " + requestedModel
-                            + "；请使用 provider/model，或在路由页按需启用裸模型兜底");
+                    if (pid == null) {
+                        providerDiagnostics().recordRoutingFailure(null, FailureLayers.Kind.NO_CANDIDATE);
+                        return errorResponse(400, "裸模型未匹配可用供应商: " + requestedModel
+                                + "；请使用 provider/model，或在路由页按需启用裸模型兜底");
+                    }
                     if (pid != null && getProviderById(pid) == null) {
                         return errorResponse(404, "未知供应商: " + pid
                                 + "（模型要写成 provider/model，供应商列表见 /api/providers）");
                     }
-                    JSONObject missing=pid==null?null:getProviderById(pid);
+                    providerDiagnostics().recordRoutingFailure(pid, FailureLayers.Kind.NO_CANDIDATE);
+                    JSONObject missing=getProviderById(pid);
                     if (missing!=null && "deepseek-web".equals(missing.optString("protocol")) && !providerHasCredential(missing))
                         return errorResponse(401,"请先添加网页账号: " + pid);
                     return errorResponse(400, "No available API Key or active account for model: " + requestedModel
@@ -10424,14 +11550,30 @@ public class GatewayServer extends NanoHTTPD {
         }
         try(NetworkPolicy.Scope scope=NetworkPolicy.use(network)) {
             MiniMaxLifecycle.Lease lease=refreshMiniMaxLease(observed,false,null);
-            // CheckinCenter evaluates this under the configuration monitor, before its durable write.
-            java.util.function.BooleanSupplier canCommit=()->incarnation==accountIncarnation("minimax-code",identity)
-                    && minimaxLifecycle().isCurrent(lease);
             synchronized(this) {
-                if(stopping || backupRetired || !canCommit.getAsBoolean()) throw new IOException("MiniMax account changed");
+                if(stopping || backupRetired || incarnation!=accountIncarnation("minimax-code",identity)
+                        || !minimaxLifecycle().isCurrent(lease)) throw new IOException("MiniMax account changed");
             }
-            String token=lease.credentials.access,uid=account.optString("uid","");
-            JSONObject raw=miniMaxAuxTransport==null ? MiniMaxAuth.checkin(token,uid) : miniMaxAuxTransport.checkin(token,uid);
+            String uid=account.optString("uid","");
+            JSONObject raw=miniMaxAuxTransport==null ? MiniMaxAuth.checkin(lease.credentials.access,uid) : miniMaxAuxTransport.checkin(lease.credentials.access,uid);
+            if(raw!=null && raw.optBoolean("_authRefusedBeforeClaim",false)) {
+                MiniMaxLifecycle.Lease renewed=null;
+                try { renewed=refreshMiniMaxLease(lease,true,null); } catch(Exception ignored) { }
+                if(renewed!=null && renewed.credentials!=null
+                        && !renewed.credentials.access.equals(lease.credentials.access)) {
+                    lease=renewed;
+                    synchronized(this) {
+                        if(stopping || backupRetired || incarnation!=accountIncarnation("minimax-code",identity)
+                                || !minimaxLifecycle().isCurrent(lease)) throw new IOException("MiniMax account changed");
+                    }
+                    raw=miniMaxAuxTransport==null ? MiniMaxAuth.checkin(lease.credentials.access,uid) : miniMaxAuxTransport.checkin(lease.credentials.access,uid);
+                }
+                if(raw!=null) raw.remove("_authRefusedBeforeClaim");
+            }
+            // CheckinCenter evaluates this under the configuration monitor, before its durable write.
+            final MiniMaxLifecycle.Lease finalLease=lease;
+            java.util.function.BooleanSupplier canCommit=()->incarnation==accountIncarnation("minimax-code",identity)
+                    && minimaxLifecycle().isCurrent(finalLease);
             return new CheckinCenter.MiniMaxAttempt(raw,canCommit);
         }
     }
@@ -10572,9 +11714,50 @@ public class GatewayServer extends NanoHTTPD {
      * 用 GLM Coding Plan 的 OpenAI 兼容地址（api.z.ai/api/coding/paas/v4），
      * 这样能直接复用现有的 OpenAI 通道，不需要请求体协议转换。
      */
+    private JSONObject findZCodeDuplicate(JSONObject zc, String site, ZCodeAuth.SignIn si) {
+        if (zc == null || si == null) return null;
+        JSONArray accounts = zc.optJSONArray("accounts");
+        String uid = si.uid == null ? "" : si.uid.trim();
+        String patId = si.patApiKeyId == null ? "" : si.patApiKeyId.trim();
+        String staticKey = si.key == null ? "" : si.key.trim();
+        for (int i = 0; accounts != null && i < accounts.length(); i++) {
+            JSONObject a = accounts.optJSONObject(i);
+            if (a == null) continue;
+            String oldSite = a.optString("site", "").trim();
+            if (oldSite.isEmpty() && ZCodeAuth.hasPatLocation(a)) oldSite = zcodeSiteForBase(zcodePatBase(a));
+            if (!oldSite.isEmpty() && !site.equals(oldSite)) continue;
+            if (!staticKey.isEmpty() && staticKey.equals(a.optString("token", "").trim())) return a;
+            if (!site.equals(oldSite)) continue;
+            String oldUid = a.optString("uid", "").trim();
+            if (!uid.isEmpty() && !oldUid.isEmpty()) {
+                if (uid.equals(oldUid)) return a;
+                continue;
+            }
+            if (!patId.isEmpty() && patId.equals(a.optString("patApiKeyId", "").trim())
+                    && java.util.Objects.equals(si.patOrg, a.optString("patOrg", ""))
+                    && java.util.Objects.equals(si.patProject, a.optString("patProject", ""))) return a;
+        }
+        return null;
+    }
+
     private synchronized String addZCodeKey(String site, String key, String plan, String account,
                                             String jwt, String device) {
+        ZCodeAuth.SignIn si = new ZCodeAuth.SignIn();
+        si.key = key;
+        si.plan = plan;
+        si.jwt = jwt;
+        si.device = device;
+        return addZCodeAccount(site, si, account);
+    }
+
+    private synchronized String addZCodeAccount(String site, ZCodeAuth.SignIn si, String account) {
         try {
+            String key = si.key == null ? "" : si.key;
+            String plan = si.plan;
+            String jwt = si.jwt;
+            String device = si.device;
+            boolean isPat = si.pat && si.patApiKeyId != null && !si.patApiKeyId.isEmpty()
+                    && si.bizToken != null && !si.bizToken.isEmpty();
             JSONObject staged=new JSONObject(configJson.toString());
             JSONArray providers = staged.optJSONArray("providers");
             if (providers == null) {
@@ -10620,26 +11803,28 @@ public class GatewayServer extends NanoHTTPD {
                 keys = new JSONArray();
                 zc.put("keys", keys);
             }
-            boolean exists = false;
-            for (int i = 0; i < keys.length(); i++) {
-                if (key.equals(keys.optString(i))) {
-                    exists = true;
-                    break;
+            if (!isPat && !key.isEmpty()) {
+                boolean exists = false;
+                for (int i = 0; i < keys.length(); i++) {
+                    if (key.equals(keys.optString(i))) {
+                        exists = true;
+                        break;
+                    }
                 }
+                if (!exists) keys.put(key);
             }
-            if (!exists) keys.put(key);
 
             JSONArray accounts = zc.optJSONArray("accounts");
             if (accounts == null) {
                 accounts = new JSONArray();
                 zc.put("accounts", accounts);
             }
-            // ZCode 同一账号重复登录：不再重复入池，直接复用已有条目
+            JSONArray beforeAccounts = new JSONArray(accounts.toString());
+            // ZCode 同一账号重复登录：不再重复入池，直接复用并补齐/刷新凭据
             String zcName = (account == null || account.isEmpty())
                     ? ("ZCode " + ("bigmodel".equals(site) ? "BigModel" : "Z.ai")) : account;
-            JSONObject zcDup = findDuplicateAccount(zc, zcName, key);
+            JSONObject zcDup = findZCodeDuplicate(zc, site, si);
             if (zcDup != null) {
-                // 老账号只存了 API Key：补上 session JWT，否则 gift 额度永远花不到
                 boolean patched = false;
                 if (jwt != null && !jwt.isEmpty() && !jwt.equals(zcDup.optString("jwt", ""))) {
                     zcDup.put("jwt", jwt);
@@ -10649,7 +11834,46 @@ public class GatewayServer extends NanoHTTPD {
                     zcDup.put("device", device);
                     patched = true;
                 }
+                if (si.uid != null && !si.uid.isEmpty() && !si.uid.equals(zcDup.optString("uid", ""))) {
+                    zcDup.put("uid", si.uid);
+                    patched = true;
+                }
+                if (plan != null && !plan.isEmpty() && !plan.equals(zcDup.optString("plan", ""))) {
+                    zcDup.put("plan", plan);
+                    patched = true;
+                }
+                if (isPat) {
+                    ZCodeAuth.evictProjectTokenIfChanged(zcDup, si.patOrigin, si.patOrg, si.patProject, si.patApiKeyId, si.bizToken);
+                    zcDup.put("site", site);
+                    zcDup.put("pat", true);
+                    zcDup.put("patOrigin", si.patOrigin);
+                    zcDup.put("patOrg", si.patOrg);
+                    zcDup.put("patProject", si.patProject);
+                    zcDup.put("patApiKeyId", si.patApiKeyId);
+                    zcDup.put("bizToken", si.bizToken);
+                    zcDup.put("token", "");
+                    zcDup.put("enabled", true);
+                    patched = true;
+                } else if (!key.isEmpty()) {
+                    if (ZCodeAuth.hasPatLocation(zcDup) || zcDup.has("pat")) {
+                        ZCodeAuth.evictProjectToken(zcDup);
+                        zcDup.remove("pat");
+                        zcDup.remove("patOrigin");
+                        zcDup.remove("patOrg");
+                        zcDup.remove("patProject");
+                        zcDup.remove("patApiKeyId");
+                        zcDup.remove("bizToken");
+                        patched = true;
+                    }
+                    if (!key.equals(zcDup.optString("token", "")) || !site.equals(zcDup.optString("site", ""))) {
+                        zcDup.put("token", key);
+                        zcDup.put("site", site);
+                        zcDup.put("enabled", true);
+                        patched = true;
+                    }
+                }
                 if (patched) {
+                    AccountPoolPolicy.synchronizeKeys(zc, beforeAccounts);
                     if (!saveConfig(staged)) throw new IOException("配置保存失败，重复账号未更新");
                 }
                 return zcDup.optString("id", "zc_dup");
@@ -10659,8 +11883,17 @@ public class GatewayServer extends NanoHTTPD {
             JSONObject acc = new JSONObject();
             acc.put("id", accId);
             acc.put("name", zcName);
-            acc.put("token", key);
+            acc.put("token", isPat ? "" : key);
             acc.put("site", site);
+            if (si.uid != null && !si.uid.isEmpty()) acc.put("uid", si.uid);
+            if (isPat) {
+                acc.put("pat", true);
+                acc.put("patOrigin", si.patOrigin);
+                acc.put("patOrg", si.patOrg);
+                acc.put("patProject", si.patProject);
+                acc.put("patApiKeyId", si.patApiKeyId);
+                acc.put("bizToken", si.bizToken);
+            }
             // session JWT 是花 gift / Start Plan 额度的唯一凭据，必须一起存
             if (jwt != null && !jwt.isEmpty()) acc.put("jwt", jwt);
             if (device != null && !device.isEmpty()) acc.put("device", device);
@@ -11488,7 +12721,8 @@ public class GatewayServer extends NanoHTTPD {
                                 : ("read_timeout".equals(reason) ? "timeout"
                                 : ("conversion_validation_failed".equals(reason) ? "protocol"
                                 : ("upstream_explicit_error".equals(reason) ? "http_rejection"
-                                : (first >= 0 ? "eof" : "no_http_status")))));
+                                : ("output_loop_detected".equals(reason) ? "loop"
+                                : (first >= 0 ? "eof" : "no_http_status"))))));
                         row.bridgeStatus = "conversion_validation_failed".equals(reason) ? "failed" : "upstream_aborted";
                     }
                     row.deliveryStatus = cancelled ? "cancelled" : "failed";
@@ -11530,6 +12764,7 @@ public class GatewayServer extends NanoHTTPD {
             private final java.io.BufferedReader reader =
                     new BoundedSseReader(new java.io.InputStreamReader(upstreamIs,
                             java.nio.charset.Charset.forName("UTF-8")));
+            private final StreamLoopGuard loopGuard = new StreamLoopGuard();
             private byte[] buf = new byte[0];
             private int pos = 0, eventCount = 0;
             private boolean done = false, committed = false, closed = false, success = false, sawDone = false;
@@ -11729,6 +12964,18 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     eventCount++;
                     if (row != null) absorbUsage(row, chunk.optJSONObject("usage"));
+                    if (!chunk.has("error") || chunk.isNull("error")) {
+                        StreamLoopGuard.Trip loopTrip = loopGuard.feedSseJson(chunk);
+                        if (loopTrip != null) {
+                            done = true;
+                            streamErrorDetail = loopTrip.diagnosticMessage();
+                            recordRowSseTerminal(row, false);
+                            recordRowFailureMeta(row, "read_response_body", "loop", "output_loop_detected");
+                            try { reader.close(); } catch (IOException ignored) {}
+                            disconnectInferenceConnection(conn, affinityRequest);
+                            return end(state.onError(streamErrorDetail));
+                        }
+                    }
                     java.util.List<String> events = state.onChunk(chunk);
                     if (state.isClosed()) { done = true; return end(events); }
                     if (emit(events)) return true;
@@ -11852,6 +13099,7 @@ public class GatewayServer extends NanoHTTPD {
             private boolean writeStarted;
             private boolean readComplete;
             private final BoundedSseReader reader = new BoundedSseReader(new InputStreamReader(upstreamIs, java.nio.charset.StandardCharsets.UTF_8));
+            private final StreamLoopGuard loopGuard = new StreamLoopGuard();
             private ByteArrayInputStream currentChunkIs = null;
             private boolean flushedTail = false;
             private boolean sawDone = false;
@@ -12182,6 +13430,20 @@ public class GatewayServer extends NanoHTTPD {
                             if (aliasChunk != null && !aliasChunk.isEmpty() && chunk.has("model")) {
                                 chunk.put("model", aliasChunk);
                                 touched = true;
+                            }
+                            if (!chunk.has("error") || chunk.isNull("error")) {
+                                StreamLoopGuard.Trip loopTrip = loopGuard.feedSseJson(chunk);
+                                if (loopTrip != null) {
+                                    sawError = true;
+                                    emittedTerminalError = true;
+                                    streamErrorDetail = loopTrip.diagnosticMessage();
+                                    recordRowSseTerminal(uRow, false);
+                                    recordRowFailureMeta(uRow, "read_response_body", "loop", "output_loop_detected");
+                                    try { reader.close(); } catch (IOException ignored) {}
+                                    disconnectInferenceConnection(upstreamConn, affinityRequest);
+                                    currentChunkIs = new ByteArrayInputStream(openAiStreamError(streamErrorDetail).getBytes("UTF-8"));
+                                    return currentChunkIs.read();
+                                }
                             }
                             if (touched) restored = "data: " + chunk.toString();
                         } catch (PrivacyMasker.PrivacyException failure) {
@@ -12790,7 +14052,7 @@ public class GatewayServer extends NanoHTTPD {
                 for (CommercialKeyPool.Credential c : target.commercialCandidates) addSecretValue(collected, c.secret());
             }
             if (target.account != null) {
-                for (String k : new String[]{"token", "access", "accessToken", "refresh", "refreshToken", "idToken", "secret", "apiKey", "cookie"}) {
+                for (String k : new String[]{"token", "access", "accessToken", "bizToken", "refresh", "refreshToken", "idToken", "secret", "apiKey", "cookie"}) {
                     addSecretValue(collected, target.account.optString(k, ""));
                 }
             }
@@ -13580,6 +14842,7 @@ public class GatewayServer extends NanoHTTPD {
     }
     private static boolean accountSwitchAllowed(Attempt attempt) {
         if(attempt==null || attempt.executionUnknown || attempt.protocolFailure || attempt.stopFallback)return false;
+        if(attempt.zcodePatUnavailable) return !attempt.sent;
         if(attempt.localRejection && !"Account is in rate-limit cooldown".equals(attempt.body))return false;
         return attempt.status==429 || attempt.status==402 || attempt.status==401;
     }
@@ -14404,6 +15667,7 @@ public class GatewayServer extends NanoHTTPD {
             List<RouteTarget> remaining = new ArrayList<RouteTarget>(roundCandidates);
             java.util.Set<String> triedRefs = new java.util.HashSet<String>();
             java.util.Set<String> logicalTargets=new java.util.HashSet<>();
+            java.util.Set<String> unreachedWays=new java.util.HashSet<String>();
             for (int ci = 0; !remaining.isEmpty(); ci++) {
                 long quotaCheckAt = System.currentTimeMillis();
                 for (java.util.Iterator<RouteTarget> it = remaining.iterator(); it.hasNext();) {
@@ -14606,8 +15870,16 @@ public class GatewayServer extends NanoHTTPD {
                             break;
                         }
                     }
-                    if(!last.ok)last.response=visibleCooldown(last,target,guardResult);
-                    if(!last.ok && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
+                    boolean skipBare429Cooldown = false;
+                    if (!last.ok && !last.localRejection && target != null && "antigravity".equals(target.providerId)
+                            && AntigravityAuth.isBare429(last.status, last.retryAfter, last.body)
+                            && request != null) {
+                        String bareIdentity = CredentialIdentity.credential(
+                                target.providerId, target.baseUrl, null, target.account, target.apiKey);
+                        skipBare429Cooldown = !request.claimAntigravityBare429Cooldown(bareIdentity);
+                    }
+                    if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
+                    if(!last.ok && !skipBare429Cooldown && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
                         rememberAccountRefusal(target,last);
                     if (last.ok) {
                         success = true;
@@ -14636,7 +15908,7 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     terminalStatus = last.status > 0 ? last.status : 502;
                     terminalError = last.body == null ? "upstream failed" : last.body;
-                    if (!enabled || (last.localRejection && !last.zcodePlanDenied && !((workBuddyPoolAccount(target) || (request!=null && request.accountConversation)) && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
+                    if (!enabled || (last.localRejection && !last.zcodePlanDenied && !last.zcodePatUnavailable && !((workBuddyPoolAccount(target) || (request!=null && request.accountConversation)) && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
                     if(last.safeZcodeRejection) break;
                     if("raccoon".equals(target.providerId) && last.sent) {
                         if(last.status<=0 || last.failure!=null && last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION)
@@ -14654,7 +15926,21 @@ public class GatewayServer extends NanoHTTPD {
                         if(target.commercialCredential!=null)
                             pool.cool(CommercialKeyPool.Scope.KEY,commercialScope(target),target.commercialCredential.credentialId,target.upstreamModel,retryAt);
                     }
+                    boolean preSendTransport = isPreSendTransportFailure(last);
+                    boolean proxyOrTlsCorruption = isLocalProxyOrTlsCorruption(last);
                     if (commercial) {
+                        if (proxyOrTlsCorruption) {
+                            // 本机代理或中间 TLS 分片损坏（bad record MAC 等）说明请求未触达上游，
+                            // 不冷却任何商业密钥或供应商，直接切换下一候选路径。
+                            break;
+                        }
+                        if (preSendTransport) {
+                            // 发包前建连/DNS/证书握手即失败（零请求字节外发，且非本机代理损坏）：
+                            // 按中继站自身不可达冷却供应商并切备，避免每次请求反复撞死站（对齐 magpie unreached.go）。
+                            pool.cool(CommercialKeyPool.Scope.PROVIDER, scope, null, target.upstreamModel,
+                                    System.currentTimeMillis() + REST_FAIL_MS);
+                            break;
+                        }
                         if (last.status >= 300 && last.status < 400) return last.response;
                         CommercialKeyPool.Decision decision = CommercialKeyPool.classify(last.status, null, last.body, false);
                         if (decision.scope != CommercialKeyPool.Scope.NONE) {
@@ -14668,17 +15954,31 @@ public class GatewayServer extends NanoHTTPD {
                         if (!decision.routeFallback && !safeRejection) return last.response;
                         break;
                     }
-                    if ("zcode".equals(target.providerId) && last.sent && last.status!=401 && last.status!=429 && last.status!=403) return last.response;
+                    if ("zcode".equals(target.providerId) && last.sent && !last.preSendTransport && last.status!=401 && last.status!=429 && last.status!=403) return last.response;
                     if ("trae-cn".equals(target.providerId) && last.sent) return last.response;
                     if ("minimax".equals(target.protocol) && last.sent) {
                         if(target.miniLease!=null) minimaxLifecycle().finish(target.miniLease,
                                 last.status<=0?MiniMaxLifecycle.Outcome.UNKNOWN:MiniMaxLifecycle.Outcome.REJECTED,REST_FAIL_MS);
                         return last.response;
                     }
-                    if (last.status<=0 && last.sent) return last.response;
-                    if (last.failure!=null && (last.failure.kind==UpstreamFailure.Kind.PROXY || last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION)) return last.response;
+                    if (last.status<=0 && last.sent && !last.preSendTransport) return last.response;
+                    if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION) return last.response;
+                    if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.PROXY && !proxyOrTlsCorruption && !preSendTransport) return last.response;
                     if (!retryable(last.status, last.body)) return last.response;
-                    rest(target, last.status);
+                    if (!skipBare429Cooldown && !preSendTransport && !proxyOrTlsCorruption) rest(target, last.status);
+                    if ((preSendTransport || proxyOrTlsCorruption) && target.account != null) {
+                        // 订阅账号在发包前即连接/TLS 失败属于通路故障而非账号本身问题：
+                        // 同请求内跳过同一上游主机+网络快照下的兄弟账号，避免手机端排队撞超时。
+                        String failedWay = transportWayKey(target, request);
+                        if (!failedWay.isEmpty() && unreachedWays.add(failedWay)) {
+                            for (java.util.Iterator<RouteTarget> it = remaining.iterator(); it.hasNext();) {
+                                RouteTarget sibling = it.next();
+                                if (sibling.account != null && failedWay.equals(transportWayKey(sibling, request))) {
+                                    it.remove();
+                                }
+                            }
+                        }
+                    }
                     break;
                 }
                 if (exhausted) break;
@@ -14730,6 +16030,9 @@ public class GatewayServer extends NanoHTTPD {
                 return response;
             }
             if (last != null) return last.response;
+            String emptyProvider = lastTarget == null ? providerIdOf(requestedModel) : lastTarget.providerId;
+            providerDiagnostics().recordRoutingFailure(emptyProvider != null && getProviderById(emptyProvider) != null
+                    ? emptyProvider : null, FailureLayers.Kind.NO_CANDIDATE);
             String signInHint = ROUTE_SIGN_IN_HINT.get();
             ROUTE_SIGN_IN_HINT.remove();
             terminalError = "No available credential for model: " + requestedModel
@@ -14761,7 +16064,8 @@ public class GatewayServer extends NanoHTTPD {
             for (int i = 0; i < accs.length(); i++) {
                 JSONObject a = accs.optJSONObject(i);
                 if (a != null && a.optBoolean("enabled",true) && !a.optBoolean("off",false)
-                        && !a.optString("token", "").trim().isEmpty()) return true;
+                        && (!a.optString("token", "").trim().isEmpty()
+                        || ("zcode".equals(p.optString("id")) && ZCodeAuth.hasPatLocation(a)))) return true;
             }
         }
         JSONArray keys = p.optJSONArray("keys");
@@ -15785,6 +17089,26 @@ public class GatewayServer extends NanoHTTPD {
         return false;
     }
 
+    /** 是否属于 WorkBuddy/WorkBuddy-AI 图像或视频专用模型（不应进入聊天/Messages/Responses 路由组候选）。 */
+    private boolean isWorkBuddyMediaModelRef(String modelRef) {
+        if (modelRef == null || modelRef.isEmpty()) return false;
+        String canonical = customNames().canonical(modelRef);
+        String pid = providerIdOf(canonical);
+        if (!WorkBuddyImages.isProvider(pid)) return false;
+        String rawModel = canonical.substring(pid.length() + 1);
+        JSONObject provider = getProviderById(pid);
+        String upstreamModel = QoderModelIdentity.of(provider).upstreamId(rawModel);
+        if (WorkBuddyImages.isKnownVideoModel(upstreamModel)
+                || WorkBuddyImages.isKnownImageModel(upstreamModel)
+                || WorkBuddyImages.hasImageMetadata(provider, upstreamModel)) {
+            return true;
+        }
+        JSONObject meta = provider == null ? null : provider.optJSONObject("modelMeta");
+        JSONObject row = meta == null ? null : meta.optJSONObject(upstreamModel);
+        return row != null && ("video".equals(row.optString("media_type"))
+                || WorkBuddyImages.hasMediaTag(row.optJSONArray("tags")));
+    }
+
     /**
      * 按 order 顺序挑出组内第一个真正可用的目标。
      * 原实现写死取 targets[0]，只要第一个目标没配凭据，整个组就 100% 死，
@@ -15796,7 +17120,7 @@ public class GatewayServer extends NanoHTTPD {
         if (targets == null || targets.length() == 0) return null;
         for (int i = 0; i < targets.length(); i++) {
             String t = targets.optString(i, "");
-            if (isModelRefLive(t)) return t;
+            if (isModelRefLive(t) && !isWorkBuddyMediaModelRef(t)) return t;
         }
         // 全都不可用时退回第一个，至少让错误信息指向用户预期的模型
         return targets.optString(0);
@@ -15815,6 +17139,101 @@ public class GatewayServer extends NanoHTTPD {
     private static final long REST_QUOTA_MS = 60L * 1000L;
     /** 其它失败（5xx/网络/403/404/408）：短暂回避 */
     private static final long REST_FAIL_MS = 30L * 1000L;
+
+    private static String exceptionMessageChain(Throwable e) {
+        if (e == null) return "";
+        StringBuilder sb = new StringBuilder();
+        Throwable cur = e;
+        for (int depth = 0; cur != null && depth < 8; depth++) {
+            String msg = cur.getMessage();
+            if (msg != null && !msg.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(msg);
+            }
+            Throwable next = cur.getCause();
+            if (next == cur) break;
+            cur = next;
+        }
+        return sb.toString();
+    }
+
+    private static boolean isPreSendTransportFailure(Attempt a) {
+        if (a == null || a.ok || (a.sent && !a.preSendTransport) || a.executionUnknown || a.localRejection || a.protocolFailure) {
+            return false;
+        }
+        if (a.status > 0 && a.status != 502) {
+            return false;
+        }
+        if (a.proxyOrTlsCorruption) {
+            return true;
+        }
+        if (a.failure != null && (a.failure.kind == UpstreamFailure.Kind.NETWORK
+                || a.failure.kind == UpstreamFailure.Kind.PROXY)) {
+            return true;
+        }
+        if (a.transportKind != null && java.util.Arrays.asList("dns", "tls", "timeout", "refused", "network")
+                .contains(a.transportKind)) {
+            return true;
+        }
+        return FailureLayers.isTlsRecordOrProxyMessage(a.body);
+    }
+
+    /** 仅识别本机代理通路故障或中间 TLS 记录损坏（对齐 magpie failProxy）；普通中继 DNS/证书错误不在此列，商业中继应正常冷却。 */
+    private static boolean isLocalProxyOrTlsCorruption(Attempt a) {
+        if (a == null || a.ok || (a.sent && !a.preSendTransport) || a.executionUnknown || a.localRejection || a.protocolFailure) {
+            return false;
+        }
+        if (a.status > 0 && a.status != 502) {
+            return false;
+        }
+        if (a.proxyOrTlsCorruption) {
+            return true;
+        }
+        if (a.failure != null && a.failure.kind == UpstreamFailure.Kind.PROXY) {
+            return true;
+        }
+        return FailureLayers.isTlsRecordOrProxyMessage(a.body);
+    }
+
+    private static String transportWayKey(RouteTarget target, RequestContext request) {
+        if (target == null || target.providerId == null || target.providerId.isEmpty()) {
+            return "";
+        }
+        String host;
+        if ("antigravity".equals(target.providerId)) {
+            host = "antigravity.official";
+        } else if ("codex".equals(target.providerId)) {
+            host = "codex.backend";
+        } else if ("github-copilot".equals(target.providerId)) {
+            host = "api.githubcopilot.com";
+        } else if ("workbuddy".equals(target.providerId)) {
+            host = "copilot.tencent.com";
+        } else if ("workbuddy-ai".equals(target.providerId)) {
+            host = "www.workbuddy.ai";
+        } else if ("raccoon".equals(target.providerId)) {
+            host = "xiaohuanxiong.com";
+        } else if ("loomy".equals(target.providerId)) {
+            host = "loomyad.xunfei.cn";
+        } else {
+            host = normalizeWayHost(target.baseUrl);
+        }
+        String net = request != null && request.network != null ? request.network.toJson().toString() : "";
+        return target.providerId + "\0" + host + "\0" + net;
+    }
+
+    private static String normalizeWayHost(String baseUrl) {
+        if (baseUrl == null || baseUrl.trim().isEmpty()) return "";
+        try {
+            java.net.URI u = new java.net.URI(baseUrl.trim());
+            String host = u.getHost();
+            int port = u.getPort();
+            if (host != null && !host.isEmpty()) {
+                return (host.toLowerCase(java.util.Locale.ROOT)) + (port > 0 ? (":" + port) : "");
+            }
+        } catch (Exception ignored) {
+        }
+        return baseUrl.trim().toLowerCase(java.util.Locale.ROOT);
+    }
 
     private static String restKeyOf(RouteTarget t) {
         if (t == null) return "";
@@ -15922,8 +17341,148 @@ public class GatewayServer extends NanoHTTPD {
         return "raccoon".equals(target.providerId) ? raccoonRateWait(target, now) : rateRestRemaining(target, now);
     }
 
+    private static final long RACCOON_RESTRICTED_REST_MS = 3L * 60L * 60L * 1000L;
+    private java.util.concurrent.ConcurrentHashMap<String, Long> raccoonAccountCooldowns;
+    private synchronized java.util.concurrent.ConcurrentHashMap<String, Long> raccoonAccountCooldowns() {
+        if (raccoonAccountCooldowns == null) raccoonAccountCooldowns = new java.util.concurrent.ConcurrentHashMap<>();
+        return raccoonAccountCooldowns;
+    }
+    private static String raccoonAccountCooldownKey(RouteTarget t) {
+        if (t == null) return "";
+        return "raccoon/" + CredentialIdentity.credential(t.providerId, t.baseUrl, null, t.account, t.apiKey);
+    }
+    private synchronized long raccoonAccountRestRemaining(RouteTarget target, long now) {
+        if (target == null || !"raccoon".equals(target.providerId)) return 0;
+        if (raccoonAccountCooldowns == null || raccoonAccountCooldowns.isEmpty()) return 0;
+        String key = raccoonAccountCooldownKey(target);
+        Long until = raccoonAccountCooldowns.get(key);
+        if (until == null) return 0;
+        long remaining = until - now;
+        if (remaining <= 0) {
+            raccoonAccountCooldowns.remove(key, until);
+            return 0;
+        }
+        return remaining;
+    }
+    private synchronized void restRaccoonAccount(RouteTarget target, long ms) {
+        if (target == null || !"raccoon".equals(target.providerId) || ms <= 0) return;
+        long now = System.currentTimeMillis();
+        long until = now + Math.min(ms, CooldownFeedback.MAX_MS);
+        java.util.concurrent.ConcurrentHashMap<String, Long> map = raccoonAccountCooldowns();
+        for (Map.Entry<String, Long> entry : map.entrySet()) {
+            if (entry.getValue() <= now) map.remove(entry.getKey(), entry.getValue());
+        }
+        String key = raccoonAccountCooldownKey(target);
+        if (map.size() >= 512 && !map.containsKey(key)) {
+            String oldestKey = null;
+            long oldestUntil = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> entry : map.entrySet()) {
+                if (entry.getValue() < oldestUntil) {
+                    oldestUntil = entry.getValue();
+                    oldestKey = entry.getKey();
+                }
+            }
+            if (oldestKey != null) map.remove(oldestKey);
+        }
+        map.merge(key, until, Math::max);
+    }
+    static boolean isRaccoonRestricted200109(int status, JSONObject json, String text) {
+        if (status != 429) return false;
+        if (json != null) {
+            Object top = json.opt("code");
+            if (top != null && top != JSONObject.NULL && "200109".equals(String.valueOf(top).trim())) return true;
+            JSONObject err = json.optJSONObject("error");
+            if (err != null) {
+                Object nested = err.opt("code");
+                if (nested != null && nested != JSONObject.NULL && "200109".equals(String.valueOf(nested).trim())) return true;
+            }
+        }
+        return text != null && text.contains("[200109]");
+    }
+    private static final String RACCOON_EPHEMERAL_SALT = java.util.UUID.randomUUID().toString();
+    private static String raccoonUuidish(byte[] digest) {
+        byte[] b = java.util.Arrays.copyOf(digest, 16);
+        b[6] = (byte) ((b[6] & 0x0f) | 0x40);
+        b[8] = (byte) ((b[8] & 0x3f) | 0x80);
+        StringBuilder h = new StringBuilder(32);
+        for (byte x : b) h.append(String.format(java.util.Locale.ROOT, "%02x", x & 0xff));
+        return h.substring(0, 8) + "-" + h.substring(8, 12) + "-" + h.substring(12, 16) + "-" + h.substring(16, 20) + "-" + h.substring(20);
+    }
+    private static String raccoonFirstUserText(JSONObject payload) {
+        JSONArray messages = payload == null ? null : payload.optJSONArray("messages");
+        if (messages == null) return "";
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject message = messages.optJSONObject(i);
+            if (message == null || !"user".equals(message.optString("role"))) continue;
+            Object content = message.opt("content");
+            if (content instanceof String) {
+                String t = ((String) content).trim();
+                if (!t.isEmpty()) return t;
+            } else if (content instanceof JSONArray) {
+                StringBuilder sb = new StringBuilder();
+                JSONArray parts = (JSONArray) content;
+                for (int j = 0; j < parts.length(); j++) {
+                    JSONObject part = parts.optJSONObject(j);
+                    if (part != null && part.opt("text") instanceof String) sb.append(part.optString("text"));
+                }
+                String t = sb.toString().trim();
+                if (!t.isEmpty()) return t;
+            }
+            return "";
+        }
+        return "";
+    }
+    static String raccoonTurnId(String session, JSONObject payload) {
+        if (session == null || session.isEmpty() || payload == null) return "";
+        JSONArray messages = payload.optJSONArray("messages");
+        if (messages == null) return "";
+        int users = 0;
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject message = messages.optJSONObject(i);
+            if (message != null && "user".equals(message.optString("role"))) users++;
+        }
+        return users > 0 ? session + "-turn-" + users : "";
+    }
+    private String raccoonSessionId(RouteTarget target, String explicit, JSONObject payload) {
+        String host = explicit == null ? "" : explicit.trim();
+        if (host.matches("[A-Za-z0-9._:-]{1,128}") && !host.matches("magpie-[0-9a-f]{24}")) {
+            return host;
+        }
+        String account = target != null && target.account != null
+                ? target.account.optString("uid", target.account.optString("accountId", target.account.optString("id", ""))).trim()
+                : "";
+        if (account.isEmpty() && target != null) {
+            account = CredentialIdentity.credential(target.providerId, target.baseUrl, null, target.account, target.apiKey);
+        }
+        String firstUser = raccoonFirstUserText(payload);
+        if (account.isEmpty() || firstUser.isEmpty()) return "";
+        try {
+            if (configFile != null && configFile.getParentFile() != null) {
+                byte[] key = new PrivacyKeyStore(configFile.getParentFile()).key();
+                try {
+                    javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+                    mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+                    for (String value : new String[]{"allin-raccoon-session-v1", account, firstUser}) {
+                        byte[] data = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        mac.update(java.nio.ByteBuffer.allocate(4).putInt(data.length).array());
+                        mac.update(data);
+                    }
+                    return raccoonUuidish(mac.doFinal());
+                } finally {
+                    java.util.Arrays.fill(key, (byte) 0);
+                }
+            }
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            md.update(("raccoon-session|" + RACCOON_EPHEMERAL_SALT + "\0" + account + "\0" + firstUser)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return raccoonUuidish(md.digest());
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     private long raccoonRateWait(RouteTarget target, long now) {
-        long wait = rateRestRemaining(target, now);
+        long wait = Math.max(rateRestRemaining(target, now), raccoonAccountRestRemaining(target, now));
         if (target.apiKey == null || target.apiKey.isEmpty()) return wait;
         // The exact user_model_rate_limited refusal already sets a credential-wide hold at admission.
         for (CommercialKeyPool.Credential credential : CommercialKeyPool.list(new JSONArray().put(target.apiKey))) {
@@ -15945,16 +17504,21 @@ public class GatewayServer extends NanoHTTPD {
         return base!=null && base.contains("bigmodel") ? "bigmodel" : "zai";
     }
     private Response visibleCooldown(Attempt attempt,RouteTarget target,ContextGuard.Result guard) {
+        return visibleCooldown(attempt, target, guard, true);
+    }
+    private Response visibleCooldown(Attempt attempt,RouteTarget target,ContextGuard.Result guard,boolean persistRateCooldown) {
         if(attempt==null||attempt.ok||attempt.response==null||attempt.executionUnknown||!CooldownFeedback.limited(attempt.status,attempt.body))return attempt==null?null:attempt.response;
         // Trae names quota and rate answers with the same HTTP 429. Only 4011 is a
         // confirmed rate rejection; keep its existing per-instance adapter cooldown.
         if(target!=null&&"trae-cn".equals(target.providerId)&&!containsAny(attempt.body,"code 4011"))return attempt.response;
         if (target != null && ("workbuddy".equals(target.providerId) || "workbuddy-ai".equals(target.providerId))
                 && WorkBuddyQuotaCooldown.creditExhausted(attempt.body)) return attempt.response;
+        if (target != null && "raccoon".equals(target.providerId)
+                && attempt.body != null && attempt.body.contains("\"raccoon_restricted\"")) return attempt.response;
         String hint=attempt.retryAfter;if(hint==null)hint=attempt.response.getHeader("Retry-After");
         if(attempt.localRejection&&ProviderRetryPolicy.safeRetryAfter(hint)==null)return attempt.response;
-        long now=System.currentTimeMillis(),remaining=rateRestRemaining(target);
-        if(!attempt.localRejection&&target!=null&&target.commercialCandidates==null&&!"trae-cn".equals(target.providerId)) {
+        long now=System.currentTimeMillis(),remaining=(target!=null&&"raccoon".equals(target.providerId))?raccoonRateWait(target,now):rateRestRemaining(target,now);
+        if(persistRateCooldown&&!attempt.localRejection&&target!=null&&target.commercialCandidates==null&&!"trae-cn".equals(target.providerId)) {
             long wait=CooldownFeedback.waitMillis(hint,remaining,now);rateRest(target,wait,attempt.callObservation==null?null:attempt.callObservation.snapshot());remaining=Math.max(remaining,wait);
         }
         JSONObject body=CooldownFeedback.body(target==null?"gateway":target.providerId,attempt.body,hint,remaining,now);
@@ -15999,11 +17563,14 @@ public class GatewayServer extends NanoHTTPD {
             return true;
         }
         if (status == 400 || status == 422) {
-            // 400/422 要按措辞判断：额度、不支持、被拒、地区限制才算可换
+            // 400/422 要按措辞判断：额度、不支持、被拒、模型缺失、地区限制才算可换
             return containsAny(b, "quota", "insufficient", "balance", "credit", "rate limit",
                     "too many requests", "not support", "unsupported", "not found",
+                    "invalid_model", "invalid model", "model_not_found", "unknown model",
+                    "model does not exist", "no such model",
                     "no available", "region", "blocked", "banned", "suspended")
-                    || containsAny(b, "额度", "配额", "余额", "不足", "限流", "不支持", "已下架", "风控");
+                    || containsAny(b, "额度", "配额", "余额", "不足", "限流", "不支持", "已下架", "风控",
+                    "模型不存在", "不认识的模型", "无此模型");
         }
         return false;
     }
@@ -16552,6 +18119,32 @@ public class GatewayServer extends NanoHTTPD {
             out.response = errorResponse(out.status, out.body);
             return out;
         }
+        if ("zcode".equals(target.providerId) && target.account != null && ZCodeAuth.hasPatLocation(target.account)) {
+            try {
+                target.apiKey = ZCodeAuth.resolveAccountKey(target.account);
+                target.baseUrl = zcodePatBase(target.account);
+            } catch (Exception patErr) {
+                RecentUsageScheduler.Lease lease = ATTEMPT_LEASE.get();
+                if (lease != null) lease.cancel();
+                Attempt out = new Attempt();
+                out.providerId = target.providerId;
+                out.modelRef = target.providerId + "/" + target.upstreamModel;
+                out.localRejection = true;
+                out.zcodePatUnavailable = true;
+                out.safeZcodeRejection = true;
+                boolean authRefused = patErr instanceof ZCodeAuth.ServiceException
+                        && (((ZCodeAuth.ServiceException) patErr).status == 401
+                        || ((ZCodeAuth.ServiceException) patErr).status == 403
+                        || ((ZCodeAuth.ServiceException) patErr).status == 404);
+                out.status = authRefused ? 401 : 502;
+                out.body = authRefused
+                        ? "ZCode 登录态已失效，无法换取项目访问令牌，请重新登录 ZCode 账号"
+                        : "ZCode 项目访问令牌获取失败，请检查网络后重试";
+                out.response = errorResponse(out.status, out.body);
+                applyGuardHeaders(out.response, guardResult);
+                return out;
+            }
+        }
         Attempt denied = zcodeCodingPlanAdmission(target, guardResult);
         if (denied != null) return denied;
         return forwardUnheldAttempt(target, payloadIn, clientWantsStream, requestedModel, maskSession, guardCfg, guardResult);
@@ -16785,7 +18378,9 @@ public class GatewayServer extends NanoHTTPD {
         else if("cline".equals(target.providerId))target.account=refreshClineAccount(target.account);
         else if("minimax-code".equals(target.providerId))target.miniLease=miniLease(target.account,false,null);
         else if("raccoon".equals(target.providerId) && !prepareRaccoonAccount(target))throw new IOException("Selected account refresh unavailable; request was not sent");
-        target.apiKey=target.miniLease==null?storedAccess(target.account):target.miniLease.credentials.access;
+        if (!("zcode".equals(target.providerId) && ZCodeAuth.hasPatLocation(target.account))) {
+            target.apiKey=target.miniLease==null?storedAccess(target.account):target.miniLease.credentials.access;
+        }
         target.deferredAccountPreparation=false;
     }
 
@@ -17178,16 +18773,24 @@ public class GatewayServer extends NanoHTTPD {
                     payload = compat.initial();
                 }
             }
+            if ("github-copilot".equals(target.providerId) && !target.isAnthropic) {
+                payload = copilotOpaque().withOpaque(copilotAccountScope(target), target.upstreamModel, payload);
+            }
             // Conversation/turn identity belongs to the original logical turn, even if
             // instructions are later prefixed to its user message.
             java.util.Map<String,String> compatibilityIds = null;
-            int statusCode;
-            boolean okStatus;
-            InputStream is;
+            int statusCode = 0;
+            boolean okStatus = false;
+            InputStream is = null;
             String preReadError = null;
             boolean completeWorkBuddyRejection = false;
             RaccoonHttpResponse raccoonError=null;
             boolean workBuddySignInRenewed = false;
+            for (int compatPass = 0; compatPass < 2; compatPass++) {
+            preReadError = null;
+            completeWorkBuddyRejection = false;
+            raccoonError = null;
+            workBuddySignInRenewed = false;
             while (true) {
             workBuddyPhase = Phase.OPEN_CONNECTION;
             workBuddyHttpStatus = 0;
@@ -17269,9 +18872,18 @@ public class GatewayServer extends NanoHTTPD {
             // value WorkBuddyPolicy just wrote, and credentials, account identity and the dynamic
             // conversation ids are not in the vocabulary at all.
             if(rulesAfterIdentity) applyChatRuleHeaders(conn,quirkHeaders);
-            if (quirkHeaders.isEmpty() && "raccoon".equals(target.providerId)) {
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-                conn.setRequestProperty("Accept", "text/event-stream, application/json");
+            if ("raccoon".equals(target.providerId)) {
+                if (quirkHeaders.isEmpty()) {
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+                    conn.setRequestProperty("Accept", "text/event-stream, application/json");
+                }
+                conn.setRequestProperty("X-RACCOON-Call-Kind", "session_turn");
+                String racSession = raccoonSessionId(target, U_SESSION.get(), payload);
+                if (!racSession.isEmpty()) {
+                    conn.setRequestProperty("X-RACCOON-Session-ID", racSession);
+                    String racTurn = raccoonTurnId(racSession, payload);
+                    if (!racTurn.isEmpty()) conn.setRequestProperty("X-RACCOON-Turn-ID", racTurn);
+                }
             }
 
             CustomProvider.apply(conn,target.customProvider,target.apiKey,clientWantsStream);
@@ -17298,31 +18910,52 @@ public class GatewayServer extends NanoHTTPD {
                 if(request!=null) request.onClose(outboundTicket::close);
                 outboundTicket.markSent(); out.sent=true; if(U_ROW.get()!=null) U_ROW.get().outboundAt=System.currentTimeMillis(); RequestDiagnostics.handoff(U_ROW.get());
             }
-            if (compat != null) {
-                if(request!=null)request.check();
-                out.stopFallback=true;compat.markSent();
-                UsageLedger.Row compatibilityRow=U_ROW.get();
-                if(compatibilityRow!=null)compatibilityRow.beginCompatUsageSend();
-                RequestDiagnostics.workbuddyCompatibility(compatibilityRow,compat.sends(),compat.stageName());
-            }
             workBuddyPhase = Phase.OPEN_REQUEST_STREAM;
             if (isCline) capInferenceTimeouts(conn, request);
-            OutputStream os = conn.getOutputStream();
-            workBuddyPhase = Phase.WRITE_REQUEST_BODY;
-            if (isCline) {
-                if (request != null) request.check();
-                out.sent = true;
-                if (evidenceRow != null) evidenceRow.outboundAt = System.currentTimeMillis();
-                RequestDiagnostics.handoff(evidenceRow);
-            }
-            recordCallDispatched(U_ROW.get(), target.upstreamModel, 1);
-            os.write(requestBytes);
-            os.flush();
-            os.close();
+            try {
+                OutputStream os = conn.getOutputStream();
+                workBuddyPhase = Phase.WRITE_REQUEST_BODY;
+                if (compat != null) {
+                    if(request!=null)request.check();
+                    out.stopFallback=true;compat.markSent();
+                    UsageLedger.Row compatibilityRow=U_ROW.get();
+                    if(compatibilityRow!=null)compatibilityRow.beginCompatUsageSend();
+                    RequestDiagnostics.workbuddyCompatibility(compatibilityRow,compat.sends(),compat.stageName());
+                }
+                if (isCline) {
+                    if (request != null) request.check();
+                    out.sent = true;
+                    if (evidenceRow != null) evidenceRow.outboundAt = System.currentTimeMillis();
+                    RequestDiagnostics.handoff(evidenceRow);
+                }
+                recordCallDispatched(U_ROW.get(), target.upstreamModel, 1);
+                os.write(requestBytes);
+                os.flush();
+                os.close();
 
-            workBuddyPhase = Phase.AWAIT_RESPONSE_HEADERS;
-            if (isCline) capInferenceTimeouts(conn, request);
-            statusCode = conn.getResponseCode();
+                workBuddyPhase = Phase.AWAIT_RESPONSE_HEADERS;
+                if (isCline) capInferenceTimeouts(conn, request);
+                statusCode = conn.getResponseCode();
+            } catch (IOException transportErr) {
+                boolean canProbeEdge401 = isWorkBuddy && !workBuddySignInRenewed
+                        && requestBytes.length > workBuddyEdgeProbeMinBytes
+                        && !(transportErr instanceof java.net.SocketTimeoutException)
+                        && !(transportErr instanceof java.io.InterruptedIOException)
+                        && (request == null || (!request.isCancelled() && request.mayContinueAfterRejection()))
+                        && target.account != null && "oauth".equals(target.account.optString("type"))
+                        && WorkBuddyAllowance.probeEdgeInvalidToken(target.providerId, target.account, this::openBillingConnection);
+                if (canProbeEdge401) {
+                    // Billing establishes the credential state for future calls. It is not a
+                    // response to this inference, whose execution is still unknown.
+                    out.stopFallback = true;
+                    out.executionUnknown = true;
+                    if (!target.account.optString("refresh", "").isEmpty()) {
+                        try { ensureStoredToken(target.providerId, target.account, target.apiKey); }
+                        catch (Exception ignored) { }
+                    }
+                }
+                throw transportErr;
+            }
             if (isCline && request != null) request.check();
             workBuddyHttpStatus = statusCode;
             if (statusCode <= 0) WorkBuddyFailure.record(evidenceRow, workBuddyPhase, Cause.NO_HTTP_STATUS);
@@ -17446,10 +19079,27 @@ public class GatewayServer extends NanoHTTPD {
                 else if("raccoon".equals(target.providerId)) {
                     if(raccoonError==null) raccoonError=readRaccoonHttpResponse(conn,65536);
                     out.retryAfter=conn.getHeaderField("Retry-After");
-                    errBody=raccoonError.json==null ? "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}" : safeUpstreamErrorJson(raccoonError.text,target);
+                    if(raccoonError.complete && isRaccoonRestricted200109(statusCode, raccoonError.json, raccoonError.text)) {
+                        restRaccoonAccount(target, RACCOON_RESTRICTED_REST_MS);
+                        out.retryAfter=Long.toString(RACCOON_RESTRICTED_REST_MS / 1000L);
+                        long resetsAtSec=(System.currentTimeMillis() + RACCOON_RESTRICTED_REST_MS + 999L) / 1000L;
+                        errBody=new JSONObject().put("error", new JSONObject()
+                                .put("message", "商汤小浣熊已临时限制此账号使用 [200109]，该账号已自动冷却 3 小时，期间将优先切换其他账号")
+                                .put("type", "raccoon_restricted")
+                                .put("code", 200109)
+                                .put("resets_at", resetsAtSec)).toString();
+                    } else {
+                        errBody=raccoonError.json==null ? "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}" : safeUpstreamErrorJson(raccoonError.text,target);
+                    }
                 } else errBody=readUpstreamError(conn, target, out, maskSession, statusCode);
                 if("raccoon".equals(target.providerId)) out.stopFallback=true;
-                if("zcode".equals(target.providerId)) {ZCodeRefusalPolicy.Kind kind=zcodeRefusals().observe(targetUrl,zcodeAccountScope(target),zcodeNetworkScope(),statusCode,errBody);out.safeZcodeRejection=kind==ZCodeRefusalPolicy.Kind.ACCOUNT||kind==ZCodeRefusalPolicy.Kind.EDGE;}
+                if("zcode".equals(target.providerId)) {
+                    if((statusCode == 401 || statusCode == 403) && target.account != null && ZCodeAuth.hasPatLocation(target.account)) {
+                        ZCodeAuth.evictProjectToken(target.account, target.apiKey);
+                    }
+                    ZCodeRefusalPolicy.Kind kind=zcodeRefusals().observe(targetUrl,zcodeAccountScope(target),zcodeNetworkScope(),statusCode,errBody);
+                    out.safeZcodeRejection=kind==ZCodeRefusalPolicy.Kind.ACCOUNT||kind==ZCodeRefusalPolicy.Kind.EDGE;
+                }
                 if (isCline) {
                     if (request != null) request.check();
                     if (statusCode >= 300 && statusCode < 400) {
@@ -17489,6 +19139,22 @@ public class GatewayServer extends NanoHTTPD {
                         return adopt(out,retried);
                     } catch(IllegalArgumentException unsupported) { out.status=400;out.body="Cannot convert Chat to Responses: "+unsupported.getMessage();out.response=errorResponse(400,out.body);return out; }
                 }
+                if (compatPass == 0 && !isWorkBuddy && !isCline && !"raccoon".equals(target.providerId)
+                        && (statusCode == 400 || statusCode == 422)
+                        && (request == null || request.mayContinueAfterRejection())) {
+                    JSONObject adjusted = ContextLimitRetry.capChatPayload(payload, errBody, guardCfg);
+                    if (adjusted == null) {
+                        adjusted = PrefillCompat.appendContinueIfMessagesRefused(
+                                payload, statusCode, errBody, Boolean.TRUE.equals(CLIENT_ANTHROPIC.get()));
+                    }
+                    if (adjusted != null) {
+                        if (request != null) { request.check(); request.detach(conn); }
+                        conn.disconnect(); conn = null;
+                        if (outboundTicket != null) { outboundTicket.close(); outboundTicket = null; }
+                        payload = adjusted;
+                        continue;
+                    }
+                }
                 out.ok = false;
                 out.body = errBody;
                 recordCallReply(U_ROW.get(), statusCode, out.retryAfter, errBody);
@@ -17504,6 +19170,8 @@ public class GatewayServer extends NanoHTTPD {
                 out.response = resp;
                 addUpstreamRetryAfter(out, target);
                 return out;
+            }
+            break;
             }
 
             ZhipuEnvelope.Result envelope = ZhipuEnvelope.inspect(conn, is, targetUrl);
@@ -17532,6 +19200,9 @@ public class GatewayServer extends NanoHTTPD {
             }
 
             if (clientWantsStream) {
+                if ("github-copilot".equals(target.providerId) && !target.isAnthropic) {
+                    is = copilotOpaque().tapSseStream(is, copilotAccountScope(target), target.upstreamModel);
+                }
                 if (thinkingCompat(target.providerId, target.protocol, target.upstreamModel)) is=new ThinkingTruncationStream(is);
                 // Per-frame model rewrite; the Anthropic bridge names its own model.
                 if("raccoon".equals(target.providerId) && !wantsAnthropicOut()) {
@@ -17548,8 +19219,10 @@ public class GatewayServer extends NanoHTTPD {
                 // returned earlier and upstream applies `unsaid` to non-native exchanges only, so the
                 // guard below keeps a native exchange byte for byte.
                 if (("workbuddy".equals(target.providerId) || "workbuddy-ai".equals(target.providerId))
-                        && !WorkBuddyNativePolicy.useNative(target.providerId, target.upstreamModel))
+                        && !WorkBuddyNativePolicy.useNative(target.providerId, target.upstreamModel)) {
                     is = new WorkBuddyFilterRefusalStream(is);
+                    is = new WorkBuddyReasoningCoalesceStream(is);
+                }
                 is=new CooldownFeedback.Stream(is,target.providerId,conn.getHeaderField("Retry-After"),wait -> rateRest(target,wait));
                 if (isCline && request != null) request.check();
                 out.response = wantsAnthropicOut()
@@ -17594,7 +19267,9 @@ public class GatewayServer extends NanoHTTPD {
             String phName = workBuddyPhase.name().toLowerCase(java.util.Locale.ROOT);
             String wbReason = request != null && request.isCancelled() ? "downstream_cancelled" : classifyExceptionReason(e, phName);
             recordRowFailureMeta(evidenceRow, phName, wbCause.name().toLowerCase(java.util.Locale.ROOT), wbReason);
-            if (isCline && out.sent) {
+            boolean workBuddyPossiblySent = isWorkBuddyProvider(target.providerId) && out.sent
+                    && (workBuddyPhase != Phase.OPEN_REQUEST_STREAM || !MiniMaxAuth.isUnreachedBeforeResponse(e));
+            if ((isCline && out.sent) || workBuddyPossiblySent) {
                 out.executionUnknown = true;
                 out.stopFallback = true;
             }
@@ -17606,8 +19281,13 @@ public class GatewayServer extends NanoHTTPD {
             out.ok = false;
             out.status = 0;
             out.transportKind = FailureLayers.transportName(e);
+            out.preSendTransport = workBuddyPhase != Phase.WRITE_REQUEST_BODY
+                    && workBuddyPhase != Phase.AWAIT_RESPONSE_HEADERS
+                    && workBuddyPhase != Phase.OPEN_RESPONSE_BODY
+                    && workBuddyPhase != Phase.READ_RESPONSE_BODY;
+            out.proxyOrTlsCorruption = FailureLayers.isTlsRecordOrProxyMessage(exceptionMessageChain(e));
             recordRowFailureMeta(evidenceRow, phName, out.transportKind, wbReason);
-            if (target.commercialCandidates != null || "raccoon".equals(target.providerId) || (isCline && out.sent)) {
+            if (out.executionUnknown || target.commercialCandidates != null || "raccoon".equals(target.providerId) || (isCline && out.sent)) {
                 out.body = "Upstream connection failed; execution outcome unknown";
                 out.response = errorResponse(502, out.body);
             } else {
@@ -17673,6 +19353,9 @@ public class GatewayServer extends NanoHTTPD {
             if (!(value instanceof JSONObject) || parser.nextClean() != 0) throw new IOException("Invalid upstream JSON");
             parsedResponse = (JSONObject) value;
         } catch (Exception invalid) { return failedProtocolAttempt(out); }
+        if ("github-copilot".equals(target.providerId) && !target.isAnthropic) {
+            copilotOpaque().observeCompletion(copilotAccountScope(target), target.upstreamModel, parsedResponse);
+        }
         out.affinitySemanticComplete=affinitySemanticComplete(rawResponse,target.protocol);
         String unmaskedResponse;
         if (maskSession != null && !maskSession.placeholderToReal.isEmpty()) {
@@ -19096,6 +20779,7 @@ public class GatewayServer extends NanoHTTPD {
         attachRowSecrets(U_ROW.get(), target, null);
         HttpURLConnection conn = null;
         boolean handedOff = false;
+        boolean requestStreamOpened = false;
         OutboundLimiter.Ticket customTicket = null;
         try {
             boolean genericAnthropic = target.isAnthropic && !"minimax".equals(target.protocol)
@@ -19187,7 +20871,11 @@ public class GatewayServer extends NanoHTTPD {
             if(search!=null && search.renamed) anth=search.body();
             int status = 0;
             String errBody = "";
-            for (int attempt = 0; attempt < 2; attempt++) {
+            String preReadErrBody = null;
+            boolean refreshed401 = false;
+            boolean compatRetried = false;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                requestStreamOpened = false;
                 conn = openInferenceConnection(url, true);
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod("POST");
@@ -19245,6 +20933,7 @@ public class GatewayServer extends NanoHTTPD {
                     out.sent = true;
                 }
                 OutputStream os = conn.getOutputStream();
+                requestStreamOpened = true;
                 recordCallDispatched(U_ROW.get(), target.upstreamModel, 1);
                 os.write(requestBytes);
                 os.flush();
@@ -19253,15 +20942,6 @@ public class GatewayServer extends NanoHTTPD {
                 status = conn.getResponseCode();
                 if (status > 0) recordCallReply(U_ROW.get(), status, conn.getHeaderField("Retry-After"), null);
                 if(customRedirect(out,target,status)) return out;
-                // A redirect is an answer, and it is not this request being served. The reference
-                // siteFetch sends every call with redirect "manual", follows a same-host hop at most
-                // five times, and never takes a cross-host one for anything but a failed call
-                // (OtherSite -> 502, no refresh spent, never sent twice). This connection already
-                // refuses to follow (setInstanceFollowRedirects(false)), so all that is left is to
-                // stop reading the 3xx as a completion: it is a definite failure of this attempt,
-                // it is not replayed, it spends no refresh, it cools no account, and the client is
-                // never handed a Location that would make it post its conversation and credentials
-                // to another host.
                 if (!genericAnthropic && status >= 300 && status < 400) {
                     String destination = "";
                     try {
@@ -19271,9 +20951,6 @@ public class GatewayServer extends NanoHTTPD {
                     } catch (Throwable unparsable) { }
                     out.ok = false;
                     out.status = 502;
-                    // Terminal for this attempt: no fallback (no second send anywhere), the
-                    // affinity target kept, the account not cooled and no refresh spent, and
-                    // never recorded as an execution whose outcome is unknown - it never ran.
                     out.stopFallback = true;
                     out.redirected = true;
                     out.body = "MiniMax Code 上游把这条请求转交给另一个站点（HTTP " + status
@@ -19283,39 +20960,63 @@ public class GatewayServer extends NanoHTTPD {
                     try { conn.disconnect(); } catch (Throwable ignored) { }
                     return out;
                 }
-                // An explicit 401 is the one answer that proves the upstream refused this request
-                // before running it, and the reference loader answers it exactly once more from
-                // there: with a credential it did not just use, and only after the single-use
-                // refresh was persisted. A token another refresh already saved is taken as is;
-                // otherwise the refresh is spent once under the account lease (single flight,
-                // durable CAS before reuse) and the second send waits for that result. Every
-                // other ending stays fail closed and is never replayed: a dropped connection, a
-                // truncated body, a 5xx, a refresh that failed or came back uncertain, or an
-                // account that changed underneath this request.
-                if (status != 401 || genericAnthropic || attempt > 0) break;
-                RequestContext rejected = REQUEST_CONTEXT.get();
-                if (rejected != null) {
-                    rejected.detach(conn);
-                    // A cancelled or expired request spends nothing more; the refusal stands.
-                    if (!rejected.mayReplay()) break;
+                if (status == 401 && !genericAnthropic && !refreshed401) {
+                    refreshed401 = true;
+                    RequestContext rejected = REQUEST_CONTEXT.get();
+                    if (rejected != null) {
+                        rejected.detach(conn);
+                        if (!rejected.mayReplay()) break;
+                    }
+                    MiniMaxLifecycle.Lease renewed;
+                    try {
+                        if (target.account == null) break;
+                        renewed = miniLease(target.account, true, target.miniLease);
+                    } catch (Exception unchanged) {
+                        break;
+                    }
+                    if (renewed == null || renewed.credentials == null
+                            || renewed.credentials.access.equals(token)) break;
+                    try { conn.disconnect(); } catch (Throwable ignored) { }
+                    conn = null;
+                    if (customTicket != null) { customTicket.close(); customTicket = null; }
+                    target.miniLease = renewed;
+                    target.apiKey = renewed.credentials.access;
+                    token = renewed.credentials.access;
+                    continue;
                 }
-                MiniMaxLifecycle.Lease renewed;
-                try {
-                    if (target.account == null) break;
-                    renewed = miniLease(target.account, true, target.miniLease);
-                } catch (Exception unchanged) {
-                    break;
+                if ((status == 400 || status == 422) && !compatRetried) {
+                    RequestContext rejected = REQUEST_CONTEXT.get();
+                    if (rejected == null || rejected.mayContinueAfterRejection()) {
+                        preReadErrBody = readUpstreamError(conn, target, out, maskSession, status);
+                        JSONObject adjusted = AnthropicShapesPolicy.collapseSystemOnRefusal(anth, status, preReadErrBody);
+                        if (adjusted == null) {
+                            adjusted = ContextLimitRetry.capAnthropicPayload(anth, preReadErrBody, guardCfg);
+                        }
+                        if (adjusted == null) {
+                            adjusted = PrefillCompat.appendContinueIfMessagesRefused(
+                                    anth, status, preReadErrBody, Boolean.TRUE.equals(CLIENT_ANTHROPIC.get()));
+                        }
+                        if (adjusted != null) {
+                            compatRetried = true;
+                            if (rejected != null) rejected.detach(conn);
+                            try { conn.disconnect(); } catch (Throwable ignored) { }
+                            conn = null;
+                            if (customTicket != null) { customTicket.close(); customTicket = null; }
+                            anth = adjusted;
+                            preReadErrBody = null;
+                            out.retryAfter = null;
+                            continue;
+                        }
+                    }
                 }
-                if (renewed == null || renewed.credentials == null
-                        || renewed.credentials.access.equals(token)) break;
-                try { conn.disconnect(); } catch (Throwable ignored) { }
-                target.miniLease = renewed;
-                target.apiKey = renewed.credentials.access;
-                token = renewed.credentials.access;
+                break;
             }
 
             if (status < 200 || status >= (target.commercialCandidates != null ? 300 : 400)) {
-                errBody = readUpstreamError(conn, target, out, maskSession, status);
+                errBody = preReadErrBody != null ? preReadErrBody : readUpstreamError(conn, target, out, maskSession, status);
+                if ("zcode".equals(target.providerId) && (status == 401 || status == 403)) {
+                    ZCodeAuth.evictProjectToken(target.account, target.apiKey);
+                }
                 if(zcodeMessages) {
                     ZCodeRefusalPolicy.Kind kind=zcodeRefusals().observe(url,zcodeAccountScope(target),zcodeNetworkScope(),status,errBody);
                     if(kind==ZCodeRefusalPolicy.Kind.ACCOUNT || kind==ZCodeRefusalPolicy.Kind.EDGE) {
@@ -19342,6 +21043,9 @@ public class GatewayServer extends NanoHTTPD {
                 ZhipuEnvelope.Result envelope=ZhipuEnvelope.inspect(conn,conn.getInputStream(),url);
                 if(envelope.adapted){
                     out.status=envelope.status;out.body=envelope.errorBody;
+                    if (out.status == 401 || out.status == 403) {
+                        ZCodeAuth.evictProjectToken(target.account, target.apiKey);
+                    }
                     ZCodeRefusalPolicy.Kind refusal=zcodeRefusals().observe(url,zcodeAccountScope(target),zcodeNetworkScope(),out.status,out.body);
                     out.safeZcodeRejection=refusal==ZCodeRefusalPolicy.Kind.ACCOUNT || refusal==ZCodeRefusalPolicy.Kind.EDGE;
                     out.response=errorResponse(out.status,"ZCode coding plan rejected request");if(out.safeZcodeRejection)out.response.addHeader("Retry-After","180");return out;
@@ -19419,7 +21123,9 @@ public class GatewayServer extends NanoHTTPD {
             out.ok = false;
             out.status = 0;
             out.transportKind = FailureLayers.transportName(e);
-            String ph = out.sent ? "await_response_headers" : "open_connection";
+            out.preSendTransport = !requestStreamOpened;
+            out.proxyOrTlsCorruption = FailureLayers.isTlsRecordOrProxyMessage(exceptionMessageChain(e));
+            String ph = requestStreamOpened ? "await_response_headers" : "open_connection";
             recordRowFailureMeta(U_ROW.get(), ph, out.transportKind, classifyExceptionReason(e, ph));
             if (target.commercialCandidates != null || "raccoon".equals(target.providerId)) {
                 out.body = "Upstream connection failed; execution outcome unknown";
@@ -19548,8 +21254,8 @@ public class GatewayServer extends NanoHTTPD {
             java.util.regex.Pattern.CASE_INSENSITIVE|java.util.regex.Pattern.UNICODE_CASE);
     /** One Trae error as the plugin's failure() reads it: the code it named, and what a client gets. */
     private static final class TraeFailure {
-        final String code; final int status; final String body;
-        TraeFailure(String code,int status,String body){ this.code=code; this.status=status; this.body=body; }
+        final String code; final int status; final String body; final String plan;
+        TraeFailure(String code,int status,String body,String plan){ this.code=code; this.status=status; this.body=body; this.plan=plan==null?"":plan; }
     }
     /**
      * failure() of the upstream plugin, the only reading this adapter has of a failed answer: the code
@@ -19559,7 +21265,7 @@ public class GatewayServer extends NanoHTTPD {
      * states that status and code and nothing the gateway cannot see: no billing claim, no replay claim.
      */
     private static TraeFailure traeFailure(int status,String text) {
-        String code="", message="";
+        String code="", message="", plan="";
         JSONObject body=null;
         try { if(text!=null && !text.trim().isEmpty()) body=new JSONObject(text); } catch(Exception invalid) { body=null; }
         if(body!=null) {
@@ -19570,19 +21276,22 @@ public class GatewayServer extends NanoHTTPD {
             Object raw=detail.opt("code"); if(raw==null) raw=detail.opt("Code");
             if(raw==null && detail!=body) raw=body.opt("code");
             if(raw instanceof Number || raw instanceof String) { String named=raw.toString(); if(named.matches("[0-9]{1,32}")) code=named; }
+            if("1005".equals(code)) plan=TraeProtocol.extractPlan(detail,body);
             for(Object value:new Object[]{detail.opt("message"),detail.opt("msg"),detail.opt("Message"),body.opt("message"),body.opt("msg")})
                 if(value instanceof String && !((String)value).isEmpty()) { message=(String)value; break; }
             if(message.isEmpty() && body.opt("error") instanceof String) message=(String)body.opt("error");
         }
         int answered;
         if(status==401 || "1001".equals(code) || "401".equals(code) || (status==403 && TRAE_LAPSED.matcher(message).find())) answered=401;
+        else if("1005".equals(code) && !plan.isEmpty()) answered=403;
         else if(status==429 || "4008".equals(code) || "1005".equals(code) || (status==403 && TRAE_QUOTA.matcher(message).find())) answered=429;
         else answered=status>=400?status:502;
         String safe=answered==401?"Trae 登录已失效，请重新登录"
+                :("1005".equals(code) && !plan.isEmpty())?"当前 Trae 账号套餐（"+TraeProtocol.planDisplayName(plan)+"）不支持所选模型"
                 :answered==429?"Trae 请求频率或额度已达限制，请稍后重试"
                 :("4001".equals(code)||"4023".equals(code))?"Trae 不支持请求的功能"
                 :"Trae 上游返回错误";
-        return new TraeFailure(code,answered,safe+"（HTTP "+status+(code.isEmpty()?"":"；code "+code)+"）");
+        return new TraeFailure(code,answered,safe+"（HTTP "+status+(code.isEmpty()?"":"；code "+code)+"）",plan);
     }
     /** Usage from an attempt that may yet be retried: held, uncounted, until that attempt is the one served. */
     private static final class TraeUsage implements TraeStream.UsageSink {
@@ -19595,7 +21304,7 @@ public class GatewayServer extends NanoHTTPD {
     /** One candidate function's attempt: a primed stream, or the reason it must not be handed off. */
     private static final class TraeCall {
         HttpURLConnection conn; OutboundLimiter.Ticket ticket; TraeStream stream; TraeUsage usage;
-        int status, upstreamHttp; String code, body; boolean retry; TraeProtocol.UpstreamError error;
+        int status, upstreamHttp; String code, body, plan; boolean retry; TraeProtocol.UpstreamError error;
     }
     private void traeRelease(TraeCall call,RequestContext req,boolean closeStream) {
         if(call==null) return;
@@ -19649,7 +21358,7 @@ public class GatewayServer extends NanoHTTPD {
                 // failure(): a rejection that names sign-out or quota is answered as 401 or 429, not as the
                 // 400 that carried it, and a status that is not an HTTP error is answered as 502.
                 TraeFailure rejected=traeFailure(status,traeBodyText(call.conn,true));
-                call.status=rejected.status; call.code=rejected.code; call.body=rejected.body;
+                call.status=rejected.status; call.code=rejected.code; call.body=rejected.body; call.plan=rejected.plan;
                 // Only a 400 that names one of the three codes is a rejection: the answer was never begun.
                 call.retry=status==400 && traeWrongFunction(rejected.code) && traeMayTryNext(req);
                 return call;
@@ -19661,7 +21370,7 @@ public class GatewayServer extends NanoHTTPD {
                 // answered as 502 or as the status its code names, and only a wrong-function code may ask
                 // the next candidate, because not one semantic event of this answer reached the client.
                 TraeFailure rejected=traeFailure(502,traeBodyText(call.conn,false));
-                call.status=rejected.status; call.code=rejected.code; call.body=rejected.body;
+                call.status=rejected.status; call.code=rejected.code; call.body=rejected.body; call.plan=rejected.plan;
                 call.retry=traeWrongFunction(rejected.code) && traeMayTryNext(req);
                 return call;
             }
@@ -19722,6 +21431,7 @@ public class GatewayServer extends NanoHTTPD {
                 call=traeSend(target,payload,account,meta,sid,levels,function,requested,req,out,
                         format==null?null:format.output(mask,middleware),settlement==null?null:
                             usage->settlement.finish(usage,()->TraeAuth.sessionSettlement(account,sid,req,stream?400:1000)));
+                int rejectionPriority = -1;
                 if (call.error!=null || call.stream==null) {
                     String code=call.error==null?call.code:call.error.code;
                     JSONObject rejection=new JSONObject().put("http_status",call.upstreamHttp);
@@ -19729,27 +21439,26 @@ public class GatewayServer extends NanoHTTPD {
                     for (String known : TRAE_FUNCTIONS) {
                         if (known.equals(function)) { rejection.put("function", known); break; }
                     }
+                    if (!rejection.has("function") && ("builder_v3".equals(function) || "builder".equals(function))) {
+                        rejection.put("function", function);
+                    }
                     if (code!=null && code.matches("[0-9]{1,32}")) rejection.put("code",code);
                     rejections.put(rejection);
                     int rStatus=call.error!=null?call.error.status:call.status;
+                    String rPlan=call.error!=null?call.error.plan:(call.plan==null?"":call.plan);
                     String rBody=call.error!=null?(call.error.safeMessage+"（code "+call.error.code+"）"):call.body;
-                    int rPriority=rStatus==401?3:rStatus==429?2:("4001".equals(code)||"4023".equals(code))?0:1;
-                    if(rPriority>bestRejectedPriority){bestRejectedPriority=rPriority;bestRejectedStatus=rStatus;bestRejectedBody=rBody;}
+                    rejectionPriority=rStatus==401?4:(rStatus==403 && !rPlan.isEmpty())?3:rStatus==429?2:("4001".equals(code)||"4023".equals(code))?0:1;
+                    if(rejectionPriority>bestRejectedPriority){bestRejectedPriority=rejectionPriority;bestRejectedStatus=rStatus;bestRejectedBody=rBody;}
                 }
                 boolean more=i+1<functions.size();
                 if(call.retry && more) { traeRelease(call,req,true); call=null; continue; }
-                if(call.error!=null) {
-                    if(bestRejectedPriority>=2 && call.error.status!=401 && call.error.status!=429 && ("4001".equals(call.error.code)||"4023".equals(call.error.code))) {
-                        out.status=bestRejectedStatus; out.body=bestRejectedBody; out.response=traeErrorResponse(out,rejections); return out;
-                    }
-                    throw call.error;
+                if (rejectionPriority >= 0 && bestRejectedPriority > rejectionPriority) {
+                    out.status=bestRejectedStatus; out.body=bestRejectedBody;
+                    out.response=traeErrorResponse(out,rejections); return out;
                 }
+                if(call.error!=null) throw call.error;
                 if(call.stream==null) {
-                    if(bestRejectedPriority>=2 && call.status!=401 && call.status!=429 && ("4001".equals(call.code)||"4023".equals(call.code))) {
-                        out.status=bestRejectedStatus; out.body=bestRejectedBody;
-                    } else {
-                        out.status=call.status; out.body=call.body;
-                    }
+                    out.status=call.status; out.body=call.body;
                     out.response=traeErrorResponse(out,rejections); return out;
                 }
                 call.usage.serve();
@@ -19822,9 +21531,19 @@ public class GatewayServer extends NanoHTTPD {
     private CatPawAuth.ChatTransport catPawTransportForTests;
     private volatile DoubaoWorkAuth.ConnectionFactory doubaoWorkFactoryForTests;
     private volatile String doubaoWorkOriginForTests;
+    private volatile DoubaoWorkContext doubaoWorkContext;
+    private DoubaoWorkContext doubaoWorkContext() {
+        DoubaoWorkContext ctx = doubaoWorkContext;
+        if (ctx != null) return ctx;
+        synchronized (this) {
+            if (doubaoWorkContext == null) doubaoWorkContext = new DoubaoWorkContext();
+            return doubaoWorkContext;
+        }
+    }
     void setDoubaoWorkForTests(String origin, DoubaoWorkAuth.ConnectionFactory factory) {
         doubaoWorkOriginForTests = origin;
         doubaoWorkFactoryForTests = factory;
+        doubaoWorkContext().clearAll();
     }
     private DoubaoWorkAuth.ConnectionFactory doubaoWorkFactory() {
         DoubaoWorkAuth.ConnectionFactory f = doubaoWorkFactoryForTests;
@@ -19896,6 +21615,7 @@ public class GatewayServer extends NanoHTTPD {
             existing.put("off", false);
             existing.put("updatedAt", System.currentTimeMillis());
             DoubaoWorkAuth.clearChallenge(uid.isEmpty() ? accId : uid);
+            doubaoWorkContext().clearAccount(uid.isEmpty() ? accId : uid);
         } else {
             accId = AccountPoolPolicy.newId("acc_");
             verified.put("id", accId);
@@ -19903,6 +21623,7 @@ public class GatewayServer extends NanoHTTPD {
             JSONObject saved = AccountPoolPolicy.upsert(targetProv, verified, "doubao-work");
             accId = saved.optString("id", accId);
             DoubaoWorkAuth.clearChallenge(uid.isEmpty() ? accId : uid);
+            doubaoWorkContext().clearAccount(uid.isEmpty() ? accId : uid);
         }
         if (catalogPayload != null) {
             JSONArray ms = catalogPayload.optJSONArray("models");
@@ -19945,8 +21666,9 @@ public class GatewayServer extends NanoHTTPD {
         final String origin = doubaoWorkOrigin();
 
         final boolean owns = REQUEST_CONTEXT.get() == null;
+        // 对齐 0.5.6 超时策略：建连 60s + 读流 90s 单次空闲超时；自建 RequestContext 给 10 分钟保护上限避免长回复 3 分钟被硬掐断
         final RequestContext request = owns
-                ? new RequestContext("doubao-work", NetworkPolicy.capture(), 180000) : REQUEST_CONTEXT.get();
+                ? new RequestContext("doubao-work", NetworkPolicy.capture(), 600_000L) : REQUEST_CONTEXT.get();
         OutboundLimiter.Ticket ticket = null;
         HttpURLConnection conn = null;
         DoubaoWorkStream live = null;
@@ -19978,9 +21700,13 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
 
-            JSONObject upstream = DoubaoWorkProtocol.upstreamBody(account.optString("botId", ""), prepared, selected, attachments);
-            UsageLedger.Row row = U_ROW.get();
-            if (row != null) { row.outboundAt = System.currentTimeMillis(); row.ep = "doubao-work"; }
+            final UsageLedger.Row ledgerRow = U_ROW.get();
+            final JSONObject accSnapshot = new JSONObject(account.toString());
+            // The shared gateway credential cannot identify which client owns a conversation.
+            final DoubaoWorkContext.Turn turn = doubaoWorkContext().begin(accountKey, "", "", prepared, selected,
+                    id -> DoubaoWorkAuth.deleteConversationOnWorker(accSnapshot, id, factory, origin));
+            JSONObject upstream = DoubaoWorkProtocol.upstreamBody(account.optString("botId", ""), prepared, selected, attachments, turn.reuse);
+            if (ledgerRow != null) { ledgerRow.outboundAt = System.currentTimeMillis(); ledgerRow.ep = "doubao-work"; }
 
             int httpCode;
             String contentType;
@@ -19997,15 +21723,15 @@ public class GatewayServer extends NanoHTTPD {
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
-                conn.setConnectTimeout(20000);
-                conn.setReadTimeout(180000);
+                conn.setConnectTimeout(60000);
+                conn.setReadTimeout(90000);
                 DoubaoWorkAuth.applyStandardHeaders(conn, account, "text/event-stream");
                 byte[] bytes = upstream.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 conn.setFixedLengthStreamingMode(bytes.length);
                 request.attach(conn);
                 ticket.markSent();
                 out.sent = true;
-                recordCallDispatched(row, target.upstreamModel, 1);
+                recordCallDispatched(ledgerRow, target.upstreamModel, 1);
                 try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
                 httpCode = conn.getResponseCode();
                 contentType = conn.getContentType() == null ? "" : conn.getContentType().toLowerCase(Locale.ROOT);
@@ -20015,33 +21741,26 @@ public class GatewayServer extends NanoHTTPD {
             if (httpCode < 200 || httpCode >= 300 || !contentType.contains("text/event-stream")) {
                 String errText = DoubaoWorkAuth.readText(rawStream, 65536);
                 JSONObject errJson = null;
-                try { errJson = new JSONObject(errText); } catch (Exception ignored) {}
-                DoubaoWorkAuth.Failure f = DoubaoWorkAuth.mapUpstreamError(
+                try { errJson = new JSONObject(errText); } catch (Exception ignored) { }
+                throw DoubaoWorkAuth.mapUpstreamError(
                         errJson != null ? errJson : new JSONObject().put("message", errText.isEmpty() ? ("HTTP " + httpCode) : errText),
                         httpCode);
-                if (f.captchaRequired) DoubaoWorkAuth.noteChallenge(accountKey, DoubaoWorkAuth.CHALLENGE_COOLDOWN_MS);
-                throw f;
             }
 
             final HttpURLConnection heldConn = conn;
-            final UsageLedger.Row ledgerRow = row;
-            final JSONObject accSnapshot = new JSONObject(account.toString());
+            String localConversationId = upstream.getJSONObject("client_meta").getString("local_conversation_id");
             live = new DoubaoWorkStream(rawStream, prepared, requestedModel, request,
                     u -> absorbUsage(ledgerRow, u),
-                    (cid, captchaHit) -> {
+                    (cid, completedCleanly, captchaHit, assistant) -> {
                         if (captchaHit) DoubaoWorkAuth.noteChallenge(accountKey, DoubaoWorkAuth.CHALLENGE_COOLDOWN_MS);
                         request.detach(heldConn);
-                        try { heldConn.disconnect(); } catch (Throwable ignored) {}
-                        if (cid != null && !cid.isEmpty()) {
-                            Thread cleaner = new Thread(() -> DoubaoWorkAuth.deleteConversationBestEffort(accSnapshot, cid, factory, origin), "doubao-cleanup");
-                            cleaner.setDaemon(true);
-                            cleaner.start();
-                        }
-                    });
+                        try { heldConn.disconnect(); } catch (Throwable ignored) { }
+                        turn.finish(cid, completedCleanly && !captchaHit, assistant);
+                    }, -1, localConversationId, null);
             live.prime();
 
             if (clientWantsStream) {
-                RequestDiagnostics.handoff(row);
+                RequestDiagnostics.handoff(ledgerRow);
                 Response response = wantsAnthropicOut()
                         ? streamForwardAnthropicResponse(live, requestedModel, maskSession, guardResult, null)
                         : streamForwardResponse(live, maskSession, guardResult, null, out.modelRef);
@@ -20078,7 +21797,7 @@ public class GatewayServer extends NanoHTTPD {
                 out.textOut = msgObj.isNull("content") ? "" : msgObj.optString("content", "");
                 out.reasoningOut = msgObj.optString("reasoning_content", "");
             }
-            absorbUsage(row, body.optJSONObject("usage"));
+            absorbUsage(ledgerRow, body.optJSONObject("usage"));
             String finalJson = toAnthropicBodyIfNeeded(body.toString(), requestedModel);
             Response resp = newFixedLengthResponse(Status.OK, "application/json; charset=UTF-8", finalJson);
             addCorsHeaders(resp);
@@ -20106,7 +21825,7 @@ public class GatewayServer extends NanoHTTPD {
                 out.ok = false;
                 out.status = f.status;
                 out.body = f.getMessage();
-                out.stopFallback = (f.status == 400);
+                out.stopFallback = out.sent || f.status == 400;
                 out.localRejection = !out.sent && (f.status == 400 || f.captchaRequired);
                 out.transportKind = "http_rejection";
                 recordCallReply(U_ROW.get(), f.status, f.status == 429 ? "60" : null, null);
@@ -20265,10 +21984,15 @@ public class GatewayServer extends NanoHTTPD {
         CallEvidence.Builder callObservation;
         boolean stopFallback; // Terminal adapter result; preserve affinity and do not replay.
         boolean zcodePlanDenied;
+        boolean zcodePatUnavailable;
         boolean safeZcodeRejection;
         boolean affinitySemanticComplete;
         boolean ok;
         boolean sent;
+        /** 异常发生在 conn.getOutputStream() 建连/TLS 握手完成之前（尚未写出任何请求字节）。 */
+        boolean preSendTransport;
+        /** 异常链明确命中本机代理不可达或中间 TLS 记录损坏（bad record MAC / EPROTO / proxyconnect / socks connect）。 */
+        boolean proxyOrTlsCorruption;
         /** 写出过请求、但没拿到任何可用响应：结果未知，既不能重放也不能当成"上游拒绝"。 */
         boolean executionUnknown;
         /** The upstream answered with a 3xx instead of serving the request: it did not run here,
@@ -20407,7 +22131,7 @@ public class GatewayServer extends NanoHTTPD {
             if(eligible.isEmpty())return null;
             pooledAccount=eligible.get(routingAccountIndex(chosenId,eligible,mName));selectedKey=storedAccess(pooledAccount);
         }
-        if ("zcode".equals(chosenId) && selectedKey.trim().isEmpty()) return null;
+        if ("zcode".equals(chosenId) && selectedKey.trim().isEmpty() && !ZCodeAuth.hasPatLocation(pooledAccount)) return null;
         RouteTarget route = new RouteTarget();
         route.providerId = chosenProvider.optString("id");
         route.baseUrl = chosenProvider.optString("baseUrl", "https://api.deepseek.com/v1");
@@ -20828,7 +22552,7 @@ public class GatewayServer extends NanoHTTPD {
     private List<RouteTarget> accountCandidates(RouteTarget selected) {
         List<RouteTarget> result=new ArrayList<>();result.add(selected);
         if(selected.account==null || selected.commercialCandidates!=null
-                || !java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work").contains(selected.protocol)
+                || !java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work","antigravity").contains(selected.protocol)
                 || java.util.Arrays.asList("raccoon","loomy","cline").contains(selected.providerId))return result;
         JSONObject provider=getProviderById(selected.providerId);if(provider==null)return result;
         List<JSONObject> slots=AccountPoolPolicy.routingAccounts(provider);
@@ -20843,6 +22567,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean scoped=provider.optBoolean("accessAccountCatalogScoped",false) || GatewayAccessCatalog.hasAccountCatalog(provider.optJSONArray("accounts"));
         for(int offset=1;offset<slots.size();offset++) {
             JSONObject account=slots.get((start+offset)%slots.size());
+            if("antigravity".equals(selected.protocol) && storedAccess(account).trim().isEmpty())continue;
             if((account.has("models") || (workbuddy && scoped)) && !qoderAccountLists(account,selected.upstreamModel))continue;
             RouteTarget target=new RouteTarget();target.providerId=selected.providerId;target.protocol=selected.protocol;
             target.baseUrl=selected.baseUrl;target.upstreamModel=selected.upstreamModel;target.isAnthropic=selected.isAnthropic;
@@ -20876,7 +22601,7 @@ public class GatewayServer extends NanoHTTPD {
                     if (targets != null) {
                         for (int j = 0; j < targets.length(); j++) {
                             String t = targets.optString(j, "");
-                            if (!t.isEmpty() && isModelRefLive(t)) refs.add(t);
+                            if (!t.isEmpty() && isModelRefLive(t) && !isWorkBuddyMediaModelRef(t)) refs.add(t);
                         }
                     }
                     // 全都不活时保留第一个，让报错指向用户预期的模型
@@ -20972,8 +22697,12 @@ public class GatewayServer extends NanoHTTPD {
             || "tencent".equals(providerId) || "anthropic".equals(providerId);
     }
 
+    private static String zcodePatBase(JSONObject account) {
+        return ZCodeAuth.baseOf(ZCodeAuth.BIGMODEL_API.equals(account.optString("patOrigin").trim()) ? "bigmodel" : "zai");
+    }
+
     /** ZCode（GLM Coding）的 OpenAI 兼容 /models，直接列出该 key 可用的模型 */
-    private List<String> fetchZCodeModels(String baseUrl, String token) {
+    private List<String> fetchZCodeModels(String baseUrl, String token, JSONObject patAccount) {
         List<String> list = new ArrayList<>();
         HttpURLConnection conn = null;
         try {
@@ -20982,7 +22711,13 @@ public class GatewayServer extends NanoHTTPD {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(12000);
             conn.setReadTimeout(15000);
+            if (patAccount != null) conn.setInstanceFollowRedirects(false);
             conn.setRequestProperty("Authorization", "Bearer " + token);
+            if (patAccount != null) {
+                int status = conn.getResponseCode();
+                if (status == 401 || status == 403) ZCodeAuth.evictProjectToken(patAccount, token);
+                if (status < 200 || status >= 300) return list;
+            }
             StringBuilder sb = new StringBuilder();
             try (BoundedSseReader br = new BoundedSseReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
                 String line;
@@ -21253,24 +22988,57 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    private static String classifyWorkBuddySyncFailure(Exception failure) {
+        if (failure instanceof RefreshBlocked) return "fence_blocked";
+        if (failure instanceof WorkBuddyAuth.Failure) {
+            WorkBuddyAuth.Failure wf = (WorkBuddyAuth.Failure) failure;
+            if (wf.refreshRefused || wf.status == 401) return "auth_failed";
+            if (wf.status > 0) return "http_" + wf.status;
+            return "refresh_failed";
+        }
+        return "catalog_unavailable";
+    }
+
     private Response syncWorkBuddyCatalog(String providerId) {
         try {
             JSONObject snapshot;
             synchronized(this) { snapshot=new JSONObject(getProviderById(providerId).toString()); }
-            for(JSONObject account:AccountPoolPolicy.routingAccounts(snapshot))
-                if("oauth".equals(account.optString("type")))ensureStoredToken(providerId,account,null);
+            Map<String, String> tokenFailures = new java.util.LinkedHashMap<>();
+            JSONArray initialAccounts = snapshot.optJSONArray("accounts");
+            for(JSONObject account:AccountPoolPolicy.routingAccounts(snapshot)) {
+                if(!"oauth".equals(account.optString("type"))) continue;
+                String id = account.optString("id", "");
+                if (id.isEmpty()) {
+                    for (int i = 0; initialAccounts != null && i < initialAccounts.length(); i++) {
+                        if (initialAccounts.optJSONObject(i) == account) id = "@legacy-account/" + i;
+                    }
+                }
+                try { ensureStoredToken(providerId, account, null); }
+                catch (Exception tokenErr) {
+                    if (!id.isEmpty()) tokenFailures.put(id, classifyWorkBuddySyncFailure(tokenErr));
+                }
+            }
             synchronized(this) { snapshot=new JSONObject(getProviderById(providerId).toString()); }
             List<JSONObject> slots=AccountPoolPolicy.routingAccounts(snapshot);
             if(slots.isEmpty())return errorResponse(401,"请先登录账号或添加 API Key");
             Map<String,JSONObject> observed=new java.util.LinkedHashMap<>();
+            Map<String,String> failedSlots=new java.util.LinkedHashMap<>();
             for(JSONObject account:slots) {
                 String id=account.optString("id","");
                 if(id.isEmpty()) {
                     JSONArray original=snapshot.optJSONArray("accounts");
                     for(int i=0;original!=null && i<original.length();i++)if(original.optJSONObject(i)==account)id="@legacy-account/"+i;
                 }
-                if(id.isEmpty() || observed.containsKey(id))throw new IOException("Ambiguous WorkBuddy account slots");
-                observed.put(id, fetchWorkBuddyAccountCatalog(providerId, account));
+                if(id.isEmpty() || observed.containsKey(id) || failedSlots.containsKey(id))throw new IOException("Ambiguous WorkBuddy account slots");
+                try {
+                    observed.put(id, fetchWorkBuddyAccountCatalog(providerId, account));
+                } catch (Exception fetchErr) {
+                    String reason = tokenFailures.containsKey(id) ? tokenFailures.get(id) : classifyWorkBuddySyncFailure(fetchErr);
+                    failedSlots.put(id, reason);
+                }
+            }
+            if (observed.isEmpty()) {
+                return errorResponse(502,"WorkBuddy 账号或模型目录同步失败，原目录保持不变");
             }
             JSONArray models, imageModels;
             synchronized(this) {
@@ -21281,7 +23049,8 @@ public class GatewayServer extends NanoHTTPD {
                 for(int i=0;i<providers.length();i++){JSONObject row=providers.optJSONObject(i);if(row!=null && providerId.equals(row.optString("id")))target=row;}
                 if(target==null)throw new IOException("Provider unavailable");
                 JSONArray accounts=target.optJSONArray("accounts");
-                JSONObject legacy=new JSONObject();
+                JSONObject legacy=target.optJSONObject("legacyKeyCatalog");
+                legacy = legacy == null ? new JSONObject() : new JSONObject(legacy.toString());
                 for(Map.Entry<String,JSONObject> item:observed.entrySet()) {
                     JSONObject destination=null;
                     for(int i=0;accounts!=null && i<accounts.length();i++){JSONObject row=accounts.optJSONObject(i);if(row!=null && item.getKey().equals(row.optString("id")))destination=row;}
@@ -21299,8 +23068,21 @@ public class GatewayServer extends NanoHTTPD {
                 imageModels = target.getJSONArray("imageModels");
                 if(!saveConfig(staged))return errorResponse(500,"WorkBuddy 模型目录未保存，原目录保持不变");
             }
+            boolean partial = !failedSlots.isEmpty();
+            JSONArray failedIds = new JSONArray();
+            JSONObject failureKinds = new JSONObject();
+            for (Map.Entry<String, String> f : failedSlots.entrySet()) {
+                failedIds.put(f.getKey());
+                failureKinds.put(f.getKey(), f.getValue());
+            }
+            String message = partial
+                    ? "已同步 " + observed.size() + "/" + slots.size() + " 个账号模型目录；其余 " + failedSlots.size() + " 个账号同步失败并保留原目录"
+                    : "已按每个账号独立同步模型目录";
             return jsonResponse(new JSONObject().put("ok",true).put("provider",providerId).put("count",models.length() + imageModels.length()).put("models",models)
-                    .put("imageModels",imageModels).put("accounts",slots.size()).put("message","已按每个账号独立同步模型目录"));
+                    .put("imageModels",imageModels).put("accounts",slots.size())
+                    .put("syncedAccounts", observed.size()).put("failedAccounts", failedSlots.size())
+                    .put("partial", partial).put("failedAccountIds", failedIds).put("failures", failureKinds)
+                    .put("message", message));
         } catch(Exception failed) {return errorResponse(502,"WorkBuddy 账号或模型目录同步失败，原目录保持不变");}
     }
 
@@ -22542,6 +24324,7 @@ public class GatewayServer extends NanoHTTPD {
             final BufferedReader reader=new BoundedSseReader(new InputStreamReader(ownedSource,java.nio.charset.StandardCharsets.UTF_8));
             final java.util.Map<String,StreamUnmask> deltas=new java.util.LinkedHashMap<String,StreamUnmask>();
             final java.util.Map<String,JSONObject> deltaTemplates=new java.util.LinkedHashMap<String,JSONObject>();
+            final StreamLoopGuard loopGuard=new StreamLoopGuard();
             byte[] bytes=new byte[0]; int offset=0; volatile boolean ended=false; boolean terminal=false; long lastSequence=-1, sequenceOffset=0; boolean sawSequence=false; JSONObject lastResponse;
             String emit(String type,JSONObject event) throws Exception {
                 if(event.opt("sequence_number") instanceof Number) {
@@ -22675,12 +24458,22 @@ public class GatewayServer extends NanoHTTPD {
                                 String delta=unmask.feed(event.getString("delta")); event.put("delta",delta);
                             }
                             unmaskJson(event,mask);
-                            if(type.endsWith(".done")) {
-                                String prefix=type.substring(0,type.length()-5)+".delta:"+event.optString("item_id","")+":"+event.optInt("output_index",0)+":"+event.optInt("content_index",event.optInt("summary_index",0));
-                                result+=flushDelta(prefix);
+                            StreamLoopGuard.Trip loopTrip = (!"error".equals(type) && !terminal) ? loopGuard.feedSseJson(event) : null;
+                            if (loopTrip != null) {
+                                ended=true; terminal=false;
+                                if(semantic!=null) semantic.set(false);
+                                recordRowSseTerminal(row, false);
+                                recordRowFailureMeta(row, "read_response_body", "loop", "output_loop_detected");
+                                result=failure(loopTrip.diagnosticMessage());
+                                finish(502, loopTrip.diagnosticMessage());
+                            } else {
+                                if(type.endsWith(".done")) {
+                                    String prefix=type.substring(0,type.length()-5)+".delta:"+event.optString("item_id","")+":"+event.optInt("output_index",0)+":"+event.optInt("content_index",event.optInt("summary_index",0));
+                                    result+=flushDelta(prefix);
+                                }
+                                result+=emit(type,event);
+                                if(terminal) finish("response.failed".equals(type)?502:200,"response.failed".equals(type)?"Upstream response failed":"");
                             }
-                            result+=emit(type,event);
-                            if(terminal) finish("response.failed".equals(type)?502:200,"response.failed".equals(type)?"Upstream response failed":"");
                         }
                     } catch(Exception ex) {
                         ended=true; terminal=false; if(semantic!=null) semantic.set(false);
@@ -22991,7 +24784,12 @@ public class GatewayServer extends NanoHTTPD {
             com.gaeul.allin.json.JSONTokener parser = new com.gaeul.allin.json.JSONTokener(body);
             Object parsed = parser.nextValue();
             if (!(parsed instanceof JSONObject) || parser.nextClean() != 0) throw new IOException("invalid JSON");
-            return ((JSONObject) scrubErrorJson(parsed, target, 0)).toString();
+            JSONObject obj = (JSONObject) parsed;
+            boolean workBuddy = target != null && isWorkBuddyProvider(target.providerId);
+            if (workBuddy) WorkBuddyFailure.stripUnsafeExtErrorPayloads(obj);
+            JSONObject safe = (JSONObject) scrubErrorJson(obj, target, 0);
+            if (workBuddy) WorkBuddyFailure.enrichErrorEnvelope(safe);
+            return safe.toString();
         } catch (Exception ignored) {
             return "{\"error\":{\"message\":\"Unstructured upstream error [REDACTED]\"}}";
         }
@@ -23051,6 +24849,9 @@ public class GatewayServer extends NanoHTTPD {
     private String readUpstreamError(HttpURLConnection conn, RouteTarget target, Attempt out,
                                      PrivacyMasker.Session mask, int status) {
         out.retryAfter = conn.getHeaderField("Retry-After");
+        long declaredLength = conn.getContentLengthLong();
+        String encoding = conn.getHeaderField("Content-Encoding");
+        boolean identityEncoding = encoding == null || encoding.trim().isEmpty() || "identity".equalsIgnoreCase(encoding.trim());
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         boolean failed = false;
         try {
@@ -23066,7 +24867,7 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
         } catch (Exception ignored) { failed = true; }
-        if (failed || buffer.size() >= 65536)
+        if (failed || buffer.size() >= 65536 || (identityEncoding && declaredLength >= 0 && declaredLength != buffer.size()))
             return "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}";
         String body;
         try { body = buffer.toString("UTF-8"); } catch (Exception ignored) { body = ""; }
@@ -23191,38 +24992,56 @@ public class GatewayServer extends NanoHTTPD {
         attachRowSecrets(U_ROW.get(), target, null);
         boolean readingResponseBody = false;
         try {
-            conn=openInferenceConnection(target.baseUrl.replaceAll("/+$","")+"/responses", false);
-            if(target.commercialCandidates!=null) conn.setInstanceFollowRedirects(false);
-            conn.setRequestMethod("POST"); conn.setDoOutput(true); conn.setConnectTimeout(cfg.connectTimeoutSeconds*1000); conn.setReadTimeout(cfg.requestTimeoutSeconds*1000);
-            if(target.customProvider==null) conn.setRequestProperty("Authorization","Bearer "+target.apiKey); conn.setRequestProperty("Content-Type","application/json");
-            conn.setRequestProperty("Accept",stream?"text/event-stream":"application/json"); addResponsesProviderHeaders(conn,target,request);
-            CustomProvider.apply(conn,target.customProvider,target.apiKey,stream);
-            byte[] requestBytes=request.toString().getBytes("UTF-8");
-            if(target.commercialCandidates!=null) conn.setFixedLengthStreamingMode(requestBytes.length);
-            if (target.commercialCandidates != null) ticket = admitOutbound(target, requestContext);
-            attachInferenceConnection(conn, requestContext);
-            if (ticket != null) {
-                if (requestContext != null) requestContext.onClose(ticket::close);
-                ticket.markSent();
-                markResponsesSent(out);
-            }
-            try (OutputStream os = conn.getOutputStream()) {
+            for (int compatPass = 0; compatPass < 2; compatPass++) {
+                conn=openInferenceConnection(target.baseUrl.replaceAll("/+$","")+"/responses", false);
+                if(target.commercialCandidates!=null) conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("POST"); conn.setDoOutput(true); conn.setConnectTimeout(cfg.connectTimeoutSeconds*1000); conn.setReadTimeout(cfg.requestTimeoutSeconds*1000);
+                if(target.customProvider==null) conn.setRequestProperty("Authorization","Bearer "+target.apiKey); conn.setRequestProperty("Content-Type","application/json");
+                conn.setRequestProperty("Accept",stream?"text/event-stream":"application/json"); addResponsesProviderHeaders(conn,target,request);
+                CustomProvider.apply(conn,target.customProvider,target.apiKey,stream);
+                byte[] requestBytes=request.toString().getBytes("UTF-8");
+                if(target.commercialCandidates!=null) conn.setFixedLengthStreamingMode(requestBytes.length);
+                if (target.commercialCandidates != null) ticket = admitOutbound(target, requestContext);
+                attachInferenceConnection(conn, requestContext);
+                if (ticket != null) {
+                    if (requestContext != null) requestContext.onClose(ticket::close);
+                    ticket.markSent();
+                    markResponsesSent(out);
+                }
+                try (OutputStream os = conn.getOutputStream()) {
+                    if (requestContext != null) requestContext.check();
+                    if (ticket == null) markResponsesSent(out);
+                    os.write(requestBytes);
+                }
                 if (requestContext != null) requestContext.check();
-                if (ticket == null) markResponsesSent(out);
-                os.write(requestBytes);
-            }
-            if (requestContext != null) requestContext.check();
-            int code = conn.getResponseCode();
-            if(customRedirect(out,target,code)) return out;
-            if (requestContext != null) requestContext.check();
-            out.status = code;
-            if (code > 0) recordCallReply(U_ROW.get(), code, conn.getHeaderField("Retry-After"), null);
-            if (code < 200 || code >= 300) {
-                responsesUpstreamError(out, conn, code, mask, guard, target);
-                recordCallReply(U_ROW.get(), code, out.retryAfter, out.body);
-                recordRowFailureMeta(U_ROW.get(), "await_response_headers", "http_rejection", "upstream_explicit_error");
+                int code = conn.getResponseCode();
+                if(customRedirect(out,target,code)) return out;
                 if (requestContext != null) requestContext.check();
-                return out;
+                out.status = code;
+                if (code > 0) recordCallReply(U_ROW.get(), code, conn.getHeaderField("Retry-After"), null);
+                if (code < 200 || code >= 300) {
+                    responsesUpstreamError(out, conn, code, mask, guard, target);
+                    if (compatPass == 0 && (code == 400 || code == 422)
+                            && (requestContext == null || requestContext.mayContinueAfterRejection())) {
+                        JSONObject adjusted = ContextLimitRetry.capResponsesPayload(request, out.body, cfg);
+                        if (adjusted == null) {
+                            adjusted = PrefillCompat.appendContinueIfResponsesRefused(
+                                    request, code, out.body, Boolean.TRUE.equals(CLIENT_ANTHROPIC.get()));
+                        }
+                        if (adjusted != null) {
+                            disconnectInferenceConnection(conn, requestContext);
+                            conn = null;
+                            if (ticket != null) { ticket.close(); ticket = null; }
+                            request = adjusted;
+                            continue;
+                        }
+                    }
+                    recordCallReply(U_ROW.get(), code, out.retryAfter, out.body);
+                    recordRowFailureMeta(U_ROW.get(), "await_response_headers", "http_rejection", "upstream_explicit_error");
+                    if (requestContext != null) requestContext.check();
+                    return out;
+                }
+                break;
             }
             InputStream source=conn.getInputStream();
             ZhipuEnvelope.Result envelope=ZhipuEnvelope.inspect(conn,source,conn.getURL().toString());
@@ -23330,38 +25149,56 @@ public class GatewayServer extends NanoHTTPD {
         attachRowSecrets(U_ROW.get(), target, null);
         boolean readingResponseBody = false;
         try {
-            conn=openInferenceConnection(target.baseUrl.replaceAll("/+$","")+"/responses", false);
-            if(target.commercialCandidates!=null) conn.setInstanceFollowRedirects(false);
-            conn.setRequestMethod("POST"); conn.setDoOutput(true); conn.setConnectTimeout(guardCfg.connectTimeoutSeconds*1000); conn.setReadTimeout(guardCfg.requestTimeoutSeconds*1000);
-            if(target.customProvider==null) conn.setRequestProperty("Authorization","Bearer "+target.apiKey); conn.setRequestProperty("Content-Type","application/json");
-            addResponsesProviderHeaders(conn,target,request);
-            CustomProvider.apply(conn,target.customProvider,target.apiKey,stream);
-            byte[] requestBytes=request.toString().getBytes("UTF-8");
-            if(target.commercialCandidates!=null) conn.setFixedLengthStreamingMode(requestBytes.length);
-            if (target.commercialCandidates != null) ticket = admitOutbound(target, requestContext);
-            attachInferenceConnection(conn, requestContext);
-            if (ticket != null) {
-                if (requestContext != null) requestContext.onClose(ticket::close);
-                ticket.markSent();
-                markResponsesSent(out);
-            }
-            try (OutputStream output = conn.getOutputStream()) {
+            for (int compatPass = 0; compatPass < 2; compatPass++) {
+                conn=openInferenceConnection(target.baseUrl.replaceAll("/+$","")+"/responses", false);
+                if(target.commercialCandidates!=null) conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("POST"); conn.setDoOutput(true); conn.setConnectTimeout(guardCfg.connectTimeoutSeconds*1000); conn.setReadTimeout(guardCfg.requestTimeoutSeconds*1000);
+                if(target.customProvider==null) conn.setRequestProperty("Authorization","Bearer "+target.apiKey); conn.setRequestProperty("Content-Type","application/json");
+                addResponsesProviderHeaders(conn,target,request);
+                CustomProvider.apply(conn,target.customProvider,target.apiKey,stream);
+                byte[] requestBytes=request.toString().getBytes("UTF-8");
+                if(target.commercialCandidates!=null) conn.setFixedLengthStreamingMode(requestBytes.length);
+                if (target.commercialCandidates != null) ticket = admitOutbound(target, requestContext);
+                attachInferenceConnection(conn, requestContext);
+                if (ticket != null) {
+                    if (requestContext != null) requestContext.onClose(ticket::close);
+                    ticket.markSent();
+                    markResponsesSent(out);
+                }
+                try (OutputStream output = conn.getOutputStream()) {
+                    if (requestContext != null) requestContext.check();
+                    if (ticket == null) markResponsesSent(out);
+                    output.write(requestBytes);
+                }
                 if (requestContext != null) requestContext.check();
-                if (ticket == null) markResponsesSent(out);
-                output.write(requestBytes);
-            }
-            if (requestContext != null) requestContext.check();
-            int code = conn.getResponseCode();
-            if(customRedirect(out,target,code)) return out;
-            if (requestContext != null) requestContext.check();
-            out.status = code;
-            if (code > 0) recordCallReply(U_ROW.get(), code, conn.getHeaderField("Retry-After"), null);
-            if (code < 200 || code >= 300) {
-                responsesUpstreamError(out, conn, code, mask, guard, target);
-                recordCallReply(U_ROW.get(), code, out.retryAfter, out.body);
-                recordRowFailureMeta(U_ROW.get(), "await_response_headers", "http_rejection");
+                int code = conn.getResponseCode();
+                if(customRedirect(out,target,code)) return out;
                 if (requestContext != null) requestContext.check();
-                return out;
+                out.status = code;
+                if (code > 0) recordCallReply(U_ROW.get(), code, conn.getHeaderField("Retry-After"), null);
+                if (code < 200 || code >= 300) {
+                    responsesUpstreamError(out, conn, code, mask, guard, target);
+                    if (compatPass == 0 && (code == 400 || code == 422)
+                            && (requestContext == null || requestContext.mayContinueAfterRejection())) {
+                        JSONObject adjusted = ContextLimitRetry.capResponsesPayload(request, out.body, guardCfg);
+                        if (adjusted == null) {
+                            adjusted = PrefillCompat.appendContinueIfResponsesRefused(
+                                    request, code, out.body, Boolean.TRUE.equals(CLIENT_ANTHROPIC.get()));
+                        }
+                        if (adjusted != null) {
+                            disconnectInferenceConnection(conn, requestContext);
+                            conn = null;
+                            if (ticket != null) { ticket.close(); ticket = null; }
+                            request = adjusted;
+                            continue;
+                        }
+                    }
+                    recordCallReply(U_ROW.get(), code, out.retryAfter, out.body);
+                    recordRowFailureMeta(U_ROW.get(), "await_response_headers", "http_rejection");
+                    if (requestContext != null) requestContext.check();
+                    return out;
+                }
+                break;
             }
             InputStream in=conn.getInputStream();
             ZhipuEnvelope.Result envelope=ZhipuEnvelope.inspect(conn,in,conn.getURL().toString());
@@ -24074,16 +25911,40 @@ public class GatewayServer extends NanoHTTPD {
     // ==================================================================================
     private volatile AntigravityAuth.Transport antigravityTestTransport;
     void setAntigravityTransportForTests(AntigravityAuth.Transport transport) { antigravityTestTransport = transport; }
+    private static final long ANTIGRAVITY_ENDPOINT_TTL_MS = 6L * 60 * 60 * 1000;
+    private java.util.LinkedHashMap<String, Long> antigravityPreferredBases;
+
+    private synchronized boolean remembersAntigravityProd(String key) {
+        if (antigravityPreferredBases == null) return false;
+        Long until = antigravityPreferredBases.get(key);
+        if (until == null) return false;
+        if (until - System.nanoTime() > 0) return true;
+        antigravityPreferredBases.remove(key);
+        return false;
+    }
+
+    private synchronized void rememberAntigravityProd(String key) {
+        if (antigravityPreferredBases == null) antigravityPreferredBases = new java.util.LinkedHashMap<>(16, .75f, true);
+        antigravityPreferredBases.put(key, System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(ANTIGRAVITY_ENDPOINT_TTL_MS));
+        if (antigravityPreferredBases.size() > 128) antigravityPreferredBases.remove(antigravityPreferredBases.keySet().iterator().next());
+    }
 
     private Attempt forwardAntigravity(RouteTarget target, JSONObject payload, boolean clientWantsStream,
                                        String requestedModel, PrivacyMasker.Session maskSession,
                                        ContextGuard.Result guardResult) {
-        return forwardAntigravity(target, payload, clientWantsStream, requestedModel, maskSession, guardResult, 0);
+        return forwardAntigravity(target, payload, clientWantsStream, requestedModel, maskSession, guardResult, 0, null, false);
     }
 
     private Attempt forwardAntigravity(RouteTarget target, JSONObject payload, boolean clientWantsStream,
                                        String requestedModel, PrivacyMasker.Session maskSession,
                                        ContextGuard.Result guardResult, int attempt) {
+        return forwardAntigravity(target, payload, clientWantsStream, requestedModel, maskSession, guardResult, attempt, null, false);
+    }
+
+    private Attempt forwardAntigravity(RouteTarget target, JSONObject payload, boolean clientWantsStream,
+                                       String requestedModel, PrivacyMasker.Session maskSession,
+                                       ContextGuard.Result guardResult, int attempt,
+                                       String forcedBaseOverride, boolean forcedRefreshDone) {
         Attempt out = new Attempt();
         out.providerId = target.providerId;
         out.modelRef = target.providerId + "/" + target.upstreamModel;
@@ -24152,8 +26013,16 @@ public class GatewayServer extends NanoHTTPD {
             // 只有「链路根本没建起来」才换另一个 base 重试。请求一旦写出过任何字节，
             // 结果就是未知执行，换 base 重放等于让上游再跑一遍。
             RequestContext agRequest = REQUEST_CONTEXT.get();
+            String agIdentity = storedTokenIdentity(acc);
+            String agRenewalIdentity = refreshFenceDigest("antigravity", acc.optString("refresh", ""));
+            String agMemoryKey = agIdentity == null || agRenewalIdentity == null || AntigravityAuth.isPaidAccount(acc)
+                    ? null : new JSONArray().put(agIdentity).put(agRenewalIdentity).put(project).toString();
+            String rememberedBase = agMemoryKey != null && remembersAntigravityProd(agMemoryKey)
+                    ? AntigravityAuth.LOAD_BASE : null;
+            String effectiveOverride = forcedBaseOverride != null ? forcedBaseOverride : rememberedBase;
+            String[] bases = AntigravityAuth.forwardBasesForAccount(acc, effectiveOverride);
             AntigravityAuth.Dispatch sent = AntigravityAuth.dispatch(
-                    new String[]{AntigravityAuth.chatBase, AntigravityAuth.altBase()},
+                    bases,
                     AntigravityAuth.STREAM_PATH, access, bodyBytes, 20000, 300000,
                     antigravityTestTransport == null ? AntigravityAuth.SOCKET_TRANSPORT : antigravityTestTransport,
                     AntigravityAuth.cancellation(agRequest));
@@ -24171,8 +26040,11 @@ public class GatewayServer extends NanoHTTPD {
                 return out;
             }
             String usedBase = sent.usedBase;
-            // 换过 base 就记住，下次直接用通的那个
-            if (!usedBase.equals(AntigravityAuth.chatBase)) {
+            // 仅在默认走 chatBase (REQ_BASE) 因链路未连上而自适应换域时更新全局 chatBase；
+            // 明确免费号主选 prod (LOAD_BASE) 或因 401 退回 prod 时只记账号维度，不污染付费号策略。
+            if (resp.status >= 200 && resp.status < 300 && effectiveOverride == null
+                    && bases.length > 0 && AntigravityAuth.REQ_BASE.equals(bases[0])
+                    && !usedBase.equals(AntigravityAuth.chatBase)) {
                 AntigravityAuth.switchChatBase(usedBase);
                 try {
                     synchronized (this) {
@@ -24194,23 +26066,46 @@ public class GatewayServer extends NanoHTTPD {
             for(Map.Entry<String,String> header:resp.headers.entrySet())
                 if("Retry-After".equalsIgnoreCase(header.getKey())){upstreamWait=header.getValue();break;}
             if(evidence!=null)evidence.reply(statusCode,upstreamWait,null);
-            // 401 是上游明确拒绝（请求没有进入生成阶段），刷新 token 后重放一次是安全的；
-            // 超时 / 连接被掐 / 5xx 没有明确结论，绝不走这条路。
-            if (statusCode == 401 && attempt < 1) {
+            // 401 是上游明确拒绝（请求没有进入生成阶段）：
+            // 若非付费档账号命中了 daily 端点，优先免刷新切换至 prod (LOAD_BASE) 重试一次并记忆；
+            // 否则或切换后仍 401 时，再触发一次强制刷新重放；超时/断流/5xx 绝不重放。
+            boolean canSwitchDaily401ToProd = statusCode == 401
+                    && AntigravityAuth.REQ_BASE.equals(usedBase)
+                    && !AntigravityAuth.isPaidAccount(acc)
+                    && !AntigravityAuth.LOAD_BASE.equals(forcedBaseOverride);
+            boolean mayRecoverAuth = agRequest == null || agRequest.mayContinueAfterRejection();
+            if (canSwitchDaily401ToProd && attempt < 2 && mayRecoverAuth) {
+                resp.close();
+                return forwardAntigravity(target, payload, clientWantsStream, requestedModel,
+                        maskSession, guardResult, attempt + 1, AntigravityAuth.LOAD_BASE, forcedRefreshDone);
+            }
+            if (statusCode == 401 && !forcedRefreshDone && attempt < 2 && mayRecoverAuth) {
                 resp.close();
                 try {
                     target.account=ensureStoredToken("antigravity",acc,access);
-                    return forwardAntigravity(target,payload,clientWantsStream,requestedModel,maskSession,guardResult,attempt+1);
+                    return forwardAntigravity(target,payload,clientWantsStream,requestedModel,maskSession,guardResult,attempt+1,effectiveOverride,true);
                 } catch(Exception failure) {
                     out.ok=false;out.status=tokenFailureStatus(failure);
                     out.body="Antigravity authentication recovery unavailable";
                     out.response=errorResponse(out.status,out.body);return out;
                 }
             }
+            if (statusCode >= 200 && statusCode < 300 && AntigravityAuth.LOAD_BASE.equals(usedBase) && agMemoryKey != null) {
+                rememberAntigravityProd(agMemoryKey);
+            }
 
-            if (statusCode < 200 || statusCode >= 400) {
-                String errBody = resp.text();
-                resp.close();
+            if (statusCode < 200 || statusCode >= 300) {
+                String errBody;
+                try (AntigravityAuth.Resp rejected = resp) {
+                    errBody = rejected.readText();
+                } catch (Exception incomplete) {
+                    out.stopFallback = true;
+                    out.executionUnknown = out.sent;
+                    out.status = 502;
+                    out.body = "Antigravity upstream error response incomplete";
+                    out.response = errorResponse(out.status, out.body);
+                    return out;
+                }
                 out.ok = false;
                 out.status = statusCode;
                 if (errBody != null && (errBody.contains("<html") || errBody.contains("<HTML"))) {

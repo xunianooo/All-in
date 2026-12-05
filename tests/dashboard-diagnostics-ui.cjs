@@ -287,6 +287,30 @@ window.fetch = async url => {
   check(cards[2].querySelector('.diag-chip.is-ok') && cards[2].textContent.includes('网关侧按约定写完'),
     'delivered card must clarify delivered semantics');
 
+  const panel = document.getElementById('provider-diagnostics');
+  let diagnosticsFetches = 0;
+  window.fetch = async (url, options) => {
+    check(url === '/api/providers/diagnostics' && options.cache === 'no-store', 'provider panel uses its local read-only endpoint');
+    diagnosticsFetches++;
+    return {ok:true, json:async()=>({schemaVersion:1, routing:{outcome:'failed', failureKind:'no_candidate'}, providers:[{
+      provider:'<b id="injected-provider">vendor</b>', enabled:true,
+      request:{outcome:'failed',failureKind:'rate'}, quota:{outcome:'unobserved'},
+      renewal:{outcome:'failed',failureKind:'auth'}, renewalCommit:{outcome:'committed'}, schedule:{outcome:'deferred',failureKind:'network'},
+      fence:{entries:2,unknown:1,spent:1,limit:4096,full:false,damaged:true,legacyDamaged:true,status:'damaged'}
+    }], refreshFence:{legacyDamaged:true,damagedProviders:['vendor']}})};
+  };
+  await loadProviderDiagnostics();
+  check(diagnosticsFetches === 0, 'closed provider panel makes no request');
+  panel.open = true;
+  await loadProviderDiagnostics();
+  check(diagnosticsFetches === 1 && ['限流','额度　未观测','认证失败','已持久化','网络错误','无可用候选'].every(label=>panel.textContent.includes(label)),
+    'panel renders separate localized outcomes and unobserved quota');
+  check(!panel.querySelector('#injected-provider'), 'provider label is treated as text');
+  check(panel.textContent.includes('独立安全围栏　2/4096（未知 1 / 已轮换 1） · 当前独立围栏文件损坏（已阻断刷新）')
+    && panel.textContent.includes('旧版共享围栏损坏（影响所有供应商）')
+    && panel.textContent.includes('当前独立围栏损坏（按供应商隔舱保护中）'),
+    'shared and independent fence damage are both visible in the summary');
+
   document.getElementById('result').textContent = 'PASS';
 })().catch(e => {
   document.getElementById('result').textContent = 'FAIL ' + (e && e.stack ? e.stack : e.message);

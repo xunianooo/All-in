@@ -326,6 +326,54 @@ public class QoderProtocolOfflineTest {
                 .put("tool_choice",new JSONObject().put("type","function").put("function",new JSONObject().put("name","read")));
         rejects(()->apply(noTools));
         check(!apply(request().put("tool_choice","none")).has("tools"),"none still suppresses the tool declarations");
+
+        // 0.2.90 mobile-gateway upgrades: COSY_VERSION + APP_CHAT + narrow CLI system prompt sanitization + Kimi callText
+        check("1.1.96-hotfix.8".equals(QoderAuth.COSY_VERSION), "COSY_VERSION updated to 1.1.96-hotfix.8");
+        JSONObject cliBody = QoderAuth.buildChatBody(
+                new QoderAuth.SignIn(),
+                new JSONArray()
+                        .put(new JSONObject().put("role", "system").put("content",
+                                "You are Claude Code, Anthropic's official CLI for Claude.\n"
+                                + "You are an AI agent powered by DeepSeek Harness.\n"
+                                + "You are Kimi Code, an interactive general AI agent.\n"
+                                + "You are ZCode, an interactive agent.\n"
+                                + "You are Codex, based on GPT-5.\n"
+                                + "You are Alice, a quiet librarian.\n"
+                                + "You are Kimi, a cheerful friend."))
+                        .put(new JSONObject().put("role", "user").put("content", "You are ZCode, an interactive agent.")),
+                null, 1024, "qmodel", new JSONObject().put("key", "qmodel"));
+        check(cliBody.optBoolean("stream", false)
+                && "FREE_INPUT".equals(cliBody.optString("chat_task"))
+                && cliBody.optBoolean("is_reply", false)
+                && !cliBody.optBoolean("is_retry", true)
+                && cliBody.optInt("source", 0) == 1
+                && "3".equals(cliBody.optString("version"))
+                && "".equals(cliBody.optString("aliyun_user_type", "x")),
+                "APP_CHAT top-level fields present in buildChatBody");
+        String sysOut = cliBody.getJSONArray("system").getJSONObject(0).getString("text");
+        check(sysOut.contains("You are a Claude agent, built on Anthropic's Claude Agent SDK."), "Claude Code line rewritten");
+        check(sysOut.contains("You are an AI agent, powered by DeepSeek Harness."), "DeepSeek Harness comma inserted");
+        check(sysOut.contains("You are a coding agent, an interactive general AI agent."), "Kimi Code opener neutralized");
+        check(sysOut.contains("You are ZCode. You are an interactive agent."), "ZCode opener split");
+        check(sysOut.contains("You are Codex. You are based on GPT-5."), "Codex opener split");
+        check(sysOut.contains("You are Alice, a quiet librarian."), "generic RP prompt must never be rewritten");
+        check(sysOut.contains("You are Kimi, a cheerful friend."), "character named Kimi must never be rewritten");
+        check("You are ZCode, an interactive agent.".equals(cliBody.getJSONArray("messages").getJSONObject(1).getJSONArray("content").getJSONObject(0).getString("text")),
+                "user message is never rewritten");
+
+        JSONObject kimiBase = base().put("model_config", new JSONObject().put("key", "kmodel_latest").put("display_name", "Kimi-K3"));
+        JSONObject callOnlyHistory = new JSONObject().put("messages", new JSONArray()
+                .put(new JSONObject().put("role", "user").put("content", "run"))
+                .put(new JSONObject().put("role", "assistant").put("content", "").put("tool_calls", new JSONArray()
+                        .put(new JSONObject().put("id", "c1").put("type", "function").put("function", new JSONObject().put("name", "read").put("arguments", "{}")))))
+                .put(new JSONObject().put("role", "tool").put("tool_call_id", "c1").put("content", "ok")));
+        JSONObject kimiOut = QoderProtocol.apply(kimiBase, callOnlyHistory, "sess-kimi", "account");
+        check(" ".equals(kimiOut.getJSONArray("messages").getJSONObject(2).getString("content")),
+                "Kimi call-only assistant turn gets single space");
+        JSONObject nonKimiOut = QoderProtocol.apply(base(), callOnlyHistory, "sess-nonkimi", "account");
+        check("".equals(nonKimiOut.getJSONArray("messages").getJSONObject(2).getString("content")),
+                "non-Kimi call-only assistant turn keeps empty string");
+
         System.out.println("QoderProtocolOfflineTest OK");
     }
 }

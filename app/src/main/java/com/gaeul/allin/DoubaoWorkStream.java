@@ -5,11 +5,20 @@ import com.gaeul.allin.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Converts Doubao Work patch-based SSE stream into OpenAI chat.completion.chunk SSE. */
 public final class DoubaoWorkStream extends InputStream {
     public interface UsageSink { void accept(JSONObject usage); }
     public interface CleanupHook { void onClose(String conversationId, boolean captchaTriggered); }
+    public interface CompletionHook {
+        void onClose(String conversationId, boolean completedCleanly, boolean captchaTriggered,
+                     String assistantContent, int toolCallsCount);
+    }
+
+    public interface TurnCompletionHook {
+        void onClose(String conversationId, boolean completed, boolean captchaTriggered, JSONObject assistant);
+    }
 
     private static final int FRAME_LIMIT = 1024 * 1024;
     private static final int TOTAL_LIMIT = 12 * 1024 * 1024;
@@ -36,6 +45,11 @@ public final class DoubaoWorkStream extends InputStream {
     private final RequestContext request;
     private final UsageSink usageSink;
     private final CleanupHook cleanupHook;
+    private final CompletionHook completionHook;
+    private final TurnCompletionHook turnCompletionHook;
+    private final String localConversationId;
+    private final String expectedConversationId;
+    private final int sentChars;
     private final String chunkId;
     private final long created;
     private final String modelName;
@@ -48,15 +62,20 @@ public final class DoubaoWorkStream extends InputStream {
     private int mode;
     private final StringBuilder pendingContent = new StringBuilder();
     private final StringBuilder totalOutput = new StringBuilder();
+    private final StringBuilder assistantContent = new StringBuilder();
+    private JSONArray finalToolCalls;
+    private JSONObject finalAssistant;
+    private volatile boolean drained;
     private JSONObject reportedUsage;
     private JSONObject finalUsage;
-    private String conversationId = "";
-    private boolean captchaTriggered;
+    private volatile String conversationId = "";
+    private volatile boolean captchaTriggered;
     private boolean sentRole;
     private boolean upstreamFinished;
     private boolean producedAny;
     private boolean done;
-    private boolean closed;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private int totalRead;
     private int held = -1;
     private int frameSize;
     private int skipped;
@@ -66,12 +85,36 @@ public final class DoubaoWorkStream extends InputStream {
 
     public DoubaoWorkStream(InputStream upstream, DoubaoWorkProtocol.Prepared prepared, String modelName,
                             RequestContext request, UsageSink usageSink, CleanupHook cleanupHook) {
+        this(upstream, prepared, modelName, request, usageSink, cleanupHook, null, null, -1, null, null);
+    }
+
+    public DoubaoWorkStream(InputStream upstream, DoubaoWorkProtocol.Prepared prepared, String modelName,
+                            RequestContext request, UsageSink usageSink, CompletionHook completionHook, int sentChars) {
+        this(upstream, prepared, modelName, request, usageSink, null, completionHook, null, sentChars, null, null);
+    }
+
+    public DoubaoWorkStream(InputStream upstream, DoubaoWorkProtocol.Prepared prepared, String modelName,
+                            RequestContext request, UsageSink usageSink, TurnCompletionHook hook, int sentChars,
+                            String localConversationId, String expectedConversationId) {
+        this(upstream, prepared, modelName, request, usageSink, null, null, hook, sentChars,
+                localConversationId, expectedConversationId);
+    }
+
+    private DoubaoWorkStream(InputStream upstream, DoubaoWorkProtocol.Prepared prepared, String modelName,
+                             RequestContext request, UsageSink usageSink, CleanupHook cleanupHook,
+                             CompletionHook completionHook, TurnCompletionHook turnCompletionHook, int sentChars,
+                             String localConversationId, String expectedConversationId) {
         if (upstream == null) throw new IllegalArgumentException("upstream");
         this.reader = new InputStreamReader(upstream, StandardCharsets.UTF_8);
         this.prepared = prepared;
         this.request = request;
         this.usageSink = usageSink;
         this.cleanupHook = cleanupHook;
+        this.completionHook = completionHook;
+        this.turnCompletionHook = turnCompletionHook;
+        this.localConversationId = localConversationId;
+        this.expectedConversationId = expectedConversationId;
+        this.sentChars = sentChars;
         this.chunkId = "chatcmpl-" + UUID.randomUUID().toString();
         this.created = System.currentTimeMillis() / 1000L;
         this.modelName = (modelName == null || modelName.isEmpty()) ? prepared.model : modelName;
@@ -79,12 +122,17 @@ public final class DoubaoWorkStream extends InputStream {
     }
 
     private void check() throws IOException {
+        if (closed.get()) throw new IOException("流已关闭");
         if (request != null) request.check();
     }
 
     private int nextChar() throws IOException {
         if (held >= 0) { int c = held; held = -1; return c; }
-        return reader.read();
+        int c = reader.read();
+        if (c >= 0 && ++totalRead > TOTAL_LIMIT) {
+            throw new DoubaoWorkAuth.Failure(502, "invalid_stream", "豆包上游流超过大小限制");
+        }
+        return c;
     }
 
     private String readLine() throws IOException {
@@ -145,14 +193,7 @@ public final class DoubaoWorkStream extends InputStream {
                 throw f;
             }
             JSONObject obj = safeJson(rawData);
-            if ("SSE_ACK".equals(eventName)) {
-                JSONObject meta = obj.optJSONObject("ack_client_meta");
-                if (meta != null) {
-                    String cid = meta.optString("conversation_id", "").trim();
-                    if (cid.matches("[1-9][0-9]*")) conversationId = cid;
-                }
-                continue;
-            }
+
             JSONObject errDetails = obj.optJSONObject("error_details");
             if ("STREAM_ERROR".equals(eventName)
                     || obj.optLong("error_code", 0) != 0
@@ -160,6 +201,23 @@ public final class DoubaoWorkStream extends InputStream {
                 DoubaoWorkAuth.Failure f = DoubaoWorkAuth.mapUpstreamError(obj, 502);
                 if (f.captchaRequired) captchaTriggered = true;
                 throw f;
+            }
+            if ("SSE_ACK".equals(eventName)) {
+                JSONObject meta = obj.optJSONObject("ack_client_meta");
+                String cid = meta == null ? "" : meta.optString("conversation_id", "").trim();
+                if (localConversationId != null && (meta == null
+                        || !localConversationId.equals(meta.optString("local_conversation_id"))
+                        || !cid.matches("[1-9][0-9]{0,39}")
+                        || (expectedConversationId != null && !expectedConversationId.equals(cid)))) {
+                    throw new DoubaoWorkAuth.Failure(502, "conversation_ownership_error", "豆包会话确认与请求不匹配");
+                }
+                if (cid.matches("[1-9][0-9]{0,39}")) {
+                    if (!conversationId.isEmpty() && !conversationId.equals(cid)) {
+                        throw new DoubaoWorkAuth.Failure(502, "invalid_stream", "豆包会话确认发生变化");
+                    }
+                    conversationId = cid;
+                }
+                continue;
             }
             if ("SSE_REPLY_END".equals(eventName) && obj.optInt("end_type", 0) == 3) {
                 upstreamFinished = true;
@@ -322,10 +380,12 @@ public final class DoubaoWorkStream extends InputStream {
     }
 
     private void emitDone(ByteArrayOutputStream out, String finishReason) throws IOException {
-        finalUsage = DoubaoWorkProtocol.buildUsage(prepared, totalOutput.toString(), reportedUsage);
+        finalUsage = DoubaoWorkProtocol.buildUsage(prepared, totalOutput.toString(), reportedUsage, sentChars);
         if (usageSink != null) usageSink.accept(finalUsage);
         emitChunk(out, new JSONObject(), finishReason, finalUsage);
         out.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+        finalAssistant = new JSONObject().put("role", "assistant").put("content", assistantContent.toString());
+        if (finalToolCalls != null) finalAssistant.put("tool_calls", finalToolCalls);
         done = true;
     }
 
@@ -352,6 +412,7 @@ public final class DoubaoWorkStream extends InputStream {
                             ? MODE_BUFFER_TOOL : MODE_STREAM_TEXT;
                     if (mode == MODE_STREAM_TEXT) {
                         totalOutput.append(head);
+                        assistantContent.append(head);
                         JSONObject d = new JSONObject().put("content", head);
                         if (!sentRole) { d.put("role", "assistant"); sentRole = true; }
                         emitChunk(out, d, null, null);
@@ -372,6 +433,7 @@ public final class DoubaoWorkStream extends InputStream {
                             d.put("reasoning_content", p.reasoning);
                         } else if (p.content != null) {
                             totalOutput.append(p.content);
+                            assistantContent.append(p.content);
                             d.put("content", p.content);
                         }
                         emitChunk(out, d, null, null);
@@ -401,11 +463,15 @@ public final class DoubaoWorkStream extends InputStream {
                         if (!sentRole) { delta.put("role", "assistant"); sentRole = true; }
                         if (!message.isNull("content")) {
                             String c = message.optString("content", "");
-                            if (!c.isEmpty()) delta.put("content", c);
+                            if (!c.isEmpty()) {
+                                delta.put("content", c);
+                                assistantContent.append(c);
+                            }
                         }
                         JSONArray calls = message.optJSONArray("tool_calls");
                         boolean hasTools = calls != null && calls.length() > 0;
                         if (hasTools) {
+                            finalToolCalls = calls;
                             JSONArray indexed = new JSONArray();
                             for (int i = 0; i < calls.length(); i++) {
                                 JSONObject c = new JSONObject(calls.getJSONObject(i).toString());
@@ -427,7 +493,7 @@ public final class DoubaoWorkStream extends InputStream {
     }
 
     public void prime() throws IOException {
-        if (closed) throw new IOException("流已关闭");
+        if (closed.get()) throw new IOException("流已关闭");
         fill();
     }
 
@@ -445,22 +511,33 @@ public final class DoubaoWorkStream extends InputStream {
         if (b == null) throw new NullPointerException();
         if (off < 0 || len < 0 || off > b.length - len) throw new IndexOutOfBoundsException();
         if (len == 0) return 0;
-        if (closed) throw new IOException("流已关闭");
+        if (closed.get()) throw new IOException("流已关闭");
         fill();
         if (offset == pending.length) return -1;
         int n = Math.min(len, pending.length - offset);
         System.arraycopy(pending, offset, b, off, n);
         offset += n;
+        if (done && offset == pending.length) drained = true;
         return n;
     }
 
     @Override public void close() throws IOException {
-        if (closed) return;
-        closed = true;
+        if (!closed.compareAndSet(false, true)) return;
         try {
             reader.close();
         } finally {
-            if (cleanupHook != null) {
+            boolean complete = drained && !captchaTriggered;
+            JSONObject assistant = complete ? finalAssistant : null;
+            if (turnCompletionHook != null) {
+                try { turnCompletionHook.onClose(conversationId, complete, captchaTriggered, assistant); }
+                catch (Throwable ignored) {}
+            } else if (completionHook != null) {
+                try {
+                    JSONArray calls = assistant == null ? null : assistant.optJSONArray("tool_calls");
+                    completionHook.onClose(conversationId, complete, captchaTriggered,
+                            assistant == null ? "" : assistant.optString("content", ""), calls == null ? 0 : calls.length());
+                } catch (Throwable ignored) {}
+            } else if (cleanupHook != null) {
                 try { cleanupHook.onClose(conversationId, captchaTriggered); } catch (Throwable ignored) {}
             }
         }

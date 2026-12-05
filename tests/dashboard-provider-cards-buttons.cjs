@@ -516,7 +516,11 @@ const driverScript = `<pre id="test-result" hidden>WAIT</pre>
       closeAccountModal();
       await sleep(20);
     }
-    check(clickedButtonCount === 84, 'expected 84 static card buttons across 15 cards, checked ' + clickedButtonCount);
+    check(clickedButtonCount === 85, 'expected 85 static card buttons across 15 cards, checked ' + clickedButtonCount);
+    const zcodeCard = document.querySelector('.card[data-provider-id="zcode"]');
+    const zcodeOnclicks = Array.from(zcodeCard.querySelectorAll('button')).map((b) => b.getAttribute('onclick') || '');
+    check(zcodeOnclicks.includes("zcodeLogin('zai_cn')") && zcodeOnclicks.includes("zcodeLogin('bigmodel')")
+      && zcodeOnclicks.includes("zcodeLogin('zai')"), 'zcode card must expose zai_cn, bigmodel, and zai login buttons');
 
     // 4. Strictly test per-account enable/disable glass-switch in inline card pool + modal + 409 rollback + ⋯ menu
     // 4a. Inline toggle disable on catpaw acc-1 via real user click()

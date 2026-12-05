@@ -14,6 +14,7 @@ import java.security.SecureRandom;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 
 /**
  * ZCode（智谱 GLM Coding Plan / Z.ai / BigModel）登录与换 Key。
@@ -44,20 +45,25 @@ public class ZCodeAuth {
     public static final String ZAI_BASE = "https://api.z.ai/api/coding/paas/v4";
     public static final String BIGMODEL_BASE = "https://open.bigmodel.cn/api/coding/paas/v4";
     /**
-     * 向 ZCode 自称的客户端版本：登录换 Key、取余额、领取、能力同步都带上它，ZCode 也按它放行。
+     * 向 ZCode 自称的客户端版本：登录换 Key/PAT、取余额、领取、能力同步都带上它，ZCode 也按它放行。
      *
-     * 上游 packages/zcode 的 APP_VERSION 是 3.17.2，并在注释里记了实测：marketing feed
-     * 对更老的版本返回空（#678）；Start Plan 余额 "judges capability by the real
-     * app_version"；/billing/claim 在 3.16.3 的 header 下让六个账号全返 1004
-     * (not eligible)，同一晚换成 3.17.2 的 header 后其中四个 code 0 领取成功。
-     * 所以这个号跟着上游走，不自行挑版本。
+     * 上游 packages/zcode 0.1.74+（plugins#1639）已升级至 4.0.0：过旧版本在 Start Plan 通道会
+     * 收到空 200 {"code":0,"msg":""}；且 BigModel 自 12-03 起关闭 /api_keys/copy（403），
+     * ZCode 4.0 改用 POST /api_keys/{id}/access_tokens 短期 PAT，携带 clientVersion = 4.0.0。
      */
-    public static final String APP_VERSION = "3.17.2";
+    public static final String APP_VERSION = "4.0.0";
     public static final String UA = "ZCode/" + APP_VERSION;
+    /** 建 Key 时的 usageScene：1 = GLM Coding Plan（对齐 ZCode 4.0 CODING_PLAN_SCENE） */
+    public static final int CODING_PLAN_SCENE = 1;
+    /** PAT 到期前提前 2 分钟续换（对齐上游 projectToken: exp - 120_000） */
+    static final long PAT_RENEW_LEAD_MS = 120_000L;
+    /** 续换遇网络抖动时，旧未过期 PAT 的短退避间隔 */
+    static final long PAT_RETRY_BACKOFF_MS = 5_000L;
 
     /** 一个进行中的登录流程 */
     public static class Flow {
-        public String site;        // zai / bigmodel
+        public String site;        // zai / bigmodel（套餐与业务 API 站点）
+        public String login;       // zai / zai_cn / bigmodel（OAuth 登录入口）
         public String flowId;
         public String device;      // X-Device-Mid
         public String pollAuth;    // "Bearer <64 hex>"
@@ -68,16 +74,101 @@ public class ZCodeAuth {
 
     /** signedIn 的产物 */
     public static class SignIn {
-        public String key;      // <id>.<secret>，可为空（无编码套餐时）
-        public String base;     // anthropic base
-        public String plan;     // 套餐名，可空
-        public String jwt;      // ZCode session token（只有它能花 gift / Start Plan 额度）
-        public String device;   // X-Device-Mid，gift 请求必须与签到登录一致
-        public String error;    // 失败原因
+        public String key;        // <id>.<secret>（传统模式）；PAT 模式下为空
+        public String base;       // OpenAI / Coding Plan 端点
+        public String plan;       // 套餐名，可空
+        public String jwt;        // ZCode session token（只有它能花 gift / Start Plan 额度）
+        public String device;     // X-Device-Mid，gift 请求必须与签到登录一致
+        public String uid;        // ZCode user_id / id（用于精准去重）
+        public boolean pat;       // BigModel 等关闭 copy secret (403) 时走 ZCode 4.0 短期 PAT
+        public String patOrigin;  // 如 https://bigmodel.cn
+        public String patOrg;     // organizationId
+        public String patProject; // projectId
+        public String patApiKeyId;// zcode-api-key 的 apiKey id
+        public String bizToken;   // 裸业务登录令牌（不带 Bearer），用于按需换取短期 PAT
+        public String initialPat; // 登录验证阶段换出的首张短期 PAT（仅用于内存预热，不落盘）
+        public String error;      // 失败原因
     }
 
-    // 进行中的流程缓存：flowId -> Flow
+    /** 密钥副本接口返回 403（BigModel 「请求地址不允许访问」），改走 ZCode 4.0 短期 PAT。 */
+    public static final class CopyRefusedException extends Exception {
+        public final String apiKeyId;
+        public CopyRefusedException(String apiKeyId, String message) {
+            super(message);
+            this.apiKeyId = apiKeyId == null ? "" : apiKeyId;
+        }
+    }
+
+    /** 一张内存态短期 Project Access Token（PAT）。 */
+    public static final class ProjectToken {
+        public final String key;
+        public final long expiresAtMs;
+        public final long renewAtMs;
+        public ProjectToken(String key, long expiresAtMs, long renewAtMs) {
+            this.key = key;
+            this.expiresAtMs = expiresAtMs;
+            this.renewAtMs = renewAtMs;
+        }
+    }
+
+    interface PatTransport {
+        JSONObject post(String url, String auth, JSONObject body) throws Exception;
+    }
+
+    private static final PatTransport DEFAULT_PAT_TRANSPORT = (url, auth, body) ->
+            call("POST", url, auth, body, null, 20000);
+    private static volatile PatTransport patTransportForTests;
+    static void setPatTransportForTests(PatTransport transport) { patTransportForTests = transport; }
+    private static final Map<String, ProjectToken> PAT_CACHE = new LinkedHashMap<String, ProjectToken>();
+    private static final Object PAT_LOCK = new Object();
+    private static final Object[] PAT_RENEW_LOCKS = new Object[64];
+    static {
+        for (int i = 0; i < PAT_RENEW_LOCKS.length; i++) PAT_RENEW_LOCKS[i] = new Object();
+    }
+
+    private static void cacheProjectToken(String cacheKey, ProjectToken token, long nowMs) {
+        synchronized (PAT_LOCK) {
+            PAT_CACHE.values().removeIf(cached -> cached.expiresAtMs <= nowMs);
+            if (PAT_CACHE.size() >= 64 && !PAT_CACHE.containsKey(cacheKey)) {
+                PAT_CACHE.remove(PAT_CACHE.keySet().iterator().next());
+            }
+            PAT_CACHE.put(cacheKey, token);
+        }
+    }
+
+    interface PollTransport {
+        JSONObject poll(Flow flow) throws Exception;
+    }
+
+    interface SignInResolver {
+        SignIn resolve(String site, String token, String jwt, String device) throws Exception;
+    }
+
+    private static final PollTransport DEFAULT_POLL_TRANSPORT = flow ->
+            call("GET", ZCODE + "/api/v1/oauth/cli/poll/" + URLEncoder.encode(flow.flowId, "UTF-8"),
+                    flow.pollAuth, null, flow.device, 20000);
+
+    // 进行中的流程缓存：flowId -> Flow（有界且线程安全，防止遗弃登录泄漏）
     private static final Map<String, Flow> FLOWS = new LinkedHashMap<String, Flow>();
+    private static final int MAX_ACTIVE_FLOWS = 32;
+
+    static void putFlowForTests(Flow flow) {
+        synchronized (FLOWS) {
+            FLOWS.put(flow.flowId, flow);
+        }
+    }
+
+    static boolean hasFlowForTests(String flowId) {
+        synchronized (FLOWS) {
+            return FLOWS.containsKey(flowId);
+        }
+    }
+
+    static void clearFlowsForTests() {
+        synchronized (FLOWS) {
+            FLOWS.clear();
+        }
+    }
 
     private static void log(String msg) {
         android.util.Log.i("MagpieZCode", msg);
@@ -97,8 +188,11 @@ public class ZCodeAuth {
         public final int businessCode;
         public final long retryAfterMs;
         public ServiceException(int status, int businessCode, long retryAfterMs) {
-            super(businessCode == 3002 || status == 429 ? "ZCode rate limited" :
+            this(status, businessCode, retryAfterMs, businessCode == 3002 || status == 429 ? "ZCode rate limited" :
                     "ZCode request failed (" + status + ")" + (businessCode != 0 ? " code " + businessCode : ""));
+        }
+        private ServiceException(int status, int businessCode, long retryAfterMs, String message) {
+            super(message);
             this.status = status;
             this.businessCode = businessCode;
             this.retryAfterMs = Math.max(0, Math.min(MAX_RETRY_AFTER_MS, retryAfterMs));
@@ -298,37 +392,6 @@ public class ZCodeAuth {
         return false;
     }
 
-    /** 设置 query 参数：存在同名则就地替换并丢弃多余的同名项，否则追加 */
-    private static String setQueryParam(String url, String name, String value) {
-        int q = url.indexOf('?');
-        String head = q < 0 ? url : url.substring(0, q);
-        String query = q < 0 ? "" : url.substring(q + 1);
-        StringBuilder sb = new StringBuilder();
-        boolean done = false;
-        if (!query.isEmpty()) {
-            for (String kv : query.split("&")) {
-                if (kv.isEmpty()) continue;
-                int eq = kv.indexOf('=');
-                String k = eq < 0 ? kv : kv.substring(0, eq);
-                if (name.equals(k)) {
-                    if (!done) {
-                        if (sb.length() > 0) sb.append('&');
-                        sb.append(k).append('=').append(value);
-                        done = true;
-                    }
-                } else {
-                    if (sb.length() > 0) sb.append('&');
-                    sb.append(kv);
-                }
-            }
-        }
-        if (!done) {
-            if (sb.length() > 0) sb.append('&');
-            sb.append(name).append('=').append(value);
-        }
-        return head + "?" + sb.toString();
-    }
-
     private static String first(String... ss) {
         for (String s : ss) {
             if (s != null && !s.trim().isEmpty()) return s.trim();
@@ -344,21 +407,113 @@ public class ZCodeAuth {
         return sb.toString();
     }
 
+    /** 归一化登录入口：支持 zai（国际 chat.z.ai）、zai_cn（国内 zchat.z.ai）、bigmodel（bigmodel.cn） */
+    static String normalizeLogin(String site) {
+        if ("bigmodel".equals(site)) return "bigmodel";
+        if ("zai_cn".equals(site)) return "zai_cn";
+        return "zai";
+    }
+
+    /** 各登录入口对应的套餐与业务 API 站点：zai_cn 与 bigmodel 均落到 BigModel 站点 */
+    static String siteForLogin(String login) {
+        String norm = normalizeLogin(login);
+        return ("bigmodel".equals(norm) || "zai_cn".equals(norm)) ? "bigmodel" : "zai";
+    }
+
+    /**
+     * 校验并返回 cli/init 下发的原始授权页 URL。
+     *
+     * 不再把 redirect / redirect_uri 强行改写成桌面端中转页 /app/oauth/login?redirect=zcode://...：
+     * Android WebView 在该中转页同步执行 fetch(/api/v1/oauth/cli/callback/...) + location.assign(zcode://...)
+     * 时，自定义协议顶层导航会中断异步 fetch 导致页面报错「授权失败」。
+     * 直接保留 cli/init 原始指向 /api/v1/oauth/cli/callback/{zai|zai_cn|bigmodel} 的服务端回调，
+     * 登录完成后由 WebView 直接 GET 回调页即可在服务端完成换码并让 cli/poll 立即返回 ready。
+     */
+    static String resolveAuthorizeUrl(String authorizeUrl) throws Exception {
+        String trimmed = authorizeUrl == null ? "" : authorizeUrl.trim();
+        if (trimmed.isEmpty()) throw new Exception("ZCode 没有返回登录页");
+        if (!trimmed.startsWith("https://")) throw new Exception("ZCode 返回的登录页地址不合法");
+        try {
+            java.net.URI parsed = new java.net.URI(trimmed);
+            if (!"https".equalsIgnoreCase(parsed.getScheme())
+                    || parsed.getHost() == null || parsed.getHost().trim().isEmpty()) {
+                throw new Exception("ZCode 返回的登录页地址不合法");
+            }
+        } catch (java.net.URISyntaxException e) {
+            throw new Exception("ZCode 返回的登录页地址不合法");
+        }
+        return trimmed;
+    }
+
+    /** 判断 cli/poll 异常是否为不可恢复的终态错误（如 HTTP 4xx 除 408/429，或 HTTP 200 下的 3004 invalid_flow） */
+    static boolean isFatalPollError(Throwable e) {
+        if (e == null) return false;
+        if (e instanceof ServiceException) {
+            ServiceException se = (ServiceException) e;
+            if (se.isRateLimited()) return false;
+            if (se.status >= 400 && se.status < 500 && se.status != 408) return true;
+            return se.businessCode == 3004
+                    || se.businessCode == 3001
+                    || se.businessCode == 3003
+                    || se.businessCode == 400
+                    || se.businessCode == 401
+                    || se.businessCode == 403
+                    || se.businessCode == 404;
+        }
+        String m = e.getMessage() == null ? "" : e.getMessage();
+        return m.contains("(4") && !m.contains("(408") && !m.contains("(429");
+    }
+
+    static String formatFatalPollError(Throwable e) {
+        if (e instanceof ServiceException && ((ServiceException) e).businessCode == 3004) {
+            return "登录流程已失效或授权回调未通过，请重新发起登录";
+        }
+        String m = e == null || e.getMessage() == null ? "流程失败" : e.getMessage();
+        return "ZCode 登录: " + m;
+    }
+
+    /** 判断 ZCode WebView 当前停留页面是否已进入服务端回调页，或被分流到了丢失 OAuth 参数的工作台首页 */
+    static String pageHint(String loginSite, String url) {
+        if (url == null || url.trim().isEmpty()) return "";
+        try {
+            java.net.URI u = new java.net.URI(url.trim());
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT);
+            String path = u.getPath() == null ? "" : u.getPath();
+            if ("zcode.z.ai".equals(host) && path.startsWith("/api/v1/oauth/cli/callback/")) {
+                return "授权回调已送达 ZCode，正在自动换取凭证并入池…";
+            }
+            boolean isAuthOrOAuthPath = path.startsWith("/auth") || path.startsWith("/api/oauth/");
+            if ("zchat.z.ai".equals(host) && !isAuthOrOAuthPath) {
+                if ("zai".equals(loginSite)) {
+                    return "检测到页面已被按地区跳转至 zchat.z.ai 工作台首页（OAuth 参数已丢失）。请返回改点「登录 Z.ai 国内」或「登录 BigModel」，或切海外代理后重试。";
+                }
+                return "检测到页面已停留在 Z.ai 国内站工作台首页（OAuth 参数已丢失），请点右上角「检查状态」重新发起登录。";
+            }
+            if ("chat.z.ai".equals(host) && !isAuthOrOAuthPath) {
+                return "检测到页面已进入 Z.ai 工作台首页（OAuth 参数已丢失）。国内网络请返回改点「登录 Z.ai 国内」或「登录 BigModel」，否则点右上角「检查状态」重新发起。";
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
     // ===================== 1. 开启登录流程 =====================
 
     /**
      * 开一个 ZCode 登录流程，返回可丢给 WebView 的授权页 URL。
-     * @param site "zai" 或 "bigmodel"
+     * @param site "zai"（国际站）、"zai_cn"（国内 zchat.z.ai）或 "bigmodel"
      */
     public static Flow start(String site) throws Exception {
-        String s = "bigmodel".equals(site) ? "bigmodel" : "zai";
+        String login = normalizeLogin(site);
+        String targetSite = siteForLogin(login);
         Flow f = new Flow();
-        f.site = s;
+        f.login = login;
+        f.site = targetSite;
         f.device = UUID.randomUUID().toString();
         f.pollAuth = "Bearer " + hex(32);
 
         JSONObject body = new JSONObject();
-        body.put("provider", s);
+        body.put("provider", login);
 
         JSONObject data;
         try {
@@ -372,24 +527,22 @@ public class ZCodeAuth {
         if (f.flowId.isEmpty() || authorizeUrl.isEmpty()) {
             throw new Exception("ZCode 没有返回登录页");
         }
-        if (!authorizeUrl.startsWith("https://")) throw new Exception("ZCode 返回的登录页地址不合法");
-
-        // 补上回跳地址（BigModel 的页面把它叫 redirect）
-        String back = ZCODE + "/app/oauth/login?redirect="
-                + URLEncoder.encode("zcode://oauth/callback", "UTF-8")
-                + "&app_version=" + APP_VERSION;
-        String param = "bigmodel".equals(s) ? "redirect" : "redirect_uri";
-        // 必须替换同名参数而不是追加：原 authorize_url 里已经带了 redirect_uri
-        // （指向 cli/callback/zai），追加会变成两个 redirect_uri，页面通常只认第一个
-        f.authorizeUrl = setQueryParam(authorizeUrl, param, URLEncoder.encode(back, "UTF-8"));
+        f.authorizeUrl = resolveAuthorizeUrl(authorizeUrl);
 
         int intervalSec = data.optInt("poll_interval_sec", 0);
         f.intervalMs = Math.max(intervalSec, 1) * 1000L;
+        long now = System.currentTimeMillis();
         long expiresAt = data.optLong("expires_at", 0);
-        f.deadline = expiresAt > 0 ? expiresAt * 1000L : System.currentTimeMillis() + 5 * 60 * 1000L;
+        f.deadline = expiresAt > 0 ? expiresAt * 1000L : now + 5 * 60 * 1000L;
 
-        FLOWS.put(f.flowId, f);
-        log("flow started: " + f.flowId + " site=" + s);
+        synchronized (FLOWS) {
+            FLOWS.values().removeIf(existing -> existing == null || existing.deadline <= now);
+            while (FLOWS.size() >= MAX_ACTIVE_FLOWS) {
+                FLOWS.remove(FLOWS.keySet().iterator().next());
+            }
+            FLOWS.put(f.flowId, f);
+        }
+        log("flow started: " + f.flowId + " login=" + login + " site=" + targetSite);
         return f;
     }
 
@@ -400,16 +553,42 @@ public class ZCodeAuth {
         public String error;
         public SignIn signIn;
         public String account;
-        public String access;   // 成功时的 access（key 或 jwt），供展示/兜底
+        public String uid;
+        public String access;   // 成功时的 access（key / initialPat / jwt），供展示/兜底
+    }
+
+    /** 对齐上游 who()（0.1.70+）：兼容 ZCode 3.18+ 的 displayName/username/id 并清洗 @phone.local。 */
+    static String formatAccountName(JSONObject user) {
+        if (user == null) return "";
+        String email = user.optString("email", "").trim();
+        if (email.toLowerCase(java.util.Locale.ROOT).endsWith("@phone.local")) {
+            email = email.substring(0, email.length() - "@phone.local".length()).trim();
+        }
+        return first(email, user.optString("name"), user.optString("user_id"),
+                user.optString("displayName"), user.optString("username"), user.optString("id"));
+    }
+
+    /** 对齐上游 uidOf()（0.1.70+）：提取稳定的 user_id / id 用于多号精准去重。 */
+    static String extractUserId(JSONObject user) {
+        if (user == null) return "";
+        return first(user.optString("user_id"), user.optString("id"));
     }
 
     public static PollResult poll(String flowId) throws Exception {
-        Flow f = FLOWS.get(flowId);
+        return poll(flowId, DEFAULT_POLL_TRANSPORT, ZCodeAuth::signedIn, System::currentTimeMillis);
+    }
+
+    static PollResult poll(String flowId, PollTransport transport, SignInResolver signInResolver,
+                           LongSupplier clock) throws Exception {
+        Flow f;
+        synchronized (FLOWS) {
+            f = FLOWS.get(flowId);
+        }
         if (f == null) throw new Exception("登录流程不存在或已结束，请重新发起");
 
         PollResult out = new PollResult();
-        if (System.currentTimeMillis() > f.deadline) {
-            FLOWS.remove(flowId);
+        if (clock.getAsLong() > f.deadline) {
+            synchronized (FLOWS) { FLOWS.remove(flowId); }
             out.status = "failed";
             out.error = "登录已超时，请重新发起";
             return out;
@@ -417,15 +596,15 @@ public class ZCodeAuth {
 
         JSONObject data;
         try {
-            data = call("GET", ZCODE + "/api/v1/oauth/cli/poll/"
-                    + URLEncoder.encode(f.flowId, "UTF-8"), f.pollAuth, null, f.device, 20000);
+            data = transport.poll(f);
+            if (data == null) data = new JSONObject();
         } catch (Exception e) {
-            // 4xx（除 408/429）说明流程废了，其余当网络抖动继续问
-            String m = e.getMessage() == null ? "" : e.getMessage();
-            if (m.contains("(4") && !m.contains("(408") && !m.contains("(429")) {
-                FLOWS.remove(flowId);
+            // 终态错误（HTTP 4xx 除 408/429，或 HTTP 200 下的 3004 invalid_flow 等）立即终止，
+            // 避免像 3004 一样卡死轮询直到 6 分钟超时；其余瞬时网络异常或 3002 限流继续问。
+            if (isFatalPollError(e)) {
+                synchronized (FLOWS) { FLOWS.remove(flowId); }
                 out.status = "failed";
-                out.error = "ZCode 登录: " + m;
+                out.error = formatFatalPollError(e);
                 return out;
             }
             out.status = "pending";
@@ -434,50 +613,67 @@ public class ZCodeAuth {
 
         String status = data.optString("status", "");
         JSONObject user = data.optJSONObject("user");
-        out.account = user == null ? "" : first(user.optString("email"), user.optString("name"), user.optString("id"));
+        out.account = formatAccountName(user);
+        out.uid = extractUserId(user);
 
         if (status.isEmpty() || "pending".equals(status)) {
             out.status = "pending";
             return out;
         }
         if ("failed".equals(status)) {
-            FLOWS.remove(flowId);
+            synchronized (FLOWS) { FLOWS.remove(flowId); }
             out.status = "failed";
             out.error = "登录被拒绝";
             return out;
         }
         if (!"ready".equals(status)) {
-            FLOWS.remove(flowId);
+            synchronized (FLOWS) { FLOWS.remove(flowId); }
             out.status = "failed";
             out.error = "未知状态: " + status;
             return out;
         }
 
-        // ready：取站点 token
+        // ready：按登录入口取站点 token（bigmodel 与 zai_cn 均取 data.bigmodel.access_token）
+        String login = (f.login == null || f.login.isEmpty()) ? normalizeLogin(f.site) : normalizeLogin(f.login);
+        String targetSite = siteForLogin(login);
         String token = "";
-        if ("bigmodel".equals(f.site)) {
-            JSONObject bm = data.optJSONObject("bigmodel");
-            if (bm != null) token = first(bm.optString("access_token"), bm.optString("accessToken"));
-        } else {
+        if ("zai".equals(login)) {
             JSONObject zai = data.optJSONObject("zai");
             if (zai != null) token = first(zai.optString("access_token"), zai.optString("accessToken"));
+        } else {
+            JSONObject bm = data.optJSONObject("bigmodel");
+            if (bm != null) token = first(bm.optString("access_token"), bm.optString("accessToken"));
         }
         String jwt = data.optString("token", "");
-        if (token.isEmpty()) {
-            FLOWS.remove(flowId);
+        if ("zai_cn".equals(login)) {
+            if (jwt.isEmpty() && token.isEmpty()) {
+                synchronized (FLOWS) { FLOWS.remove(flowId); }
+                out.status = "failed";
+                out.error = "Z.ai 国内站登录未返回会话令牌，请重新发起";
+                return out;
+            }
+            if (token.isEmpty()) {
+                synchronized (FLOWS) { FLOWS.remove(flowId); }
+                out.status = "failed";
+                out.error = "该 Z.ai 国内站账号未关联 BigModel 账号，无法获取 GLM Coding Plan 凭证；请用同一手机号在 bigmodel.cn 开通后再试，或直接点「登录 BigModel」";
+                return out;
+            }
+        } else if (token.isEmpty()) {
+            synchronized (FLOWS) { FLOWS.remove(flowId); }
             out.status = "failed";
             out.error = "ZCode 没有返回访问令牌";
             return out;
         }
 
         try {
-            SignIn si = signedIn(f.site, token, jwt, f.device);
+            SignIn si = signInResolver.resolve(targetSite, token, jwt, f.device);
+            si.uid = out.uid;
             out.signIn = si;
             out.status = "ready";
-            out.access = first(si.key, si.jwt);
-            FLOWS.remove(flowId);
+            out.access = first(si.key, si.initialPat, si.jwt);
+            synchronized (FLOWS) { FLOWS.remove(flowId); }
         } catch (Exception e) {
-            FLOWS.remove(flowId);
+            synchronized (FLOWS) { FLOWS.remove(flowId); }
             out.status = "failed";
             out.error = e.getMessage();
         }
@@ -987,7 +1183,194 @@ public class ZCodeAuth {
                 + "/projects/" + URLEncoder.encode(project, "UTF-8") + "/api_keys";
     }
 
-    /** 找到或创建项目里名为 zcode-api-key 的 Key，并读出 <id>.<secret> */
+    static String bareToken(String token) {
+        if (token == null) return "";
+        String s = token.trim();
+        if (s.regionMatches(true, 0, "Bearer ", 0, 7)) return s.substring(7).trim();
+        return s;
+    }
+
+    static boolean isAllowedPatOrigin(String origin) {
+        return BIGMODEL_API.equals(origin) || ZAI_API.equals(origin);
+    }
+
+    static boolean hasPatLocation(JSONObject account) {
+        if (account == null || !account.optBoolean("pat", false)) return false;
+        return isAllowedPatOrigin(first(account.optString("patOrigin")))
+                && !first(account.optString("patOrg")).isEmpty()
+                && !first(account.optString("patProject")).isEmpty()
+                && !first(account.optString("patApiKeyId")).isEmpty()
+                && !bareToken(account.optString("bizToken")).isEmpty();
+    }
+
+    private static String patCacheKey(String origin, String org, String project, String apiKeyId, String bizToken) {
+        return origin + "\0" + org + "\0" + project + "\0" + apiKeyId + "\0" + bareToken(bizToken);
+    }
+
+    /** 推理上游返回 401/403 或账号切换为静态 Key 时立即驱逐缓存中的短期 PAT，避免复用已失效令牌。 */
+    static void evictProjectToken(JSONObject account) {
+        evictProjectToken(account, null);
+    }
+
+    static void evictProjectToken(JSONObject account, String rejectedKey) {
+        if (!hasPatLocation(account)) return;
+        String cacheKey = patCacheKey(
+                first(account.optString("patOrigin")),
+                first(account.optString("patOrg")),
+                first(account.optString("patProject")),
+                first(account.optString("patApiKeyId")),
+                bareToken(account.optString("bizToken")));
+        synchronized (PAT_LOCK) {
+            ProjectToken cached = PAT_CACHE.get(cacheKey);
+            if (cached != null && (rejectedKey == null || rejectedKey.equals(cached.key))) {
+                PAT_CACHE.remove(cacheKey);
+            }
+        }
+    }
+
+    /** 重复登录刷新 PAT 定位或 bizToken 时，仅在旧缓存键变化时清理旧项，保留新登录已预热的 PAT。 */
+    static void evictProjectTokenIfChanged(JSONObject previous, String origin, String org,
+                                           String project, String apiKeyId, String bizToken) {
+        if (previous == null || !hasPatLocation(previous)) return;
+        String oldKey = patCacheKey(
+                first(previous.optString("patOrigin")),
+                first(previous.optString("patOrg")),
+                first(previous.optString("patProject")),
+                first(previous.optString("patApiKeyId")),
+                bareToken(previous.optString("bizToken")));
+        String newKey = patCacheKey(first(origin), first(org), first(project), first(apiKeyId), bareToken(bizToken));
+        if (!oldKey.equals(newKey)) {
+            synchronized (PAT_LOCK) {
+                PAT_CACHE.remove(oldKey);
+            }
+        }
+    }
+
+    static void clearPatCacheForTests() {
+        synchronized (PAT_LOCK) { PAT_CACHE.clear(); }
+    }
+
+    /**
+     * 向 ZCode 4.0 接口换取短期 Project Access Token（POST .../api_keys/{apiKeyId}/access_tokens）。
+     */
+    static ProjectToken fetchProjectToken(String origin, String org, String project,
+                                          String apiKeyId, String bizToken) throws Exception {
+        ProjectToken token = fetchProjectToken(origin, org, project, apiKeyId, bizToken,
+                System.currentTimeMillis(), DEFAULT_PAT_TRANSPORT);
+        if (token.expiresAtMs <= System.currentTimeMillis()) throw new ServiceException(200, 0, 0, "ZCode 项目访问令牌已过期");
+        return token;
+    }
+
+    static ProjectToken fetchProjectToken(String origin, String org, String project,
+                                          String apiKeyId, String bizToken,
+                                          long nowMs, PatTransport transport) throws Exception {
+        String bare = bareToken(bizToken);
+        String o = first(origin), g = first(org), p = first(project), k = first(apiKeyId);
+        if (bare.isEmpty() || !isAllowedPatOrigin(o) || g.isEmpty() || p.isEmpty() || k.isEmpty()) {
+            throw new IllegalArgumentException("ZCode PAT location invalid");
+        }
+        String url = keysUrl(o, g, p) + "/" + URLEncoder.encode(k, "UTF-8") + "/access_tokens";
+        JSONObject body = new JSONObject();
+        body.put("clientType", "zcode");
+        body.put("clientVersion", APP_VERSION);
+        JSONObject d = transport.post(url, "Bearer " + bare, body);
+        if (d != null && d.has("enable") && Boolean.FALSE.equals(d.opt("enable"))) {
+            throw new ServiceException(200, 0, 0, "ZCode 项目访问令牌已停用");
+        }
+        Object rawToken = d == null ? null : d.opt("accessToken");
+        String accessToken = rawToken instanceof String ? first((String) rawToken) : "";
+        long expAtMs = 0L;
+        if (d != null && d.has("expiresAt") && !d.isNull("expiresAt")) {
+            double value = d.optDouble("expiresAt", Double.NaN);
+            double millis = value < 1e12 ? value * 1000.0 : value;
+            if (millis > 0 && millis < (double) Long.MAX_VALUE) expAtMs = (long) millis;
+        }
+        long expInMs = 0L;
+        if (d != null && d.has("expiresIn") && !d.isNull("expiresIn")) {
+            double millis = d.optDouble("expiresIn", Double.NaN) * 1000.0;
+            if (millis >= 1 && millis < (double) (Long.MAX_VALUE - nowMs)) expInMs = nowMs + (long) millis;
+        }
+        long exp = 0L;
+        if (expAtMs > 0L && expInMs > 0L) exp = Math.min(expAtMs, expInMs);
+        else if (expAtMs > 0L) exp = expAtMs;
+        else if (expInMs > 0L) exp = expInMs;
+        if (accessToken.isEmpty() || exp <= nowMs) {
+            throw new ServiceException(200, 0, 0, "ZCode 没有返回有效的项目访问令牌");
+        }
+        long renewAt = Math.max(nowMs, exp - PAT_RENEW_LEAD_MS);
+        return new ProjectToken(accessToken, exp, renewAt);
+    }
+
+    /**
+     * 统一解析 ZCode 账号的可用 Bearer Key：
+     * - 静态 Key 账号直接返回 token；
+     * - PAT 账号从内存缓存读取，距到期 <= 2 分钟时自动续换；
+     * - 续换遇瞬时网络异常时若旧 PAT 尚未过期，继续复用并短退避 5 秒；
+     * - 遇 401/403 明确拒绝则清缓存并向上抛出以便提示重新登录。
+     */
+    public static String resolveAccountKey(JSONObject account) throws Exception {
+        PatTransport t = patTransportForTests;
+        return resolveAccountKey(account, System::currentTimeMillis, t != null ? t : DEFAULT_PAT_TRANSPORT);
+    }
+
+    static String resolveAccountKey(JSONObject account, long nowMs, PatTransport transport) throws Exception {
+        return resolveAccountKey(account, () -> nowMs, transport);
+    }
+
+    static String resolveAccountKey(JSONObject account, LongSupplier clock, PatTransport transport) throws Exception {
+        if (account == null) return "";
+        if (!hasPatLocation(account)) {
+            return first(account.optString("token"), account.optString("access"));
+        }
+        String origin = first(account.optString("patOrigin"));
+        String org = first(account.optString("patOrg"));
+        String project = first(account.optString("patProject"));
+        String apiKeyId = first(account.optString("patApiKeyId"));
+        String bizToken = bareToken(account.optString("bizToken"));
+        String cacheKey = patCacheKey(origin, org, project, apiKeyId, bizToken);
+        synchronized (PAT_LOCK) {
+            ProjectToken ready = PAT_CACHE.get(cacheKey);
+            if (ready != null && clock.getAsLong() < ready.renewAtMs) return ready.key;
+        }
+        Object renewLock = PAT_RENEW_LOCKS[cacheKey.hashCode() & (PAT_RENEW_LOCKS.length - 1)];
+        synchronized (renewLock) {
+            long nowMs = clock.getAsLong();
+            ProjectToken cached;
+            synchronized (PAT_LOCK) {
+                cached = PAT_CACHE.get(cacheKey);
+                if (cached != null && nowMs < cached.renewAtMs) return cached.key;
+            }
+            ProjectToken fresh;
+            try {
+                fresh = fetchProjectToken(origin, org, project, apiKeyId, bizToken, nowMs, transport);
+            } catch (Exception e) {
+                long finishedAt = clock.getAsLong();
+                synchronized (PAT_LOCK) {
+                    if (cached != null && PAT_CACHE.get(cacheKey) == cached) {
+                        int status = e instanceof ServiceException ? ((ServiceException)e).status : 0;
+                        if (status == 401 || status == 403 || status == 404 || status == 200
+                                || finishedAt >= cached.expiresAtMs) {
+                            PAT_CACHE.remove(cacheKey);
+                        } else if ((e instanceof java.io.IOException || status == 408 || status == 429 || status >= 500)
+                                && !Thread.currentThread().isInterrupted()) {
+                            long nextTry = Math.min(cached.expiresAtMs, finishedAt + PAT_RETRY_BACKOFF_MS);
+                            PAT_CACHE.put(cacheKey, new ProjectToken(cached.key, cached.expiresAtMs, nextTry));
+                            return cached.key;
+                        }
+                    }
+                }
+                throw e;
+            }
+            long finishedAt = clock.getAsLong();
+            if (fresh.expiresAtMs <= finishedAt) throw new java.io.IOException("ZCode 项目访问令牌已过期");
+            synchronized (PAT_LOCK) {
+                if (PAT_CACHE.get(cacheKey) == cached) cacheProjectToken(cacheKey, fresh, finishedAt);
+            }
+            return fresh.key;
+        }
+    }
+
+    /** 找到或创建项目里名为 zcode-api-key 的 Key，并读出 <id>.<secret>；403 拒读时抛 CopyRefusedException */
     private static String projectKey(String site, String keys, String auth, JSONObject headers, String wantName)
             throws Exception {
         String name = "bigmodel".equals(site) ? "BigModel" : "Z.ai";
@@ -1011,6 +1394,7 @@ public class ZCodeAuth {
         if (id.isEmpty()) {
             JSONObject body = new JSONObject();
             body.put("name", wantName);
+            body.put("usageScene", CODING_PLAN_SCENE);
             JSONObject created;
             try {
                 created = postForData(keys, auth, body);
@@ -1025,6 +1409,11 @@ public class ZCodeAuth {
             try {
                 copied = call("GET", keys + "/copy/" + URLEncoder.encode(id, "UTF-8"),
                         auth, null, null, 20000);
+            } catch (ServiceException se) {
+                if (se.status == 403) {
+                    throw new CopyRefusedException(id, name + " API key: " + se.getMessage());
+                }
+                throw new Exception(name + " API key: " + se.getMessage());
             } catch (Exception e) {
                 throw new Exception(name + " API key: " + e.getMessage());
             }
@@ -1132,12 +1521,37 @@ public class ZCodeAuth {
         out.jwt = jwt;
         out.device = device;
         out.base = base;
-        String key = projectKey(site, keysUrl(apiRoot, project[0], project[1]), auth, null, "zcode-api-key");
-        out.key = key;
+        String activeKey;
+        try {
+            String key = projectKey(site, keysUrl(apiRoot, project[0], project[1]), auth, null, "zcode-api-key");
+            out.key = key;
+            activeKey = key;
+        } catch (CopyRefusedException cre) {
+            // BigModel 等站点对 copy secret 返回 403：切换为 ZCode 4.0 短期 PAT，
+            // 持久化定位信息 + 业务登录令牌，并将首张短期 PAT 预热进内存缓存。
+            String bare = bareToken(auth);
+            ProjectToken pt;
+            try {
+                pt = fetchProjectToken(apiRoot, project[0], project[1], cre.apiKeyId, bare);
+            } catch (Exception patErr) {
+                throw new Exception(name + " 项目访问令牌: " + patErr.getMessage());
+            }
+            out.pat = true;
+            out.key = "";
+            out.patOrigin = apiRoot;
+            out.patOrg = project[0];
+            out.patProject = project[1];
+            out.patApiKeyId = cre.apiKeyId;
+            out.bizToken = bare;
+            out.initialPat = pt.key;
+            activeKey = pt.key;
+            String cacheKey = patCacheKey(apiRoot, project[0], project[1], cre.apiKeyId, bare);
+            cacheProjectToken(cacheKey, pt, System.currentTimeMillis());
+        }
 
         // 读套餐名（失败不影响登录）
         try {
-            JSONArray subs = fetchArray(apiRoot + "/api/biz/subscription/list", key);
+            JSONArray subs = fetchArray(apiRoot + "/api/biz/subscription/list", activeKey);
             if (subs != null) {
                 for (int i = 0; i < subs.length(); i++) {
                     JSONObject s = subs.optJSONObject(i);

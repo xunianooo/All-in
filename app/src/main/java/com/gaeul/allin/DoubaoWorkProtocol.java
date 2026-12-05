@@ -10,6 +10,8 @@ import java.util.regex.Pattern;
 public final class DoubaoWorkProtocol {
     public static final int MAX_CHARS = 262_144;
     public static final int SAFE_CHARS = 240_000;
+    /** 只发图片不配文字时的中性默认指令（对齐 magpie-doubao-work-auth 0.5.6）。 */
+    public static final String DEFAULT_IMAGE_PROMPT = "请看这张图片并说明内容。";
 
     private static final String TOOL_INSTRUCTION =
             "工具传输协议：需要调用外部工具时，只输出一个完整 JSON 对象，不加 Markdown、不加解释，格式为"
@@ -39,10 +41,20 @@ public final class DoubaoWorkProtocol {
         public final boolean structured;
         public final boolean jsonObject;
         public final List<String> images;
+        public final List<JSONObject> conversation;
+        public final List<JSONObject> instructions;
+        final String preamble;
+        final String suffix;
+        final JSONObject responseFormat;
+        final boolean hasImageHistory;
+        final String instructionsDigest;
+        final String toolsDigest;
 
         Prepared(String model, boolean stream, String reasoningEffort, String prompt, boolean promptTruncated,
                  JSONArray tools, boolean toolsEnabled, Object toolChoice, boolean parallel,
-                 boolean structured, boolean jsonObject, List<String> images) {
+                 boolean structured, boolean jsonObject, List<String> images,
+                 List<JSONObject> conversation, List<JSONObject> instructions,
+                 String preamble, String suffix, JSONObject responseFormat, boolean hasImageHistory) {
             this.model = model;
             this.stream = stream;
             this.reasoningEffort = reasoningEffort;
@@ -55,6 +67,21 @@ public final class DoubaoWorkProtocol {
             this.structured = structured;
             this.jsonObject = jsonObject;
             this.images = images;
+            this.conversation = conversation == null ? Collections.<JSONObject>emptyList() : Collections.unmodifiableList(conversation);
+            this.instructions = instructions == null ? Collections.<JSONObject>emptyList() : Collections.unmodifiableList(instructions);
+            this.preamble = preamble == null ? "" : preamble;
+            this.suffix = suffix == null ? "" : suffix;
+            this.responseFormat = responseFormat;
+            this.hasImageHistory = hasImageHistory;
+            this.instructionsDigest = digestList(this.instructions);
+            this.toolsDigest = toolsEnabled && tools != null ? DoubaoWorkContext.sha256Hex32(tools.toString()) : "";
+        }
+
+        private static String digestList(List<JSONObject> list) {
+            if (list == null || list.isEmpty()) return "";
+            JSONArray arr = new JSONArray();
+            for (JSONObject item : list) arr.put(item);
+            return DoubaoWorkContext.sha256Hex32(arr.toString());
         }
     }
 
@@ -82,6 +109,7 @@ public final class DoubaoWorkProtocol {
         }
 
         List<JSONObject> normalized = new ArrayList<>(rawMessages.length());
+        boolean hasImageHistory = false;
         List<List<String>> msgImages = new ArrayList<>(rawMessages.length());
         for (int i = 0; i < rawMessages.length(); i++) {
             JSONObject m = rawMessages.optJSONObject(i);
@@ -89,6 +117,7 @@ public final class DoubaoWorkProtocol {
             List<String> imgs = new ArrayList<>();
             normalized.add(normalizeMessage(m, imgs));
             msgImages.add(imgs);
+            hasImageHistory |= !imgs.isEmpty();
         }
 
         JSONArray tools = input.optJSONArray("tools");
@@ -199,7 +228,8 @@ public final class DoubaoWorkProtocol {
 
         return new Prepared(model, input.optBoolean("stream", false), effort, prompt,
                 !prompt.equals(original), toolsEnabled ? tools : null, toolsEnabled,
-                toolChoice, parallel, structured, jsonObject, lastUserImgs);
+                toolChoice, parallel, structured, jsonObject, lastUserImgs,
+                conversation, instructions, pre, suffix, structured ? format : null, hasImageHistory);
     }
 
     private static String jsonLiteral(Object v) {
@@ -343,7 +373,41 @@ public final class DoubaoWorkProtocol {
         return sb.toString();
     }
 
+    /** 复用服务端会话时只发送 deltaStartIndex 之后的新增消息（含并行 tool 结果），并保留必要指令/工具定义。 */
+    static String buildDelta(Prepared prepared, int deltaStartIndex) {
+        if (prepared == null || prepared.conversation.isEmpty()) return "";
+        int start = Math.max(0, Math.min(deltaStartIndex, prepared.conversation.size() - 1));
+        List<JSONObject> deltaMsgs = prepared.conversation.subList(start, prepared.conversation.size());
+        boolean needsPreamble = prepared.toolsEnabled || prepared.structured || !prepared.instructions.isEmpty();
+        if (!needsPreamble) {
+            return plainText(deltaMsgs);
+        }
+        JSONObject deltaPayload = new JSONObject();
+        JSONArray arr = new JSONArray();
+        for (JSONObject m : deltaMsgs) arr.put(m);
+        deltaPayload.put("messages", arr);
+        if (!prepared.instructions.isEmpty()) {
+            JSONArray instArr = new JSONArray();
+            for (JSONObject ins : prepared.instructions) instArr.put(ins);
+            deltaPayload.put("instructions", instArr);
+        }
+        if (prepared.toolsEnabled && prepared.tools != null) {
+            deltaPayload.put("tools", prepared.tools);
+            deltaPayload.put("tool_choice", prepared.toolChoice);
+            deltaPayload.put("parallel_tool_calls", prepared.parallel);
+        }
+        if (prepared.structured && prepared.responseFormat != null) {
+            deltaPayload.put("response_format", prepared.responseFormat);
+        }
+        return prepared.preamble + deltaPayload.toString() + prepared.suffix;
+    }
+
     public static JSONObject upstreamBody(String botId, Prepared prepared, DoubaoWorkModels.Selected selected, JSONArray attachments) {
+        return upstreamBody(botId, prepared, selected, attachments, null);
+    }
+
+    public static JSONObject upstreamBody(String botId, Prepared prepared, DoubaoWorkModels.Selected selected,
+                                          JSONArray attachments, DoubaoWorkContext.Reuse reuse) {
         long nowMs = System.currentTimeMillis();
         String bot = (botId == null || botId.trim().isEmpty()) ? DoubaoWorkAuth.FALLBACK_BOT : botId.trim();
         JSONArray blocks = new JSONArray();
@@ -359,13 +423,17 @@ public final class DoubaoWorkProtocol {
                     .put("extra_info", new JSONObject())
                     .put("append_fields", new JSONArray()));
         }
+        String text = reuse != null ? buildDelta(prepared, reuse.deltaStartIndex) : prepared.prompt;
+        if ((text == null || text.trim().isEmpty()) && prepared.images != null && !prepared.images.isEmpty()) {
+            text = DEFAULT_IMAGE_PROMPT;
+        }
         blocks.put(new JSONObject()
                 .put("block_type", 10000)
                 .put("block_id", UUID.randomUUID().toString())
                 .put("parent_id", "")
                 .put("content", new JSONObject()
                         .put("text_block", new JSONObject()
-                                .put("text", prepared.prompt)
+                                .put("text", text == null ? "" : text)
                                 .put("icon_url", "")
                                 .put("icon_url_dark", "")
                                 .put("summary", ""))
@@ -379,7 +447,7 @@ public final class DoubaoWorkProtocol {
         String providerId = extraParams.optString("provider_id", "");
 
         JSONObject option = new JSONObject()
-                .put("need_create_conversation", true)
+                .put("need_create_conversation", reuse == null)
                 .put("send_message_scene", "")
                 .put("create_time_ms", nowMs)
                 .put("unique_key", UUID.randomUUID().toString())
@@ -433,10 +501,10 @@ public final class DoubaoWorkProtocol {
         return new JSONObject()
                 .put("client_meta", new JSONObject()
                         .put("bot_id", bot)
-                        .put("conversation_id", "")
+                        .put("conversation_id", reuse != null ? reuse.conversationId : "")
                         .put("local_conversation_id", "local_" + UUID.randomUUID().toString().replace("-", ""))
                         .put("last_section_id", "")
-                        .put("last_message_index", 0)
+                        .put("last_message_index", reuse != null ? reuse.messageIndex : 0)
                         .put("local_permissions", new JSONArray()))
                 .put("messages", new JSONArray().put(new JSONObject()
                         .put("local_message_id", UUID.randomUUID().toString())
@@ -603,30 +671,17 @@ public final class DoubaoWorkProtocol {
                 }
             }
         }
-        if ("required".equals(prepared.toolChoice) && calls.length() == 0) {
-            throw new DoubaoWorkAuth.Failure(502, "invalid_tool_response", "豆包没有返回要求的工具调用");
-        }
-        if (prepared.toolChoice instanceof JSONObject) {
-            JSONObject fn = ((JSONObject) prepared.toolChoice).optJSONObject("function");
-            String requiredName = fn == null ? "" : fn.optString("name", "");
-            boolean found = false;
-            for (int i = 0; i < calls.length(); i++) {
-                JSONObject c = calls.optJSONObject(i);
-                if (c != null && requiredName.equals(c.optString("name", "").trim())) { found = true; break; }
-            }
-            if (!found) throw new DoubaoWorkAuth.Failure(502, "invalid_tool_response", "豆包没有返回指定的工具调用");
-        }
-        if (!prepared.parallel && calls.length() > 1) {
-            throw new DoubaoWorkAuth.Failure(502, "invalid_tool_response", "豆包返回了多个工具调用");
-        }
-
+        // 对齐 magpie-doubao-work-auth 0.5.4 (issue #27)：
+        // 工具调用靠 Prompt 模拟，多轮后模型偶发漏写或拼错工具名；丢弃坏调用保留好调用，
+        // 仅在 tool_choice=required 或指定工具名且过滤后无合法调用时才报错。
         JSONArray outCalls = new JSONArray();
         for (int i = 0; i < calls.length(); i++) {
             JSONObject c = calls.optJSONObject(i);
             if (c == null) continue;
-            String name = c.optString("name", "").trim();
-            if (!declared.contains(name)) {
-                throw new DoubaoWorkAuth.Failure(502, "invalid_tool_response", "豆包返回了未声明的工具 " + name);
+            Object rawName = c.opt("name");
+            String name = rawName instanceof String ? ((String) rawName).trim() : "";
+            if (name.isEmpty() || !declared.contains(name)) {
+                continue;
             }
             Object rawArgs = c.opt("arguments");
             String args;
@@ -637,6 +692,24 @@ public final class DoubaoWorkProtocol {
                     .put("id", "call_" + UUID.randomUUID().toString().replace("-", ""))
                     .put("type", "function")
                     .put("function", new JSONObject().put("name", name).put("arguments", args)));
+        }
+
+        if ("required".equals(prepared.toolChoice) && outCalls.length() == 0) {
+            throw new DoubaoWorkAuth.Failure(502, "invalid_tool_response", "豆包返回的工具调用缺少有效的工具名");
+        }
+        if (prepared.toolChoice instanceof JSONObject) {
+            JSONObject fn = ((JSONObject) prepared.toolChoice).optJSONObject("function");
+            String requiredName = fn == null ? "" : fn.optString("name", "");
+            boolean found = false;
+            for (int i = 0; i < outCalls.length(); i++) {
+                JSONObject c = outCalls.optJSONObject(i);
+                JSONObject cf = c == null ? null : c.optJSONObject("function");
+                if (cf != null && requiredName.equals(cf.optString("name", "").trim())) { found = true; break; }
+            }
+            if (!found) throw new DoubaoWorkAuth.Failure(502, "invalid_tool_response", "豆包没有返回指定的工具调用");
+        }
+        if (!prepared.parallel && outCalls.length() > 1) {
+            throw new DoubaoWorkAuth.Failure(502, "invalid_tool_response", "豆包返回了多个工具调用");
         }
 
         Object rawContent = reply.opt("content");
@@ -689,6 +762,10 @@ public final class DoubaoWorkProtocol {
     }
 
     public static JSONObject buildUsage(Prepared prepared, String output, JSONObject reported) {
+        return buildUsage(prepared, output, reported, -1);
+    }
+
+    public static JSONObject buildUsage(Prepared prepared, String output, JSONObject reported, int sentChars) {
         int completionTokens = estimateTokens(output);
         int promptTokens;
         if (reported != null && reported.has("system_prompt") && reported.has("messages")
@@ -705,7 +782,12 @@ public final class DoubaoWorkProtocol {
                 .put("completion_tokens", completionTokens)
                 .put("total_tokens", promptTokens + completionTokens);
         if (promptTokens > 0) {
-            usage.put("prompt_tokens_details", new JSONObject().put("cached_tokens", 0));
+            int cached = 0;
+            int totalChars = prepared == null || prepared.prompt == null ? 0 : prepared.prompt.length();
+            if (totalChars > 0 && sentChars >= 0 && sentChars < totalChars) {
+                cached = Math.min(promptTokens, (int) Math.round((promptTokens * (double) (totalChars - sentChars)) / totalChars));
+            }
+            usage.put("prompt_tokens_details", new JSONObject().put("cached_tokens", Math.max(0, cached)));
         }
         return usage;
     }

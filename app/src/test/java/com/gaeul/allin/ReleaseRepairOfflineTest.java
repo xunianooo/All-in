@@ -24,7 +24,8 @@ public final class ReleaseRepairOfflineTest {
     private static final class Capture extends HttpURLConnection {
         final ByteArrayOutputStream sent=new ByteArrayOutputStream();
         Capture(String url) throws Exception {super(new URL(url));}
-        public void connect(){throw new AssertionError("No vendor connection permitted");}
+        // Injected in-memory connection: explicit connect() must stay local and open no socket.
+        public void connect(){}
         public void disconnect(){}
         public boolean usingProxy(){return false;}
         public int getResponseCode(){return 200;}

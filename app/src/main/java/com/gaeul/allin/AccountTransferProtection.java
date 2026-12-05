@@ -9,6 +9,7 @@ import java.util.*;
 /** Carries only relevant spent/unknown credential digests, never a whole device's private fence file. */
 final class AccountTransferProtection {
     static final String FIELD="transferRefreshFences", FILE="refresh-uncertain.fence";
+    static final String PREFIX="refresh-uncertain.", SUFFIX=".fence";
     static final String[] MATERIAL={"access","token","refresh","jwt","idToken","deviceToken","deviceRefresh"};
     private AccountTransferProtection(){}
     static String digest(String provider,String value) {
@@ -38,11 +39,35 @@ final class AccountTransferProtection {
             if(line.trim().isEmpty())continue;String[] fields=line.trim().split(" ");String hash,tag;
             if(fields.length==1&&fields[0].matches("[0-9a-f]{64}")){hash=fields[0];tag="unknown";}
             else if(fields.length==2&&fields[1].matches("[0-9a-f]{64}")){hash=fields[1];tag="unknown";}
-            else if(fields.length==3&&fields[2].matches("[0-9a-f]{64}")&&Arrays.asList("unknown","spent").contains(fields[0])){hash=fields[2];tag=fields[0];}
+            else if(fields.length==3&&fields[2].matches("[0-9a-f]{64}")&&Arrays.asList("u","s","unknown","spent").contains(fields[0])){
+                hash=fields[2];tag=("s".equals(fields[0])||"spent".equals(fields[0]))?"spent":"unknown";
+            }
             else throw new IOException("credential protection unavailable");
-            if(!result.containsKey(hash))result.put(hash,tag);
+            if("spent".equals(tag)||!result.containsKey(hash))result.put(hash,tag);
         }
         return result;
+    }
+    /** Read legacy shared fence plus every per-provider compartment in dir; fail closed if any file is damaged. */
+    static Map<String,String> readAllFromDirectory(File dir)throws IOException {
+        LinkedHashMap<String,String> combined=new LinkedHashMap<>();
+        if(dir==null||!dir.exists())return combined;
+        if(!dir.isDirectory())throw new IOException("credential protection unavailable");
+        mergeRecords(combined,read(new File(dir,FILE)));
+        File[] entries=dir.listFiles();
+        if(entries==null)throw new IOException("credential protection unavailable");
+        Arrays.sort(entries,Comparator.comparing(File::getName));
+        for(File entry:entries) {
+            String name=entry.getName();
+            if(name.startsWith(PREFIX)&&name.endsWith(SUFFIX)&&name.length()>PREFIX.length()+SUFFIX.length()) {
+                mergeRecords(combined,read(entry));
+            }
+        }
+        return combined;
+    }
+    private static void mergeRecords(Map<String,String> target,Map<String,String> source) {
+        for(Map.Entry<String,String> e:source.entrySet()) {
+            if("spent".equals(e.getValue())||!target.containsKey(e.getKey()))target.put(e.getKey(),e.getValue());
+        }
     }
     static JSONObject decorate(JSONObject original,Map<String,String> nativeRecords) {
         JSONObject config=AccountTransferCodec.copy(original);JSONArray ps=config.optJSONArray("providers");

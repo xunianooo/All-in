@@ -178,6 +178,10 @@ public final class QoderPolicyOfflineTest {
         refusal(403, "{\"error\":{\"code\":120}}", 401, true, "auth", 0);
         refusal(502, "{\"error\":{\"code\":110}}", 502, false, "upstream", 0);
 
+        // HTTP 406 without a numeric Qoder code is a content safety request refusal (not upstream/account fault).
+        refusal(406, "Session blocked, Please clear context try again", 400, false, "request", 0);
+        refusal(406, "{\"message\":\"Session blocked\"}", 400, false, "request", 0);
+        refusal(406, "{\"code\":110,\"message\":\"quota\"}", 429, false, "quota", 0);
         // ---- the status Qoder answered, kept when no branch claimed it (:1664) -----------------
         refusal(400, "{\"code\":105}", 400, false, "upstream", 0);
         refusal(502, "{\"code\":105}", 502, false, "upstream", 0);

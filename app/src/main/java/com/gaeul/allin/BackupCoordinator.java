@@ -80,28 +80,57 @@ final class BackupCoordinator {
          * restore then aborts without stopping the gateway or touching the file. The default
          * keeps backends that cannot preserve a damaged configuration fail-closed.
          */
+        /** Capture matched account refresh-protection summary for v2 backup; null falls back to v1 in test fakes. */
+        default byte[] readProtectionForBackup(byte[] config) throws Exception { return null; }
+        /** Classify restore mode (same_device / cross_device / legacy_unprotected). */
+        default String classifyRestoreMode(byte[] protection) {
+            return protection == null ? BackupProtectionState.MODE_LEGACY_UNPROTECTED : BackupProtectionState.MODE_CROSS_DEVICE;
+        }
+        /** Restore with optional v2 protection payload merged monotonically before restart. */
+        default void restoreIfUnchanged(byte[] expectedSha256, byte[] replacement, byte[] protection, byte[] rollbackCiphertext) throws Exception {
+            if (protection != null) throw new UnsupportedOperationException("backend does not support v2 protection restore");
+            restoreIfUnchanged(expectedSha256, replacement, rollbackCiphertext);
+        }
         default String preserveDamagedConfig(byte[] expectedSha256, byte[] damaged) throws Exception { return null; }
     }
     static final class Preview implements AutoCloseable {
         final JSONObject summary;
         /** True when the durable configuration was not a readable configuration at preview time. */
         final boolean currentDamaged;
-        private byte[] replacement, expectedHash;
+        final int backupVersion;
+        final boolean protectionIncluded;
+        final int protectedEntries;
+        final String restoreMode;
+        private byte[] replacement, expectedHash, protection;
         /** Rescue copy that holds the preserved pre-restore bytes; empty unless restored. */
         String rescuedAs = "";
         Preview(JSONObject summary, byte[] replacement, byte[] expectedHash, boolean currentDamaged) {
+            this(summary, replacement, expectedHash, currentDamaged, EncryptedConfigBackup.VERSION_1, null, false, 0, BackupProtectionState.MODE_LEGACY_UNPROTECTED);
+        }
+        Preview(JSONObject summary, byte[] replacement, byte[] expectedHash, boolean currentDamaged,
+                int backupVersion, byte[] protection, boolean protectionIncluded, int protectedEntries, String restoreMode) {
             this.summary = summary; this.replacement = replacement; this.expectedHash = expectedHash;
             this.currentDamaged = currentDamaged;
+            this.backupVersion = backupVersion;
+            this.protection = protection;
+            this.protectionIncluded = protectionIncluded;
+            this.protectedEntries = protectedEntries;
+            this.restoreMode = restoreMode == null ? BackupProtectionState.MODE_LEGACY_UNPROTECTED : restoreMode;
         }
-        public void close() { EncryptedConfigBackup.clear(replacement); EncryptedConfigBackup.clear(expectedHash); replacement = expectedHash = null; }
+        public void close() {
+            EncryptedConfigBackup.clear(replacement); EncryptedConfigBackup.clear(expectedHash); EncryptedConfigBackup.clear(protection);
+            replacement = expectedHash = protection = null;
+        }
     }
     static Preview preview(Backend backend, byte[] ciphertext, char[] password) throws Exception {
-        byte[] restored = null, current = null;
+        EncryptedConfigBackup.Payload payload = null;
+        byte[] current = null;
+        boolean transferred = false;
         try {
-            restored = EncryptedConfigBackup.decrypt(ciphertext, password);
+            payload = EncryptedConfigBackup.decryptPayload(ciphertext, password);
             current = backend.readConfig();
             if (current == null) throw new IllegalStateException("configuration unavailable");
-            JSONObject incoming = EncryptedConfigBackup.validateConfig(restored);
+            JSONObject incoming = EncryptedConfigBackup.validateConfig(payload.config);
             // Unreadable durable bytes are a repairable state, not a reason to refuse the backup.
             JSONObject original = readable(current);
             JSONObject summary = new JSONObject();
@@ -115,15 +144,25 @@ final class BackupCoordinator {
             summary.put("providers", providers.length()); summary.put("accounts", accounts); summary.put("keys", keys);
             boolean damaged = original == null;
             summary.put("currentDamaged", damaged);
+            String restoreMode = backend.classifyRestoreMode(payload.protection);
+            summary.put("backupVersion", payload.version);
+            summary.put("protectionIncluded", payload.protectionIncluded);
+            summary.put("protectedEntries", payload.protectedEntries);
+            summary.put("restoreMode", restoreMode);
             // Damaged bytes can never be confirmed identical to the backup.
             summary.put("serverChanged", damaged
                     || !incoming.getJSONObject("server").toString().equals(original.getJSONObject("server").toString()));
-            Preview result = new Preview(summary, restored, digest(current), damaged);
-            restored = null; return result;
-        } finally { EncryptedConfigBackup.clear(restored); EncryptedConfigBackup.clear(current); EncryptedConfigBackup.clear(password); }
+            Preview result = new Preview(summary, payload.config, digest(current), damaged,
+                    payload.version, payload.protection, payload.protectionIncluded, payload.protectedEntries, restoreMode);
+            transferred = true;
+            return result;
+        } finally {
+            if (!transferred && payload != null) payload.close();
+            EncryptedConfigBackup.clear(current); EncryptedConfigBackup.clear(password);
+        }
     }
     static void apply(Backend backend, Preview preview, char[] rollbackPassword) throws Exception {
-        byte[] current = null, encryptedSnapshot = null;
+        byte[] current = null, currentProtection = null, encryptedSnapshot = null;
         try {
             if (preview == null || preview.replacement == null) throw new IllegalStateException("preview expired");
             current = backend.readConfig();
@@ -133,21 +172,29 @@ final class BackupCoordinator {
             finally { Arrays.fill(actual, (byte)0); }
             EncryptedConfigBackup.checkInterrupted();
             if (preview.currentDamaged) {
-                // The v1 envelope only wraps valid configurations, so a damaged pre-restore
-                // state cannot become a decryptable rollback snapshot. Preserve the exact bytes
+                // Damaged bytes cannot become a decryptable rollback snapshot. Preserve the exact bytes
                 // first and refuse before any stop/replace when that cannot be proven.
                 String rescued = backend.preserveDamagedConfig(preview.expectedHash, current);
                 if (rescued == null || rescued.isEmpty())
                     throw new IllegalStateException("damaged configuration cannot be preserved");
                 preview.rescuedAs = rescued;
                 EncryptedConfigBackup.checkInterrupted();
-                backend.restoreIfUnchanged(preview.expectedHash, preview.replacement, null);
+                backend.restoreIfUnchanged(preview.expectedHash, preview.replacement, preview.protection, null);
             } else {
-                encryptedSnapshot = EncryptedConfigBackup.encrypt(current, rollbackPassword);
+                try { currentProtection = backend.readProtectionForBackup(current); }
+                catch (InterruptedException interrupted) { throw interrupted; }
+                catch (Exception unreadableProtection) { currentProtection = null; }
+                encryptedSnapshot = currentProtection != null
+                        ? EncryptedConfigBackup.encryptV2(current, currentProtection, rollbackPassword)
+                        : EncryptedConfigBackup.encrypt(current, rollbackPassword);
                 EncryptedConfigBackup.checkInterrupted();
-                backend.restoreIfUnchanged(preview.expectedHash, preview.replacement, encryptedSnapshot);
+                backend.restoreIfUnchanged(preview.expectedHash, preview.replacement, preview.protection, encryptedSnapshot);
             }
-        } finally { EncryptedConfigBackup.clear(rollbackPassword); EncryptedConfigBackup.clear(current); EncryptedConfigBackup.clear(encryptedSnapshot); if (preview != null) preview.close(); }
+        } finally {
+            EncryptedConfigBackup.clear(rollbackPassword); EncryptedConfigBackup.clear(current);
+            EncryptedConfigBackup.clear(currentProtection); EncryptedConfigBackup.clear(encryptedSnapshot);
+            if (preview != null) preview.close();
+        }
     }
     /** null when the durable bytes are unreadable; that state is recoverable, not fatal. */
     private static JSONObject readable(byte[] current) throws Exception {

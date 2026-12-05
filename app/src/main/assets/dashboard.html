@@ -1509,9 +1509,14 @@
     .hq-gcount {font-size:11px; font-weight:560; color:var(--text-muted); flex:none; white-space:nowrap}
     .hq-gtotal {font-size:12.8px; font-weight:720; color:var(--text); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none}
     .hq-rows {display:flex; flex-direction:column; gap:4px; min-width:0}
-    .hq-row,.hq-single {display:flex; align-items:flex-start; justify-content:space-between; gap:10px; padding:5px 0; min-width:0}
+    .hq-row,.hq-single {display:flex; align-items:flex-start; justify-content:space-between; gap:6px 10px; padding:5px 0; min-width:0; flex-wrap:wrap}
     .hq-single {padding:6px 0; align-items:center}
-    .hq-single-main {display:flex; align-items:center; gap:10px; min-width:0; flex:1}
+    .hq-single.is-stacked {flex-direction:column; align-items:stretch; gap:7px; padding:7px 0 8px}
+    .hq-row.is-stacked {flex-direction:column; align-items:stretch; gap:6px; padding:6px 0 7px}
+    .hq-single-main {display:flex; align-items:center; gap:10px; min-width:0; flex:1 1 130px}
+    .hq-single.is-stacked .hq-single-main {flex:0 0 auto; width:100%}
+    .hq-row > .hq-acc {flex:1 1 110px}
+    .hq-row.is-stacked > .hq-acc {flex:0 0 auto; width:100%}
     .hq-icon.provider-logo {width:28px; height:28px; flex:0 0 28px; border-radius:50%; overflow:hidden; background:#fff; color:#273a58; font-size:12px; box-shadow:0 0 0 1px rgba(15,25,45,.08),0 1px 2px rgba(15,25,45,.05)}
     .hq-icon.provider-logo img {padding:3.5px; border-radius:50%; object-fit:contain}
     .hq-icon.provider-logo-small {width:22px; height:22px; flex-basis:22px; border-radius:50%; font-size:10.5px}
@@ -1522,11 +1527,30 @@
     .hq-single-left {min-width:0; display:flex; flex-direction:column; gap:2px}
     .hq-single-p {font-size:12.8px; font-weight:680; color:var(--text); overflow-wrap:anywhere}
     .hq-single-a {font-size:11.2px; color:var(--text-muted); line-height:1.45; overflow-wrap:anywhere; word-break:break-word}
-    .hq-val {font-size:13.2px; font-weight:700; color:var(--text); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none}
+    .hq-val {font-size:13.2px; font-weight:700; color:var(--text); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none; max-width:100%}
     .hq-unit {font-size:11px; font-weight:500; color:var(--text-muted); margin-left:2px}
     .hq-badge-err,.hq-badge-muted,.hq-badge-ok {
-      font-size:11px; font-weight:620; padding:3px 9px; border-radius:999px; white-space:nowrap; flex:none;
+      font-size:11px; font-weight:620; padding:3px 9px; border-radius:999px; white-space:nowrap; flex:0 1 auto; max-width:100%; box-sizing:border-box;
     }
+    .hq-single.is-stacked > .hq-badge-err,.hq-single.is-stacked > .hq-badge-muted,.hq-single.is-stacked > .hq-badge-ok,
+    .hq-row.is-stacked > .hq-badge-err,.hq-row.is-stacked > .hq-badge-muted,.hq-row.is-stacked > .hq-badge-ok {
+      white-space:normal; overflow-wrap:anywhere; word-break:break-word;
+      border-radius:11px; line-height:1.45; padding:4px 10px; align-self:flex-start;
+    }
+    .hq-single.is-stacked > .hq-badge-err,.hq-single.is-stacked > .hq-badge-muted,.hq-single.is-stacked > .hq-badge-ok,
+    .hq-single.is-stacked > .hq-chips {
+      margin-left:38px; max-width:calc(100% - 38px);
+    }
+    .hq-chips {display:flex; flex-wrap:wrap; gap:6px; min-width:0; max-width:100%; box-sizing:border-box}
+    .hq-chip {
+      display:inline-flex; flex-wrap:wrap; align-items:baseline; gap:2px 6px;
+      max-width:100%; box-sizing:border-box; padding:4px 9px; border-radius:10px;
+      background:#f5f5f7; color:var(--text-muted); font-size:11px; line-height:1.4;
+      overflow-wrap:anywhere; word-break:break-word;
+    }
+    .hq-chip-name {color:var(--text); font-weight:620; overflow-wrap:anywhere}
+    .hq-chip-val {color:var(--text-muted); font-weight:560; font-variant-numeric:tabular-nums; overflow-wrap:anywhere}
+    .hq-chip-err {background:rgba(220,38,38,.09); color:#dc2626; font-weight:620}
     .hq-badge-err {background:rgba(220,38,38,.09); color:#dc2626}
     .catpaw-relogin {border:1px solid currentColor; cursor:pointer; font-family:inherit}
     .catpaw-relogin:focus-visible {outline:2px solid currentColor; outline-offset:2px}
@@ -1535,6 +1559,16 @@
     html[data-theme="dark"] .hq-badge-err {background:rgba(248,113,113,.15); color:#f87171}
     html[data-theme="dark"] .hq-badge-muted {background:#2b2c31; color:#9fa3ad}
     html[data-theme="dark"] .hq-badge-ok {background:rgba(52,211,153,.15); color:#34d399}
+    html[data-theme="dark"] .hq-chip {background:#2b2c31; color:#9fa3ad}
+    html[data-theme="dark"] .hq-chip-name {color:var(--text)}
+    html[data-theme="dark"] .hq-chip-val {color:#9fa3ad}
+    html[data-theme="dark"] .hq-chip-err {background:rgba(248,113,113,.15); color:#f87171}
+    @media(max-width:340px) {
+      .hq-single.is-stacked > .hq-badge-err,.hq-single.is-stacked > .hq-badge-muted,.hq-single.is-stacked > .hq-badge-ok,
+      .hq-single.is-stacked > .hq-chips {
+        margin-left:0; max-width:100%;
+      }
+    }
     .hq-more-btn {
       margin-top:4px; padding:6px 13px; border-radius:999px; border:0; align-self:center;
       background:#f5f5f7; color:var(--primary); font-family:inherit; font-size:11.5px; font-weight:640; cursor:pointer;
@@ -1745,6 +1779,126 @@ html[data-theme="dark"] .app-update-icon{color:#60a5fa}
 @media(max-width:380px){.app-update-check{width:100%}.app-update-dialog{padding:22px}.app-update-backdrop{padding:18px}}
 @media(prefers-reduced-motion:reduce){.app-update-dialog{animation:none}}
 @keyframes update-rise{from{opacity:0;transform:translateY(9px) scale(.98)}to{opacity:1;transform:none}}
+/* CSV 导出底部动作面板：贴合 All In 简约丝滑动效（纯合成层位移与透明度，零全屏重模糊卡顿） */
+.usage-card-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;min-width:0}
+.usage-card-foot #usage-state{margin-top:0 !important;flex:1;min-width:0}
+.csv-export-backdrop{
+  position:fixed;inset:0;z-index:99997;
+  display:flex;align-items:flex-end;justify-content:center;
+  padding:16px 12px calc(14px + env(safe-area-inset-bottom,0px));
+  background:rgba(10,15,25,.40);
+  opacity:0;pointer-events:none;
+  transition:opacity .22s cubic-bezier(.22,1,.36,1);
+}
+.csv-export-backdrop[hidden]{display:none !important}
+.csv-export-backdrop.is-open{opacity:1;pointer-events:auto}
+.csv-export-sheet{
+  width:min(100%,440px);max-height:86vh;overflow-y:auto;overscroll-behavior:contain;
+  background:var(--card-bg,#ffffff);color:var(--text);
+  border:1px solid var(--card-border,rgba(15,23,42,.08));
+  border-radius:26px;padding:10px 18px 18px;
+  box-shadow:0 24px 64px rgba(10,15,25,.22),0 2px 10px rgba(10,15,25,.08);
+  transform:translate3d(0,26px,0) scale(.982);opacity:0;
+  transition:transform .32s cubic-bezier(.22,1,.36,1),opacity .22s ease;
+  will-change:transform,opacity;
+}
+html[data-theme="dark"] .csv-export-sheet{
+  background:#1c1d22;border-color:rgba(255,255,255,.09);
+  box-shadow:0 26px 70px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.05);
+}
+.csv-export-backdrop.is-open .csv-export-sheet{transform:translate3d(0,0,0) scale(1);opacity:1}
+@media(min-width:640px){.csv-export-backdrop{align-items:center;padding:20px}}
+.csv-sheet-handle{width:36px;height:4px;border-radius:999px;background:var(--line,rgba(15,23,42,.14));margin:0 auto 12px}
+.csv-sheet-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+.csv-sheet-title{font-size:16.5px;font-weight:720;letter-spacing:-.02em;color:var(--text);margin:0}
+.csv-sheet-sub{font-size:12px;color:var(--text-muted);line-height:1.5;margin:3px 0 0}
+.csv-sheet-close{
+  appearance:none;-webkit-appearance:none;border:0;width:30px;height:30px;border-radius:50%;flex:none;
+  background:var(--fill-2,#f3f4f6);color:var(--text-muted);font-size:14px;cursor:pointer;
+  display:grid;place-items:center;transition:transform .18s var(--glass-sweep,ease),background .16s ease;
+}
+.csv-sheet-close:active{transform:scale(.9)}
+html[data-theme="dark"] .csv-sheet-close{background:#2b2c32;color:#b4b8c2}
+.csv-sec{margin-bottom:13px}
+.csv-sec-label{font-size:11.5px;font-weight:650;color:var(--text-muted);margin:0 0 7px;display:flex;align-items:center;justify-content:space-between}
+.csv-seg{
+  position:relative;display:grid;grid-template-columns:repeat(var(--seg-n,3),minmax(0,1fr));
+  padding:3px;border-radius:14px;background:var(--fill-2,#f3f4f6);border:1px solid var(--line,rgba(15,23,42,.06));
+}
+html[data-theme="dark"] .csv-seg{background:#26272d;border-color:rgba(255,255,255,.07)}
+.csv-seg-pill{
+  position:absolute;top:3px;bottom:3px;left:3px;width:calc((100% - 6px) / var(--seg-n,3));
+  border-radius:11px;background:#ffffff;box-shadow:0 2px 8px rgba(15,23,42,.09),0 1px 2px rgba(15,23,42,.04);
+  transform:translate3d(calc(var(--seg-idx,0) * 100%),0,0);
+  transition:transform .28s var(--glass-sweep,cubic-bezier(.22,1.2,.36,1));
+  pointer-events:none;
+}
+html[data-theme="dark"] .csv-seg-pill{background:#34363f;box-shadow:0 2px 10px rgba(0,0,0,.35)}
+.csv-seg-btn{
+  position:relative;z-index:1;appearance:none;-webkit-appearance:none;border:0;background:transparent;
+  min-height:34px;padding:0 6px;border-radius:11px;font:inherit;font-size:12.2px;font-weight:600;
+  color:var(--text-muted);cursor:pointer;white-space:nowrap;
+  transition:color .18s ease,transform .15s ease;
+}
+.csv-seg-btn:active{transform:scale(.96)}
+.csv-seg-btn[aria-pressed="true"]{color:var(--primary,#2563eb);font-weight:680}
+html[data-theme="dark"] .csv-seg-btn[aria-pressed="true"]{color:#7cb3ff}
+.csv-collapse{
+  display:grid;grid-template-rows:0fr;opacity:0;margin-bottom:0;
+  transition:grid-template-rows .26s cubic-bezier(.22,1,.36,1),opacity .20s ease,margin-bottom .26s ease;
+}
+.csv-collapse.is-open{grid-template-rows:1fr;opacity:1;margin-bottom:13px}
+.csv-collapse-inner{overflow:hidden;min-height:0}
+.csv-range-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.csv-range-pill{
+  appearance:none;-webkit-appearance:none;min-height:36px;padding:0 8px;border-radius:12px;
+  border:1px solid var(--line,rgba(15,23,42,.08));background:var(--fill-2,#f5f6f8);
+  color:var(--text);font:inherit;font-size:12.2px;font-weight:580;cursor:pointer;
+  transition:transform .16s var(--glass-sweep,ease),background .18s ease,border-color .18s ease,color .18s ease;
+}
+.csv-range-pill:active{transform:scale(.95)}
+.csv-range-pill[aria-pressed="true"]{
+  background:var(--primary-weak,rgba(37,99,235,.10));border-color:rgba(37,99,235,.35);
+  color:var(--primary,#2563eb);font-weight:680;
+}
+html[data-theme="dark"] .csv-range-pill{background:#26272d;border-color:rgba(255,255,255,.08);color:#d8dce4}
+html[data-theme="dark"] .csv-range-pill[aria-pressed="true"]{background:rgba(96,165,250,.16);border-color:rgba(96,165,250,.45);color:#7cb3ff}
+.csv-field{
+  width:100%;box-sizing:border-box;min-height:38px;padding:7px 12px;border-radius:12px;
+  border:1px solid var(--line,rgba(15,23,42,.10));background:var(--fill-2,#f5f6f8);
+  color:var(--text);font:inherit;font-size:12.8px;outline:none;
+  transition:border-color .18s ease,box-shadow .18s ease;
+}
+.csv-field:focus{border-color:var(--primary,#2563eb);box-shadow:0 0 0 3px var(--primary-weak,rgba(37,99,235,.12))}
+select.csv-field{
+  appearance:none;-webkit-appearance:none;padding-right:34px;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5L6 8L9.5 4.5' stroke='%2364748b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 12px center;background-size:12px 12px;
+}
+html[data-theme="dark"] .csv-field{background-color:#26272d;border-color:rgba(255,255,255,.10);color:#eef0f4;color-scheme:dark}
+html[data-theme="dark"] select.csv-field{
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5L6 8L9.5 4.5' stroke='%239ca3af' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.csv-preview{
+  padding:10px 12px;border-radius:14px;background:var(--fill-2,#f5f6f8);
+  border:1px solid var(--line,rgba(15,23,42,.06));margin:2px 0 14px;
+}
+html[data-theme="dark"] .csv-preview{background:#25262c;border-color:rgba(255,255,255,.07)}
+.csv-preview-main{font-size:12.2px;font-weight:620;color:var(--text);line-height:1.45}
+.csv-preview-file{font-size:11px;color:var(--text-muted);font-family:var(--font-mono,monospace);margin-top:3px;overflow-wrap:anywhere}
+.csv-actions{display:flex;gap:10px}
+.csv-actions button{
+  appearance:none;-webkit-appearance:none;min-height:43px;border-radius:14px;font:inherit;font-size:13.2px;font-weight:660;
+  cursor:pointer;transition:transform .18s var(--glass-sweep,ease),opacity .18s ease,background .18s ease;
+}
+.csv-actions button:active:not(:disabled){transform:scale(.97)}
+.csv-actions button:disabled{opacity:.58;cursor:wait}
+.csv-btn-cancel{flex:0 0 92px;border:1px solid var(--line,rgba(15,23,42,.10));background:var(--fill-2,#f3f4f6);color:var(--text-muted)}
+html[data-theme="dark"] .csv-btn-cancel{background:#26272d;border-color:rgba(255,255,255,.09);color:#b4b8c2}
+.csv-btn-submit{flex:1;border:0;background:var(--primary,#2563eb);color:#ffffff;box-shadow:0 6px 18px rgba(37,99,235,.26)}
+@media(prefers-reduced-motion:reduce){
+  .csv-export-backdrop,.csv-export-sheet,.csv-seg-pill,.csv-collapse{transition:none !important}
+}
 </style>
 <style id="glass-ui-style">
 /* Liquid Glass presentation for the isolated experiment. */
@@ -2213,7 +2367,7 @@ html[data-theme="dark"] .liquid-glass #bottom-nav {
   contain:layout style;
   will-change:transform,width,height;
 }
-.nav-lens-fill,.nav-lens-rim,.nav-lens-clip,.nav-lens-gl {position:absolute;inset:0;border-radius:inherit;pointer-events:none}
+.nav-lens-fill,.nav-lens-rim,.nav-lens-clip {position:absolute;inset:0;border-radius:inherit;pointer-events:none}
 .nav-lens-fill,.nav-lens-rim {display:none}
 #bottom-nav[data-lens-ready] :is(.nav-lens-fill,.nav-lens-rim) {display:block}
 .nav-lens-fill {
@@ -2251,30 +2405,29 @@ html[data-theme="dark"] .nav-lens-rim {
   -webkit-mask:center / 21px 21px no-repeat;
   mask:center / 21px 21px no-repeat;
 }
-/* WebGL 真实液态玻璃着色器层（Scheme C 常驻轻水滴，静止与滑动同一颗物理玻璃） */
+/* WebGL 真实液态玻璃着色器层（固定大画布舞台模式，飞行全程零 Layout/零缓冲重建，且无嵌套 backdrop-filter） */
 .nav-lens-gl {
-  width:100%;height:100%;display:block;opacity:0;
+  position:absolute;left:-28px;top:-36px;
+  width:calc(100% + 56px);height:calc(100% + 72px);
+  display:block;opacity:0;pointer-events:none;z-index:4;
   transition:opacity .10s ease;
-  -webkit-backdrop-filter:blur(.8px) saturate(135%);
-  backdrop-filter:blur(.8px) saturate(135%);
+  will-change:transform;
 }
-/* 常驻态：WebGL 透镜位于按钮上方并靠物理玻璃中心遮蔽，拖离后原位按钮无需隐藏自然回显 */
+/* WebGL 生效时由固定画布全权绘制液态玻璃与柔和投影，彻底关闭 DOM .nav-pill 重排/投影重绘 */
 .liquid-glass #bottom-nav[data-lens-gl] .nav-pill {
-  z-index:3;
-  box-shadow:0 4px 12px rgba(0,0,0,.075),0 1px 3px rgba(0,0,0,.04);
-}
-html[data-theme="dark"] .liquid-glass #bottom-nav[data-lens-gl] .nav-pill {
-  box-shadow:0 6px 16px rgba(0,0,0,.38),0 1px 4px rgba(0,0,0,.22);
+  opacity:0;
+  box-shadow:none!important;
+  pointer-events:none;
 }
 #bottom-nav[data-lens-gl] .nav-lens-gl {opacity:1}
 #bottom-nav[data-lens-gl] :is(.nav-lens-fill,.nav-lens-clip,.nav-lens-rim) {opacity:0}
 
-/* 抬起/滑行态：纯水晶玻璃折射放大 + 柔和下投影 */
-.liquid-glass #bottom-nav[data-lens-lifted] .nav-pill {
+/* 抬起/滑行态：纯水晶玻璃折射放大 + 柔和下投影（仅回退态由 DOM 渲染阴影） */
+.liquid-glass #bottom-nav:not([data-lens-gl])[data-lens-lifted] .nav-pill {
   z-index:4;
   box-shadow:0 8px 18px rgba(0,0,0,.09),0 2px 5px rgba(0,0,0,.05);
 }
-html[data-theme="dark"] .liquid-glass #bottom-nav[data-lens-lifted] .nav-pill {
+html[data-theme="dark"] .liquid-glass #bottom-nav:not([data-lens-gl])[data-lens-lifted] .nav-pill {
   box-shadow:0 10px 24px rgba(0,0,0,.42),0 2px 6px rgba(0,0,0,.26);
 }
 .liquid-glass #bottom-nav[data-lens-lifted] .tab-btn {opacity:.78}
@@ -2300,6 +2453,7 @@ html[data-theme="dark"] #bottom-nav:not([data-lens-gl])[data-lens-lifted] .nav-l
   box-shadow:inset 0 1.5px 3px rgba(255,255,255,.32),inset 0 -1.5px 3px rgba(255,255,255,.16);
 }
 @media(prefers-reduced-transparency:reduce) {
+  .liquid-glass #bottom-nav[data-lens-ready] .nav-pill {opacity:1}
   .liquid-glass #bottom-nav[data-lens-ready]:not([data-lens-lifted]) .nav-pill {z-index:0}
   #bottom-nav[data-lens-ready] .nav-lens-fill {background:var(--glass-top)!important;opacity:1!important}
   #bottom-nav[data-lens-ready] .nav-lens-rim {opacity:1}
@@ -6698,8 +6852,11 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           </div>
           <div class="pv-dock">
             <div class="pv-primary-row is-equal">
-              <button type="button" class="btn pv-btn-cta" onclick="zcodeLogin('zai')">登录 Z.ai</button>
+              <button type="button" class="btn pv-btn-cta" onclick="zcodeLogin('zai_cn')">登录 Z.ai 国内</button>
               <button type="button" class="btn pv-btn-glass" onclick="zcodeLogin('bigmodel')">登录 BigModel</button>
+            </div>
+            <div class="pv-primary-row is-single">
+              <button type="button" class="btn pv-btn-glass" onclick="zcodeLogin('zai')">登录 Z.ai 国际 (chat.z.ai)</button>
             </div>
             <div class="pv-util-dock">
               <button type="button" class="btn pv-util-btn" data-account-file-action="import" onclick="promptImportAccount('zcode')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导入账号</span></button>
@@ -6728,7 +6885,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
               <span style="font-size: 0.72rem; color: var(--text-muted);">正在加载模型池…</span>
             </div>
           </div>
-          <div id="zcode-status" class="pv-card-note">支持 Z.ai 与 BigModel 登录，异常网络下自动切换可用线路。</div>
+          <div id="zcode-status" class="pv-card-note">支持 Z.ai 国内（zchat.z.ai）、BigModel 与 Z.ai 国际登录，异常网络下自动切换可用线路。</div>
           <details class="ui-more-details"><summary>调用与线路说明</summary><div class="ui-more-body">授权后自动读取账号默认项目凭证，按 OpenAI 兼容接口调用；国内部分网络若无法连接 <code>api.z.ai</code>，系统会自动探测并切至可用端点。</div></details>
         </div>
 
@@ -7212,7 +7369,10 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
               <div id="usage-hours"></div>
             </div>
 
-            <div id="usage-state" style="font-size:11.5px;color:var(--text-faint);margin-top:10px;"></div>
+            <div class="usage-card-foot">
+              <div id="usage-state" style="font-size:11.5px;color:var(--text-faint);"></div>
+              <button type="button" class="diag-head-pill" id="usage-export-csv-btn" onclick="openCsvExportModal('usage')">导出 CSV</button>
+            </div>
           </div>
 
           <!-- 分布与榜单（单卡原地切换：模型/供应商 · 会话 Top · 失败原因） -->
@@ -7553,7 +7713,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
                 <button type="button" class="diag-head-pill icon-only" id="diag-refresh-btn" onclick="loadRecentSessions()" aria-label="刷新诊断">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
                 </button>
-                <button type="button" class="diag-head-pill" onclick="exportUsageCsv()">导出 CSV</button>
+                <button type="button" class="diag-head-pill" id="ops-export-csv-btn" onclick="openCsvExportModal('ops')">导出 CSV</button>
               </div>
             </div>
             <div class="insight-subseg" id="insight-logs-seg" role="tablist" aria-label="明细视图切换" style="--sub-count:2;--sub-idx:0">
@@ -7582,6 +7742,11 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
                   </div>
                 </div>
               </div>
+              <details id="provider-diagnostics" class="diag-extra-details" ontoggle="if (this.open) loadProviderDiagnostics()">
+                <summary>供应商运行状态（本机） ▾</summary>
+                <p id="provider-diagnostics-status" role="status"></p>
+                <ul id="provider-diagnostics-list"></ul>
+              </details>
               <div id="recent-sessions-status" style="font-size:12px;color:var(--text-muted);margin-bottom:6px;"></div>
               <div id="recent-sessions"></div>
             </div>
@@ -10202,7 +10367,88 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         return state && state.extra ? html.replace('<details class="diag-extra-details">', '<details class="diag-extra-details" open>') : html;
       }).join('');
     }
+    const providerDiagnosticOutcomes = new Map([
+      ['unobserved','未观测'], ['success','成功'], ['failed','失败'], ['committed','已持久化'],
+      ['memory_only','仅更新内存'], ['skipped','已跳过'], ['outcome_unknown','结果未知'], ['persist_failed','持久化失败'],
+      ['started','已开始'], ['completed','已完成'], ['deferred','已推迟'], ['no_candidate','无可用候选']
+    ]);
+    const providerDiagnosticFailures = new Map([
+      ['auth','认证失败'], ['restricted','访问受限'], ['rate','限流'], ['quota','额度不足'], ['no_candidate','无可用候选'],
+      ['network','网络错误'], ['timeout','超时'], ['dns','DNS 错误'], ['tls','TLS 错误'], ['refused','连接被拒绝'],
+      ['unread','额度不可读'], ['cooldown','冷却中'], ['not_found','资源不存在'], ['method_not_allowed','方法不支持'],
+      ['content_policy','策略拦截'], ['context_limit','上下文超限'], ['cancelled','客户端取消'], ['upstream_5xx','上游 5xx'],
+      ['schema','协议错误'], ['empty_reply','空回复'], ['business','上游业务错误'], ['local_rejection','本地拒绝'],
+      ['unknown_execution','执行状态未知'], ['other','未分类错误']
+    ]);
+    let providerDiagnosticsLoading = false;
+
+    function providerDiagnosticText(observation) {
+      const outcome = providerDiagnosticOutcomes.get(observation?.outcome) || '未观测';
+      const failure = providerDiagnosticFailures.get(observation?.failureKind);
+      const at = observation?.observedAt;
+      const time = Number.isFinite(at) && at > 0 ? new Date(at).toLocaleString('zh-CN') : '';
+      return [outcome, failure === outcome ? '' : failure, time].filter(Boolean).join(' · ');
+    }
+
+    async function loadProviderDiagnostics() {
+      const panel = document.getElementById('provider-diagnostics');
+      if (!panel?.open || providerDiagnosticsLoading) return;
+      const status = document.getElementById('provider-diagnostics-status');
+      const list = document.getElementById('provider-diagnostics-list');
+      providerDiagnosticsLoading = true;
+      try {
+        const response = await fetch(API_BASE + '/api/providers/diagnostics', {cache:'no-store'});
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (data.schemaVersion !== 1 || !Array.isArray(data.providers)) throw new Error();
+        const labels = [['request','请求'], ['quota','额度'], ['renewal','最近续期'], ['renewalCommit','最近持久化'], ['schedule','调度']];
+        const entries = document.createDocumentFragment();
+        for (const provider of data.providers) {
+          const entry = document.createElement('li');
+          const name = document.createElement('strong');
+          name.textContent = provider.provider + (provider.enabled ? '' : '（已停用）');
+          entry.append(name);
+          for (const [field, label] of labels) {
+            const line = document.createElement('div');
+            line.textContent = label + '　' + providerDiagnosticText(provider[field]);
+            entry.append(line);
+          }
+          const fence = provider.fence;
+          if (fence && (fence.entries > 0 || fence.damaged || fence.legacyDamaged || fence.full
+              || provider.provider === 'workbuddy' || provider.provider === 'workbuddy-ai')) {
+            const fenceLine = document.createElement('div');
+            const statusText = fence.damaged ? '当前独立围栏文件损坏（已阻断刷新）'
+              : fence.legacyDamaged ? '旧版共享围栏损坏（已阻断刷新）'
+              : fence.full ? '已满（不会淘汰旧记录）'
+              : fence.status === 'near_limit' ? '接近容量上限'
+              : '正常';
+            const breakdown = (fence.unknown || fence.spent)
+              ? '（未知 ' + (fence.unknown || 0) + ' / 已轮换 ' + (fence.spent || 0) + '）'
+              : '';
+            fenceLine.textContent = '独立安全围栏　' + (fence.entries || 0) + '/' + (fence.limit || 4096) + breakdown + ' · ' + statusText;
+            entry.append(fenceLine);
+          }
+          entries.append(entry);
+        }
+        list.replaceChildren(entries);
+        const routing = data.routing?.outcome === 'failed' ? ' · 未归属路由 ' + providerDiagnosticText(data.routing) : '';
+        const sharedFenceDamaged = !!data.refreshFence?.legacyDamaged;
+        const separateFenceDamaged = Array.isArray(data.refreshFence?.damagedProviders) && data.refreshFence.damagedProviders.length > 0;
+        const fenceWarn = sharedFenceDamaged && separateFenceDamaged
+          ? ' · 旧版共享围栏损坏（影响所有供应商） · 当前独立围栏损坏（按供应商隔舱保护中）'
+          : sharedFenceDamaged ? ' · 旧版共享围栏损坏（影响所有供应商）'
+          : separateFenceDamaged ? ' · 当前独立围栏损坏（按供应商隔舱保护中）' : '';
+        status.textContent = (data.providers.length ? '本次网关运行期间的观测' : '暂无供应商') + routing + fenceWarn;
+      } catch (_) {
+        list.replaceChildren();
+        status.textContent = '无法读取供应商状态，请在本机面板登录后刷新。';
+      } finally {
+        providerDiagnosticsLoading = false;
+      }
+    }
+
     async function loadRecentSessions() {
+      if (typeof loadProviderDiagnostics === 'function') void loadProviderDiagnostics();
       const revision = ++recentSessionsRevision;
       const status = document.getElementById('recent-sessions-status');
       const modeNow = typeof diagFilterMode === 'string' ? diagFilterMode : 'all';
@@ -10233,21 +10479,24 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           const seen = diagKnownProviders || new Set();
           if (typeof appConfig !== 'undefined' && appConfig && Array.isArray(appConfig.providers)) {
             for (const p of appConfig.providers) {
-              if (p && typeof p.id === 'string' && p.id && p.enabled !== false) seen.add(p.id);
+              if (!p || typeof p.id !== 'string' || !p.id || p.id === 'zhipu_web') continue;
+              if (String(p.status || '').toLowerCase() === 'placeholder') continue;
+              const configured = typeof providerConfigured === 'function'
+                ? providerConfigured(p)
+                : (p.type === 'custom-api' || (Array.isArray(p.accounts) && p.accounts.length > 0) || (Array.isArray(p.keys) && p.keys.length > 0));
+              if (configured) seen.add(p.id);
             }
-          }
-          for (const opt of Array.from(provSelect.options)) {
-            if (opt && opt.value) seen.add(opt.value);
           }
           for (const item of list) if (item && typeof item.provider === 'string' && item.provider) seen.add(item.provider);
           for (const ev of events) if (ev && typeof ev.provider === 'string' && ev.provider) seen.add(ev.provider);
           if (provNow) seen.add(provNow);
-          const sorted = Array.from(seen).sort();
-          const want = [''].concat(sorted);
-          const cur = Array.from(provSelect.options).map(o => o.value);
-          if (want.join('\n') !== cur.join('\n')) {
+          const labelOf = id => (typeof csvProviderLabel === 'function' ? csvProviderLabel(id) : id);
+          const sorted = Array.from(seen).sort((a, b) => labelOf(a).localeCompare(labelOf(b), 'zh-Hans-CN'));
+          const wantSig = sorted.map(p => p + '=' + labelOf(p)).join('\n');
+          const curSig = Array.from(provSelect.options).slice(1).map(o => o.value + '=' + o.textContent).join('\n');
+          if (wantSig !== curSig) {
             provSelect.innerHTML = '<option value="">全部供应商</option>'
-              + sorted.map(p => '<option value="' + esc(p) + '">' + esc(p) + '</option>').join('');
+              + sorted.map(p => '<option value="' + esc(p) + '">' + esc(labelOf(p)) + '</option>').join('');
           }
           provSelect.value = provNow;
         }
@@ -10820,28 +11069,363 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     let usageDays = 7;
     let usageGroup = 'model';
 
-    /** 导出 CSV：原生侧落盘（WebView 里 window.open / a[download] 在 127.0.0.1 上不可靠） */
-    function exportUsageCsv() {
-      const btn = event && event.target;
+    // ==================== 治理页 CSV 日志导出（时间范围 + 类型 + 供应商 + SAF 系统保存） ====================
+    const csvExportState = {
+      scope: 'all',      // all | failed | summary
+      group: 'model',    // model | provider
+      range: '1d',       // today | 1d | 7d | 30d | day | all
+      day: '',
+      provider: '',
+      busy: false,
+      closeTimer: 0
+    };
+
+    function csvLocalTodayStr() {
+      const d = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+
+    function csvExportQueryParams() {
+      const p = new URLSearchParams();
+      p.set('range', csvExportState.range);
+      if (csvExportState.range === 'day' && csvExportState.day) p.set('day', csvExportState.day);
+      p.set('scope', csvExportState.scope);
+      if (csvExportState.scope === 'summary') p.set('group', csvExportState.group);
+      if (csvExportState.provider) p.set('provider', csvExportState.provider);
+      return p;
+    }
+
+    function csvSuggestedFileName() {
+      const today = csvLocalTodayStr();
+      const prefix = csvExportState.scope === 'failed' ? 'allin-failed'
+        : csvExportState.scope === 'summary' ? ('allin-summary-' + csvExportState.group)
+        : 'allin-usage';
+      const prov = csvExportState.provider ? ('-' + csvExportState.provider.replace(/[^a-zA-Z0-9_-]/g, '_')) : '';
+      const rangePart = csvExportState.range === 'day'
+        ? ('day-' + (csvExportState.day || today))
+        : (csvExportState.range + '-' + today);
+      return prefix + prov + '-' + rangePart + '.csv';
+    }
+
+    const CSV_PROVIDER_DISPLAY_NAMES = Object.freeze({
+      workbuddy: 'WorkBuddy',
+      'workbuddy-ai': 'WorkBuddy AI',
+      raccoon: '小浣熊',
+      loomy: 'Loomy',
+      catpaw: '妙手 CatPaw',
+      'github-copilot': 'GitHub Copilot',
+      'minimax-code': 'MiniMax Code',
+      deepseek_web: 'DeepSeek',
+      zcode: 'ZCode',
+      qoder_cn: 'Qoder CN',
+      cline: 'Cline',
+      codex: 'Codex',
+      antigravity: 'Antigravity',
+      'trae-cn': 'Trae',
+      'doubao-work': '豆包工作',
+      openai: 'OpenAI',
+      anthropic: 'Anthropic',
+      deepseek: 'DeepSeek API',
+      siliconflow: '硅基流动',
+      openrouter: 'OpenRouter',
+      tencent: '腾讯混元'
+    });
+
+    function csvProviderLabel(pid) {
+      const id = String(pid || '').trim();
+      if (!id) return '全部供应商';
+      if (typeof appConfig !== 'undefined' && appConfig && Array.isArray(appConfig.providers)) {
+        const hit = appConfig.providers.find(p => p && p.id === id);
+        if (hit && hit.type === 'custom-api' && typeof hit.name === 'string' && hit.name.trim()) {
+          return hit.name.trim();
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(CSV_PROVIDER_DISPLAY_NAMES, id)) {
+        return CSV_PROVIDER_DISPLAY_NAMES[id];
+      }
+      if (typeof appConfig !== 'undefined' && appConfig && Array.isArray(appConfig.providers)) {
+        const hit = appConfig.providers.find(p => p && p.id === id);
+        if (hit && typeof hit.name === 'string' && hit.name.trim()) return hit.name.trim();
+      }
+      if (typeof getProviderName === 'function') {
+        const fallback = getProviderName(id);
+        if (fallback) return fallback;
+      }
+      return id;
+    }
+
+    function populateCsvExportProviders(preferred) {
+      const sel = document.getElementById('csv-export-provider');
+      if (!sel) return;
+      const placeholderIds = new Set();
+      const configuredIds = new Set();
+      if (typeof appConfig !== 'undefined' && appConfig && Array.isArray(appConfig.providers)) {
+        appConfig.providers.forEach(p => {
+          if (!p || typeof p.id !== 'string' || !p.id || p.id === 'zhipu_web') return;
+          if (String(p.status || '').toLowerCase() === 'placeholder') {
+            placeholderIds.add(p.id);
+            return;
+          }
+          const isConf = typeof providerConfigured === 'function'
+            ? providerConfigured(p)
+            : (p.type === 'custom-api'
+              || (Array.isArray(p.accounts) && p.accounts.length > 0)
+              || (Array.isArray(p.keys) && p.keys.length > 0));
+          if (isConf) configuredIds.add(p.id);
+        });
+      }
+      const ids = new Set(configuredIds);
+      const diagSel = document.getElementById('diag-provider-filter');
+      if (diagSel) {
+        Array.from(diagSel.options || []).forEach(opt => {
+          if (opt && opt.value && !placeholderIds.has(opt.value) && opt.value !== 'zhipu_web') {
+            ids.add(opt.value);
+          }
+        });
+      }
+      if (preferred && !placeholderIds.has(preferred)) ids.add(preferred);
+      const sorted = Array.from(ids).sort((a, b) => csvProviderLabel(a).localeCompare(csvProviderLabel(b), 'zh-Hans-CN'));
+      sel.replaceChildren();
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = '全部供应商';
+      sel.appendChild(allOpt);
+      sorted.forEach(id => {
+        const o = document.createElement('option');
+        o.value = id;
+        o.textContent = csvProviderLabel(id);
+        sel.appendChild(o);
+      });
+      sel.value = (preferred && ids.has(preferred)) ? preferred : '';
+      csvExportState.provider = sel.value;
+    }
+
+    function syncCsvExportUI() {
+      const scopes = ['all', 'failed', 'summary'];
+      const scopeSeg = document.getElementById('csv-scope-seg');
+      if (scopeSeg) {
+        scopeSeg.style.setProperty('--seg-idx', String(Math.max(0, scopes.indexOf(csvExportState.scope))));
+        scopeSeg.querySelectorAll('.csv-seg-btn').forEach(btn => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.csvScope === csvExportState.scope));
+        });
+      }
+      const groupWrap = document.getElementById('csv-group-collapse');
+      const isSummary = csvExportState.scope === 'summary';
+      if (groupWrap) {
+        groupWrap.classList.toggle('is-open', isSummary);
+        groupWrap.setAttribute('aria-hidden', String(!isSummary));
+      }
+      const groupSeg = document.getElementById('csv-group-seg');
+      if (groupSeg) {
+        groupSeg.style.setProperty('--seg-idx', csvExportState.group === 'provider' ? '1' : '0');
+        groupSeg.querySelectorAll('.csv-seg-btn').forEach(btn => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.csvGroup === csvExportState.group));
+        });
+      }
+      const rangeGrid = document.getElementById('csv-range-grid');
+      if (rangeGrid) {
+        rangeGrid.querySelectorAll('.csv-range-pill').forEach(btn => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.csvRange === csvExportState.range));
+        });
+      }
+      const dayWrap = document.getElementById('csv-day-collapse');
+      const isDay = csvExportState.range === 'day';
+      if (dayWrap) {
+        dayWrap.classList.toggle('is-open', isDay);
+        dayWrap.setAttribute('aria-hidden', String(!isDay));
+      }
+      const dayInput = document.getElementById('csv-export-day');
+      if (dayInput) {
+        const today = csvLocalTodayStr();
+        dayInput.max = today;
+        if (!csvExportState.day) csvExportState.day = today;
+        if (dayInput.value !== csvExportState.day) dayInput.value = csvExportState.day;
+      }
+      const scopeLabels = {
+        all: '全部调用流水',
+        failed: '仅失败与异常诊断',
+        summary: '用量汇总（按' + (csvExportState.group === 'provider' ? '供应商' : '模型') + '）'
+      };
+      const rangeLabels = {
+        today: '今天（00:00 至今）',
+        '1d': '近 1 天（24 小时）',
+        '7d': '近 7 天',
+        '30d': '近 30 天',
+        day: '指定日期 ' + (csvExportState.day || csvLocalTodayStr()),
+        all: '全部已留存'
+      };
+      const provLabel = csvExportState.provider ? csvProviderLabel(csvExportState.provider) : '全部供应商';
+      const mainEl = document.getElementById('csv-preview-main');
+      const fileEl = document.getElementById('csv-preview-file');
+      if (mainEl) mainEl.textContent = (rangeLabels[csvExportState.range] || '近 7 天') + ' · ' + (scopeLabels[csvExportState.scope] || '全部调用流水') + ' · ' + provLabel;
+      if (fileEl) fileEl.textContent = csvSuggestedFileName();
+      const submitBtn = document.getElementById('csv-export-submit');
+      if (submitBtn) {
+        submitBtn.disabled = csvExportState.busy;
+        submitBtn.textContent = csvExportState.busy ? '正在准备导出…'
+          : (window.AllInNative && typeof window.AllInNative.openUsageCsvExport === 'function'
+            ? '选择保存位置并导出' : '立即下载 CSV');
+      }
+    }
+
+    function setCsvExportScope(scope) {
+      if (!['all', 'failed', 'summary'].includes(scope)) return;
+      csvExportState.scope = scope;
+      syncCsvExportUI();
+    }
+
+    function setCsvExportGroup(group) {
+      csvExportState.group = group === 'provider' ? 'provider' : 'model';
+      syncCsvExportUI();
+    }
+
+    function setCsvExportRange(range) {
+      if (!['today', '1d', '7d', '30d', 'day', 'all'].includes(range)) return;
+      csvExportState.range = range;
+      if (range === 'day' && !csvExportState.day) csvExportState.day = csvLocalTodayStr();
+      try { localStorage.setItem('allin_csv_export_range', range); } catch (_) { }
+      syncCsvExportUI();
+    }
+
+    function onCsvExportDayChange(val) {
+      csvExportState.day = String(val || '').trim();
+      syncCsvExportUI();
+    }
+
+    function onCsvExportProviderChange(val) {
+      csvExportState.provider = String(val || '').trim();
+      syncCsvExportUI();
+    }
+
+    function openCsvExportModal(source) {
+      const backdrop = document.getElementById('csv-export-backdrop');
+      if (!backdrop) return;
+      if (csvExportState.closeTimer) { clearTimeout(csvExportState.closeTimer); csvExportState.closeTimer = 0; }
+      let savedRange = '';
+      try { savedRange = localStorage.getItem('allin_csv_export_range') || ''; } catch (_) { }
+      if (source === 'usage') {
+        csvExportState.scope = 'summary';
+        csvExportState.group = usageGroup === 'provider' ? 'provider' : 'model';
+        csvExportState.range = usageDays === 1 ? 'today' : usageDays === 30 ? '30d' : '7d';
+      } else {
+        const failedActive = document.getElementById('diag-mode-failed')?.getAttribute('aria-pressed') === 'true';
+        const sessionsOpen = !document.querySelector('[data-sub-pane="logs:sessions"]')?.hidden;
+        csvExportState.scope = (sessionsOpen && failedActive) ? 'failed' : 'all';
+        csvExportState.group = usageGroup === 'provider' ? 'provider' : 'model';
+        csvExportState.range = ['today', '1d', '7d', '30d', 'day', 'all'].includes(savedRange)
+          ? savedRange
+          : (usageDays === 1 ? '1d' : usageDays === 30 ? '30d' : '7d');
+      }
+      csvExportState.day = csvExportState.day || csvLocalTodayStr();
+      const currentDiagProv = document.getElementById('diag-provider-filter')?.value || '';
+      populateCsvExportProviders(source === 'ops' ? currentDiagProv : '');
+      csvExportState.busy = false;
+      syncCsvExportUI();
+      backdrop.hidden = false;
+      requestAnimationFrame(() => requestAnimationFrame(() => backdrop.classList.add('is-open')));
+    }
+
+    function closeCsvExportModal(force) {
+      if (csvExportState.busy && !force) return;
+      try { if (typeof glassMenu !== 'undefined' && glassMenu && glassMenu.dismiss) glassMenu.dismiss(false, false); } catch (_) { }
+      const backdrop = document.getElementById('csv-export-backdrop');
+      if (!backdrop || backdrop.hidden) return;
+      backdrop.classList.remove('is-open');
+      const reduced = typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      if (reduced) {
+        backdrop.hidden = true;
+        return;
+      }
+      if (csvExportState.closeTimer) clearTimeout(csvExportState.closeTimer);
+      csvExportState.closeTimer = setTimeout(() => {
+        csvExportState.closeTimer = 0;
+        if (!backdrop.classList.contains('is-open')) backdrop.hidden = true;
+      }, 260);
+    }
+
+    function formatCsvBytes(bytes) {
+      const n = Number(bytes) || 0;
+      if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      if (n >= 1024) return Math.max(1, Math.round(n / 1024)) + ' KB';
+      return n + ' B';
+    }
+
+    window.__onUsageCsvExportResult = function (r) {
+      csvExportState.busy = false;
+      syncCsvExportUI();
+      if (!r) return;
+      if (r.cancelled) return;
+      if (r.ok) {
+        closeCsvExportModal(true);
+        const rows = Number(r.rows) || 0;
+        const sizeTxt = formatCsvBytes(r.size);
+        const trunc = r.truncated ? '（已按安全上限截断）' : '';
+        showToast('已导出 ' + rows + ' 条（' + sizeTxt + '）→ ' + (r.name || csvSuggestedFileName()) + trunc);
+      } else {
+        showToast('导出失败：' + (r.error || '未知错误'));
+      }
+    };
+
+    async function submitCsvExport() {
+      if (csvExportState.busy) return;
+      if (csvExportState.range === 'day' && !/^\d{4}-\d{2}-\d{2}$/.test(csvExportState.day || '')) {
+        showToast('请选择有效日期');
+        return;
+      }
+      csvExportState.busy = true;
+      syncCsvExportUI();
       try {
-        if (window.AllInNative && typeof window.AllInNative.exportUsageCsv === 'function') {
-          if (btn) btn.disabled = true;
-          const raw = window.AllInNative.exportUsageCsv(String(usageDays));
-          const r = JSON.parse(raw);
-          if (btn) btn.disabled = false;
-          if (r.ok) {
-            showToast('已保存 ' + Math.round(r.size / 1024) + ' KB → ' + r.path);
-          } else {
-            showToast('导出失败：' + (r.error || '未知错误'));
+        if (window.AllInNative && typeof window.AllInNative.openUsageCsvExport === 'function') {
+          const started = window.AllInNative.openUsageCsvExport(
+            csvExportState.range,
+            csvExportState.range === 'day' ? csvExportState.day : '',
+            csvExportState.scope,
+            csvExportState.group,
+            csvExportState.provider
+          );
+          if (!started) {
+            csvExportState.busy = false;
+            syncCsvExportUI();
           }
           return;
         }
-        showToast('当前环境不支持导出，请在电脑浏览器打开面板');
+        // 浏览器端直接走带鉴权的 fetch + Blob 下载，不在 URL 暴露口令
+        const res = await fetch(API_BASE + '/api/usage/csv?' + csvExportQueryParams().toString());
+        if (!res.ok) {
+          let msg = 'HTTP ' + res.status;
+          try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) { }
+          throw new Error(msg);
+        }
+        const blob = await res.blob();
+        const fileName = res.headers.get('X-AllIn-Export-Filename') || csvSuggestedFileName();
+        const rows = Number(res.headers.get('X-AllIn-Export-Rows')) || 0;
+        const truncated = res.headers.get('X-AllIn-Export-Truncated') === 'true';
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        window.__onUsageCsvExportResult({ ok: true, rows, size: blob.size, truncated, name: fileName });
       } catch (e) {
-        if (btn) btn.disabled = false;
-        showToast('导出失败：' + e.message);
+        window.__onUsageCsvExportResult({ ok: false, error: e && e.message ? e.message : String(e) });
       }
     }
+
+    /** 兼容旧调用入口：打开丝滑 CSV 导出选项面板 */
+    function exportUsageCsv() {
+      openCsvExportModal('ops');
+    }
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        const bd = document.getElementById('csv-export-backdrop');
+        if (bd && !bd.hidden) closeCsvExportModal();
+      }
+    });
 
     function fmtNum(n) {
       n = Number(n) || 0;
@@ -11679,6 +12263,9 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         uniform vec2 uLensSize;
         uniform vec2 uDockSize;
         uniform vec2 uLensPos;
+        uniform vec2 uStageOrigin;
+        uniform vec2 uStageSize;
+        uniform float uStageMode;
         uniform float uLift;
         uniform vec2 uPreviewRange;
         uniform float uDark;
@@ -11720,19 +12307,44 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           sum += sampleDock(dockPt + vec2(-d, -d)) * w;
           return sum;
         }
+        vec4 sampleDispersionDock(vec2 dockPt, float blurDp) {
+          if (blurDp <= 0.25) return sampleDock(dockPt);
+          float d = blurDp * 0.55;
+          return (sampleDock(dockPt + vec2(d, d)) + sampleDock(dockPt - vec2(d, d))) * 0.5;
+        }
+        float computeStageShadow(vec2 centered, vec2 halfSize, float radius, float lift) {
+          float yOff = mix(4.0, 8.0, lift);
+          float spread = mix(11.5, 18.0, lift);
+          float d1 = roundedBoxDistance(centered - vec2(0.0, yOff), halfSize, radius);
+          if (d1 > spread * 1.35) return 0.0;
+          float t1 = clamp(1.0 - max(d1, 0.0) / spread, 0.0, 1.0);
+          float d2 = roundedBoxDistance(centered - vec2(0.0, mix(1.0, 2.0, lift)), halfSize, radius);
+          float t2 = clamp(1.0 - max(d2, 0.0) / mix(3.8, 5.8, lift), 0.0, 1.0);
+          float a1 = t1 * t1 * t1 * mix(uDark > 0.5 ? 0.36 : 0.082, uDark > 0.5 ? 0.42 : 0.105, lift);
+          float a2 = t2 * t2 * mix(uDark > 0.5 ? 0.20 : 0.042, uDark > 0.5 ? 0.24 : 0.055, lift);
+          return clamp(a1 + a2, 0.0, 0.65);
+        }
         void main() {
-          vec2 point = vUv * uLensSize;
+          vec2 rawDockPt = uStageOrigin + vUv * uStageSize;
           vec2 halfSize = uLensSize * 0.5;
           float radius = min(halfSize.x, halfSize.y);
-          vec2 centered = point - halfSize;
+          vec2 lensCenterInDock = uLensPos + halfSize;
+          vec2 centered = rawDockPt - lensCenterInDock;
 
           float dist = roundedBoxDistance(centered, halfSize, radius);
+          if (uStageMode > 0.5 && dist > 30.0) discard;
           float mask = 1.0 - smoothstep(-0.65, 0.35, dist);
-          if (mask <= 0.001) discard;
+          float lift = clamp(uLift, 0.0, 1.0);
+          if (mask <= 0.001) {
+            if (uStageMode < 0.5) discard;
+            float shA = computeStageShadow(centered, halfSize, radius, lift);
+            if (shA <= 0.001) discard;
+            gl_FragColor = vec4(0.0, 0.0, 0.0, shA);
+            return;
+          }
 
           float inset = max(-dist, 0.0);
           vec2 normal = roundedBoxNormal(centered, halfSize, radius);
-          float lift = clamp(uLift, 0.0, 1.0);
           float seg = step(0.5, uSegMode);
 
           float bevel = max(min(mix(12.5, 10.0, seg), radius * mix(0.54, 0.55, seg)), 1.0);
@@ -11741,7 +12353,6 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           vec2 shift = -normal * depth;
 
           float mag = 1.0 + mix(0.16, 0.15, seg) * lift;
-          vec2 lensCenterInDock = uLensPos + halfSize;
           vec2 dockPt = lensCenterInDock + (centered + shift) / mag;
 
           float frost = mix(2.2, 1.8, seg) * lift * rise * rise;
@@ -11755,12 +12366,11 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
             vec2 part = normal.yx * 0.5 * disp
                 * (0.6 + 0.4 * abs(normal.y) * max(1.0 - inset / hold, 0.0))
                 * (1.0 - smoothstep(mix(7.0, 6.0, seg), dispReach, inset));
-            vec4 red = sampleFrostedDock(dockPt + part / mag, frost);
-            vec4 blue = sampleFrostedDock(dockPt - part / mag, frost);
+            vec4 red = sampleDispersionDock(dockPt + part / mag, frost);
+            vec4 blue = sampleDispersionDock(dockPt - part / mag, frost);
             content = vec4(red.r, content.g, blue.b, max(content.a, max(red.a, blue.a)));
           }
 
-          vec2 rawDockPt = uLensPos + point;
           float bandPad = mix(5.5, 4.5, seg);
           float inBand = smoothstep(-1.5, bandPad, rawDockPt.y) * (1.0 - smoothstep(uDockSize.y - bandPad, uDockSize.y + 1.5, rawDockPt.y));
           vec3 lightBase = mix(vec3(0.992, 0.994, 0.998), vec3(0.996, 0.997, 0.999), seg);
@@ -11798,13 +12408,21 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
             outA = max(outA, line * lineAlpha);
           }
 
-          gl_FragColor = vec4(outRgb * outA * mask, outA * mask);
+          float glassA = outA * mask;
+          if (uStageMode > 0.5 && mask < 0.999) {
+            float shA = computeStageShadow(centered, halfSize, radius, lift);
+            float finalA = glassA + shA * (1.0 - glassA);
+            gl_FragColor = vec4(outRgb * glassA, finalA);
+          } else {
+            gl_FragColor = vec4(outRgb * glassA, glassA);
+          }
         }
       `;
 
       let prog = null, buf = null, tex = null, loc = null;
       let lastCanvasW = 0, lastCanvasH = 0;
       let lost = !!(gl.isContextLost && gl.isContextLost());
+      let disposed = false;
       const modeVal = segMode ? 1.0 : 0.0;
 
       function compile(type, src) {
@@ -11856,6 +12474,9 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           uLensSize: gl.getUniformLocation(prog, 'uLensSize'),
           uDockSize: gl.getUniformLocation(prog, 'uDockSize'),
           uLensPos: gl.getUniformLocation(prog, 'uLensPos'),
+          uStageOrigin: gl.getUniformLocation(prog, 'uStageOrigin'),
+          uStageSize: gl.getUniformLocation(prog, 'uStageSize'),
+          uStageMode: gl.getUniformLocation(prog, 'uStageMode'),
           uLift: gl.getUniformLocation(prog, 'uLift'),
           uPreviewRange: gl.getUniformLocation(prog, 'uPreviewRange'),
           uDark: gl.getUniformLocation(prog, 'uDark'),
@@ -11869,15 +12490,19 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
 
       if (!initResources()) return null;
 
-      canvas.addEventListener('webglcontextlost', e => {
+      const onContextLost = e => {
         e.preventDefault();
+        if (disposed) return;
         lost = true;
         if (hooks && typeof hooks.onLost === 'function') hooks.onLost();
-      }, false);
-      canvas.addEventListener('webglcontextrestored', () => {
+      };
+      const onContextRestored = () => {
+        if (disposed) return;
         lost = !initResources();
         if (!lost && hooks && typeof hooks.onRestored === 'function') hooks.onRestored();
-      }, false);
+      };
+      canvas.addEventListener('webglcontextlost', onContextLost, false);
+      canvas.addEventListener('webglcontextrestored', onContextRestored, false);
 
       return {
         uploadAtlas(atlasCanvas) {
@@ -11887,18 +12512,25 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
           return true;
         },
-        renderFrame(width, height, dockW, dockH, left, top, rise, pCenter, pHalf) {
-          if (lost || !prog || !tex || !buf || (gl.isContextLost && gl.isContextLost())) return;
-          const dpr = Math.min(window.devicePixelRatio || 1, 3);
-          const pw = Math.max(1, Math.round(width * dpr));
-          const ph = Math.max(1, Math.round(height * dpr));
+        renderFrame(width, height, dockW, dockH, left, top, rise, pCenter, pHalf, stageOpts) {
+          if (lost || !prog || !tex || !buf || (gl.isContextLost && gl.isContextLost())) return false;
+          const isStage = !!(stageOpts && stageOpts.width > 0 && stageOpts.height > 0);
+          const stageW = isStage ? stageOpts.width : width;
+          const stageH = isStage ? stageOpts.height : height;
+          const stageOriginX = isStage ? stageOpts.originX : left;
+          const stageOriginY = isStage ? stageOpts.originY : top;
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const pw = Math.max(1, Math.round(stageW * dpr));
+          const ph = Math.max(1, Math.round(stageH * dpr));
           if (pw !== lastCanvasW || ph !== lastCanvasH) {
-            canvas.width = pw;
-            canvas.height = ph;
+            if (canvas.width !== pw) canvas.width = pw;
+            if (canvas.height !== ph) canvas.height = ph;
             lastCanvasW = pw;
             lastCanvasH = ph;
           }
           gl.viewport(0, 0, pw, ph);
+          gl.scissor(0, 0, pw, ph);
+          gl.disable(gl.SCISSOR_TEST);
           gl.clearColor(0, 0, 0, 0);
           gl.clear(gl.COLOR_BUFFER_BIT);
           gl.useProgram(prog);
@@ -11908,11 +12540,22 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           gl.uniform2f(loc.uLensSize, width, height);
           gl.uniform2f(loc.uDockSize, dockW, dockH);
           gl.uniform2f(loc.uLensPos, left, top);
+          gl.uniform2f(loc.uStageOrigin, stageOriginX, stageOriginY);
+          gl.uniform2f(loc.uStageSize, stageW, stageH);
+          gl.uniform1f(loc.uStageMode, isStage ? 1.0 : 0.0);
           gl.uniform1f(loc.uLift, rise);
           gl.uniform2f(loc.uPreviewRange, pCenter - pHalf, pCenter + pHalf);
           gl.uniform1f(loc.uDark, document.documentElement.getAttribute('data-theme') === 'dark' ? 1.0 : 0.0);
           gl.uniform1f(loc.uSegMode, modeVal);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          return true;
+        },
+        dispose() {
+          disposed = true;
+          lost = true;
+          canvas.removeEventListener('webglcontextlost', onContextLost, false);
+          canvas.removeEventListener('webglcontextrestored', onContextRestored, false);
+          try { gl.getExtension?.('WEBGL_lose_context')?.loseContext(); } catch (_) {}
         }
       };
     }
@@ -12023,20 +12666,30 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         ctx.restore();
       }
 
-      function createLiquidLensGL() {
-        if (reducedTransparency.matches) return null;
-        let canvas = pill.querySelector('.nav-lens-gl');
-        if (!canvas) {
-          canvas = document.createElement('canvas');
-          canvas.className = 'nav-lens-gl';
-          canvas.setAttribute('aria-hidden', 'true');
-          pill.appendChild(canvas);
-        }
+      const STAGE_PAD_X = 28;
+      const STAGE_PAD_Y = 36;
+      const dockStageOpts = {originX: -STAGE_PAD_X, originY: -STAGE_PAD_Y, width: 0, height: 0};
+      function createLiquidLensGL(initDockW, initDockH) {
+        if (reducedTransparency.matches || !initDockW || !initDockH) return null;
+        const oldCanvas = nav.querySelector('.nav-lens-gl');
+        if (oldCanvas) oldCanvas.remove();
+        const canvas = document.createElement('canvas');
+        canvas.className = 'nav-lens-gl';
+        canvas.setAttribute('aria-hidden', 'true');
+        // 关键：必须在调用 getContext('webgl') 之前先将 canvas 设为最终像素尺寸，
+        // 避免 Android WebView / ANGLE 驱动将初始 framebuffer 裁剪区锁死在默认 300×150。
+        const initDpr = Math.min(window.devicePixelRatio || 1, 2);
+        const initPW = Math.max(1, Math.round((initDockW + STAGE_PAD_X * 2) * initDpr));
+        const initPH = Math.max(1, Math.round((initDockH + STAGE_PAD_Y * 2) * initDpr));
+        canvas.width = initPW;
+        canvas.height = initPH;
+        nav.appendChild(canvas);
         let atlasReady = false;
         const core = compileGlassLensGL(canvas, false, {
           onLost() {
             atlasReady = false;
             nav.removeAttribute('data-lens-gl');
+            draw();
           },
           onRestored() {
             atlasReady = false;
@@ -12050,7 +12703,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
 
         function paintAtlas() {
           if (!dockWidth || !dockHeight || reducedTransparency.matches) return;
-          const dpr = Math.min(window.devicePixelRatio || 1, 3);
+          const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
           const cw = Math.max(1, Math.round(dockWidth * dpr));
           const ch = Math.max(1, Math.round(dockHeight * dpr));
           const atlas = document.createElement('canvas');
@@ -12088,18 +12741,38 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         }
 
         function render(left, top, width, height, rise, previewIdx) {
-          if (!atlasReady || reducedTransparency.matches) return;
-          core.renderFrame(width, height, dockWidth, dockHeight, left, top, rise, centers[previewIdx] || 0, (widths[previewIdx] || 0) * 0.5);
+          if (!atlasReady || reducedTransparency.matches) return false;
+          dockStageOpts.width = dockWidth + STAGE_PAD_X * 2;
+          dockStageOpts.height = dockHeight + STAGE_PAD_Y * 2;
+          const rendered = !!core.renderFrame(width, height, dockWidth, dockHeight, left, top, rise, centers[previewIdx] || 0, (widths[previewIdx] || 0) * 0.5, dockStageOpts);
+          if (rendered) nav.setAttribute('data-lens-gl', '');
+          else nav.removeAttribute('data-lens-gl');
+          return rendered;
         }
 
-        return {paintAtlas, render};
+        function dispose() {
+          atlasReady = false;
+          core.dispose();
+          try { canvas.remove(); } catch (_) {}
+        }
+
+        return {paintAtlas, render, dispose, maxPW: initPW, maxPH: initPH};
       }
 
       let glLens = null;
       let themeObs = null;
       function ensureDockGL() {
-        if (glLens || reducedTransparency.matches) return glLens;
-        glLens = createLiquidLensGL();
+        if (reducedTransparency.matches || !dockWidth || !dockHeight) return glLens;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const needPW = Math.max(1, Math.round((dockWidth + STAGE_PAD_X * 2) * dpr));
+        const needPH = Math.max(1, Math.round((dockHeight + STAGE_PAD_Y * 2) * dpr));
+        if (glLens && (needPW > glLens.maxPW || needPH > glLens.maxPH)) {
+          glLens.dispose();
+          glLens = null;
+          nav.removeAttribute('data-lens-gl');
+        }
+        if (glLens) return glLens;
+        glLens = createLiquidLensGL(dockWidth, dockHeight);
         if (glLens && !themeObs && typeof MutationObserver !== 'undefined') {
           themeObs = new MutationObserver(() => {
             if (glLens && !reducedTransparency.matches) glLens.paintAtlas();
@@ -12109,7 +12782,6 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         }
         return glLens;
       }
-      ensureDockGL();
 
       const CORE_SCALE = 1.16;
       const position = {value: 0, speed: 0, target: 0};
@@ -12119,8 +12791,8 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       let preview = -1;
       let centers = [], widths = [], dockWidth = 0, dockHeight = 0;
       let pointer = null, blockClick = false, frameId = 0, lastFrame = 0;
-      let lowerOnArrival = false, tapTravel = false, tappedIndex = -1, liftedState = false;
-      let settlePromise = null, settleResolve = null, settleTimer = 0;
+      let lowerOnArrival = false, tapTravel = false, tappedIndex = -1, liftedState = false, previewAwayState = false;
+      let settlePromise = null, settleResolve = null, settleTimer = 0, pendingClickTimer = 0;
       const tapTravelRate = .84;
       const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
       const saturate = value => 1 - 2 / (Math.exp(2 * value) + 1);
@@ -12157,26 +12829,29 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         const height = baseH * (1 - jStretch * 0.85 * rise);
         const left = clamp(position.value - width / 2, 1, dockWidth - width - 1);
         const top = (dockHeight - height) / 2;
-        const center = left + width / 2;
-        const coreTx = width / 2 - CORE_SCALE * center;
-        pill.style.setProperty('--lens-position', left + 'px');
-        pill.style.setProperty('--lens-width', width + 'px');
-        pill.style.setProperty('--lens-height', height + 'px');
-        pill.style.setProperty('--lens-tx', coreTx + 'px');
         const lifted = rise > .13;
         if (lifted !== liftedState) {
           liftedState = lifted;
           nav.toggleAttribute('data-lens-lifted', lifted);
         }
-        if (preview !== next) {
-          if (preview >= 0) items[preview].removeAttribute('data-preview');
-          items[next].setAttribute('data-preview', '');
-          preview = next;
+        const previewAway = lifted && next !== selected;
+        if (previewAway !== previewAwayState) {
+          previewAwayState = previewAway;
+          nav.toggleAttribute('data-preview-away', previewAway);
         }
-        nav.toggleAttribute('data-preview-away', lifted && next !== selected);
-        if (glLens && !reducedTransparency.matches) {
-          const effLift = lifted ? Math.min(rise, 1) : 0.24;
-          glLens.render(left, top, width, height, effLift, next);
+        const renderedGL = !!(glLens && !reducedTransparency.matches && glLens.render(left, top, width, height, lifted ? Math.min(rise, 1) : 0.24, next));
+        if (!renderedGL) {
+          const center = left + width / 2;
+          const coreTx = width / 2 - CORE_SCALE * center;
+          pill.style.setProperty('--lens-position', left + 'px');
+          pill.style.setProperty('--lens-width', width + 'px');
+          pill.style.setProperty('--lens-height', height + 'px');
+          pill.style.setProperty('--lens-tx', coreTx + 'px');
+          if (preview !== next) {
+            if (preview >= 0) items[preview].removeAttribute('data-preview');
+            items[next].setAttribute('data-preview', '');
+            preview = next;
+          }
         }
       }
       function tick(now) {
@@ -12228,7 +12903,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         if (pointer) endGesture(false);
         const bounds = nav.getBoundingClientRect();
         dockWidth = nav.clientWidth;
-        dockHeight = bounds.height;
+        dockHeight = nav.clientHeight || bounds.height;
         if (!dockWidth) return;
         const origin = bounds.left + nav.clientLeft;
         centers = buttons.map((button, i) => {
@@ -12241,7 +12916,10 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         strip.style.width = dockWidth + 'px';
         position.value = position.target = centers[selected];
         position.speed = 0;
-        if (glLens && !reducedTransparency.matches) glLens.paintAtlas();
+        if (!reducedTransparency.matches) {
+          ensureDockGL();
+          if (glLens) glLens.paintAtlas();
+        }
         draw();
         nav.setAttribute('data-lens-ready', '');
       }
@@ -12253,7 +12931,14 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         if (lowerOnArrival && Math.abs(position.target - position.value) > 2) beginSettle();
         update();
       }
+      function clearPendingClick() {
+        if (pendingClickTimer) {
+          clearTimeout(pendingClickTimer);
+          pendingClickTimer = 0;
+        }
+      }
       function select(index) {
+        clearPendingClick();
         const changed = selected !== index;
         const fromTap = index === tappedIndex;
         tappedIndex = -1;
@@ -12264,11 +12949,31 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         if (!pointer) return;
         const gesture = pointer;
         pointer = null;
+        clearPendingClick();
         if (gesture.dragging || !commit) blockClick = true;
         if (gesture.dragging && commit) {
           const index = nearest(clientX - gesture.origin);
           // Reuse the actual tab button so navigation side effects follow the normal path.
-          if (index !== selected) buttons[index].click();
+          if (index !== selected) {
+            buttons[index].click();
+            return;
+          }
+          travelToSelection();
+          return;
+        }
+        if (!gesture.dragging && commit && gesture.clickedIndex >= 0 && gesture.clickedIndex !== selected) {
+          // 普通点按其他 Tab：保持冲向目标而非瞬间掉头拉回旧 Tab，由紧随其后的 click/select 无缝接管
+          tapTravel = true;
+          position.target = centers[gesture.clickedIndex];
+          lowerOnArrival = !reducedMotion.matches;
+          lift.target = lowerOnArrival ? 1 : 0;
+          if (lowerOnArrival && Math.abs(position.target - position.value) > 2) beginSettle();
+          update();
+          pendingClickTimer = setTimeout(() => {
+            pendingClickTimer = 0;
+            if (selected !== gesture.clickedIndex) travelToSelection(false);
+          }, 120);
+          return;
         }
         travelToSelection();
       }
@@ -12276,15 +12981,18 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         if (pointer || !event.isPrimary || event.button !== 0 || !centers.length) return;
         const button = event.target.closest('.tab-btn');
         if (!button) return;
+        clearPendingClick();
         blockClick = false;
+        const clickedIndex = buttons.indexOf(button);
         pointer = {
           id: event.pointerId, x: event.clientX, y: event.clientY,
-          origin: nav.getBoundingClientRect().left + nav.clientLeft, dragging: false
+          origin: nav.getBoundingClientRect().left + nav.clientLeft, dragging: false,
+          clickedIndex
         };
         try { button.setPointerCapture(event.pointerId); }
         catch (err) { pointer = null; return; }
         lowerOnArrival = false;
-        position.target = centers[buttons.indexOf(button)];
+        position.target = centers[clickedIndex];
         lift.target = reducedMotion.matches ? 0 : 1;
         update();
       });
@@ -12510,16 +13218,16 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           }
         }
         function render(left, top, width, height, rise, previewIdx) {
-          if (!atlasReady || reducedTransparency.matches) return;
-          core.renderFrame(width, height, dockWidth, dockHeight, left, top, rise, centers[previewIdx] || 0, (widths[previewIdx] || 0) * 0.5);
+          if (!atlasReady || reducedTransparency.matches) return false;
+          const rendered = !!core.renderFrame(width, height, dockWidth, dockHeight, left, top, rise, centers[previewIdx] || 0, (widths[previewIdx] || 0) * 0.5);
+          if (rendered) nav.setAttribute('data-lens-gl', '');
+          else nav.removeAttribute('data-lens-gl');
+          return rendered;
         }
         function dispose() {
           atlasReady = false;
           nav.removeAttribute('data-lens-gl');
-          try {
-            const ctx = canvas.getContext('webgl');
-            ctx?.getExtension?.('WEBGL_lose_context')?.loseContext();
-          } catch (_) {}
+          core.dispose();
           try { canvas.remove(); } catch (_) {}
         }
         return {paintAtlas, render, dispose};
@@ -12549,6 +13257,9 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       }
       function ensureSegGL() {
         if (glLens || reducedTransparency.matches) return glLens;
+        const created = createSegGL();
+        if (!created) return null;
+        glLens = created;
         if (opts.lazyGL) {
           while (activeLazySegGL.length >= 2) {
             const oldest = activeLazySegGL.shift();
@@ -12556,7 +13267,6 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           }
           activeLazySegGL.push(segDisposeToken);
         }
-        glLens = createSegGL();
         if (glLens && dockWidth && dockHeight && centers.length) glLens.paintAtlas();
         if (glLens && !segThemeObs && typeof MutationObserver !== 'undefined') {
           segThemeObs = new MutationObserver(() => {
@@ -12832,12 +13542,12 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       routeSliders.forEach(api => api.measure());
     }
     [
-      ['insight-seg', {pillClass: 'insight-seg-pill', btnClass: 'insight-seg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 16, extraH: 12}],
-      ['usage-range', {pillClass: 'usage-range-pill', btnClass: 'usage-range-option', activeAttr: 'aria-pressed', padY: 3, extraW: 12, extraH: 10}],
-      ['insight-viz-seg', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 16, extraH: 10}],
-      ['insight-rank-seg', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 14, extraH: 10}],
-      ['insight-logs-seg', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 14, extraH: 10}],
-      ['diag-filter-group', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-pressed', padY: 3, extraW: 10, extraH: 8}]
+      ['insight-seg', {pillClass: 'insight-seg-pill', btnClass: 'insight-seg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 16, extraH: 12, lazyGL: true}],
+      ['usage-range', {pillClass: 'usage-range-pill', btnClass: 'usage-range-option', activeAttr: 'aria-pressed', padY: 3, extraW: 12, extraH: 10, lazyGL: true}],
+      ['insight-viz-seg', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 16, extraH: 10, lazyGL: true}],
+      ['insight-rank-seg', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 14, extraH: 10, lazyGL: true}],
+      ['insight-logs-seg', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-selected', padY: 3, extraW: 14, extraH: 10, lazyGL: true}],
+      ['diag-filter-group', {pillClass: 'insight-subseg-pill', btnClass: 'insight-subseg-btn', activeAttr: 'aria-pressed', padY: 3, extraW: 10, extraH: 8, lazyGL: true}]
     ].forEach(([id, cfg]) => setupSegmentedDockSlider(id, cfg));
 
 
@@ -14141,17 +14851,18 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       function playDock(next, direction, preserveScroll) {
         if (!preserveScroll) window.scrollTo({top:scrollByTab.get(next) || 0, behavior:'instant'});
         if (!next.animate || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-        // The dock already provides the main motion. Move only the incoming pane.
+        // 仅做轻量纯淡入，避免整页位移动画触发底部 Dock backdrop-filter 连续全屏重模糊
         const shift = next.animate([
-          {transform:`translate3d(${18 * direction}px,0,0)`, opacity:.82},
-          {transform:'translate3d(0,0,0)', opacity:1}
-        ], {duration:240, easing:'cubic-bezier(.2,.68,.25,1)'});
+          {opacity:.88},
+          {opacity:1}
+        ], {duration:180, easing:'ease-out'});
         track(shift, {animations:[shift]});
       }
       window.addEventListener('resize', reset);
       return {capture, play, playDock, finish:reset, settling: () => transition?.settled};
     })();
 
+    let switchTabSeq = 0;
     function switchTab(tabId, el, preserveScroll) {
       if(typeof customEditor!=='undefined'&&customEditor&&!customEditor.busy)closeCustomEditor(true);
       if (typeof cancelStreamPing === 'function') cancelStreamPing('已切换操作，旧流式测试已取消');
@@ -14198,40 +14909,46 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           } else if (!preserveScroll) window.scrollTo({top:0, behavior:'auto'});
         }
         moveNavPill(document.querySelector('.tab-btn.active'));
+        const seq = ++switchTabSeq;
+        const isCurrentSwitch = () => seq === switchTabSeq;
+        const lensWait = typeof dockLens !== 'undefined' && dockLens && dockLens.settling ? dockLens.settling() : null;
         const afterLens = fn => {
-          const wait = typeof dockLens !== 'undefined' && dockLens && dockLens.settling ? dockLens.settling() : null;
-          if (wait) wait.then(() => { try { fn(); } catch (e) {} });
-          else { try { fn(); } catch (e) {} }
+          if (lensWait) {
+            return lensWait.then(() => {
+              if (!isCurrentSwitch()) return;
+              try { return fn(); } catch (e) {}
+            });
+          }
+          try { return Promise.resolve(fn()); } catch (e) { return Promise.resolve(); }
         };
         if (tabId === 'overview' && typeof loadStats === 'function') afterLens(() => { loadStats(); });
-        if (tabId === 'gateway') { gatewayAccessLast = 0; refreshGatewayAccess(false); }
+        if (tabId === 'gateway') {
+          gatewayAccessLast = 0;
+          afterLens(() => { refreshGatewayAccess(false); });
+        }
         if (tabId === 'privacy') afterLens(() => { loadPrivacy(); });
         if (tabId !== 'routing' && typeof closeRoutePickerSheet === 'function') {
           try { closeRoutePickerSheet(); } catch (e) {}
         }
         if (tabId === 'routing') {
-          if (typeof remeasureRoutingSliders === 'function') {
-            remeasureRoutingSliders();
-            requestAnimationFrame(() => remeasureRoutingSliders());
-          }
-          try { loadRoutingState(); } catch (e) {}
+          afterLens(() => {
+            if (typeof remeasureRoutingSliders === 'function') remeasureRoutingSliders();
+            try { loadRoutingState(); } catch (e) {}
+          });
         }
         if (tabId === 'insight') {
-          if (typeof remeasureInsightSliders === 'function') {
-            remeasureInsightSliders();
-            requestAnimationFrame(() => remeasureInsightSliders());
-          }
           afterLens(() => {
+            if (typeof remeasureInsightSliders === 'function') remeasureInsightSliders();
             let p;
             try { p = refreshInsightData(true); } catch (e) {}
             Promise.resolve(p).finally(() => {
-              if (!insightVisible()) return;
+              if (!isCurrentSwitch() || !insightVisible()) return;
               try { loadExposed(); } catch (e) {}
               try { loadInsightAll(); } catch (e) {}
             });
           });
         }
-        return loadConfig();
+        return afterLens(() => loadConfig());
       } catch (err) {
         console.error('switchTab error:', err);
       }
@@ -15667,6 +16384,11 @@ async function removeCustomProvider(id) {
       if (freezeModal && !freezeModal.hidden && typeof closeFreezeUpgradeModal === 'function') { closeFreezeUpgradeModal(); return true; }
       if (visible('dup-account-modal')) { closeDupModal(); return true; }
       if (visible('inapp-login-modal')) { closeInAppLogin(); return true; }
+      const csvSheet = document.getElementById('csv-export-backdrop');
+      if (csvSheet && !csvSheet.hidden && typeof closeCsvExportModal === 'function') {
+        if (typeof glassMenu !== 'undefined' && glassMenu.dismiss()) return true;
+        closeCsvExportModal(); return true;
+      }
       const routeSheet = document.getElementById('route-picker-backdrop');
       if (routeSheet && !routeSheet.hidden && typeof closeRoutePickerSheet === 'function') { closeRoutePickerSheet(); return true; }
       const routeGuide = document.getElementById('route-guide-popover');
@@ -15856,16 +16578,44 @@ async function removeCustomProvider(id) {
       return direct;
     }
 
+    function homeQuotaAllowanceText(allowance, fallbackUnit) {
+      if (!allowance) return '';
+      if (allowance.unlimited === true) return '不限额';
+      const remaining = billingNumber(allowance.remaining);
+      if (remaining !== null) {
+        const unit = billingUnit(allowance.unit || fallbackUnit);
+        return homeQuotaFormat.format(remaining) + (unit ? ' ' + unit : '');
+      }
+      return billingAllowanceText(allowance, fallbackUnit);
+    }
+
+    function homeQuotaChips(account, entry, amount) {
+      if (amount !== null) return [];
+      const allowance = entry?.allowance;
+      if (!allowance) return [];
+      const direct = homeQuotaAllowanceText(allowance);
+      if (direct && allowance.unit !== 'credits') return [];
+      if (allowance.unlimited === true) return [];
+      const windows = Array.isArray(allowance.windows) ? allowance.windows : [];
+      const chips = [];
+      if (direct) chips.push({ name: account.provider === 'loomy' ? '永久额度' : '主额度', val: direct });
+      windows.forEach(w => {
+        const val = homeQuotaAllowanceText(w, allowance.unit);
+        if (val) chips.push({ name: w?.name ? homeQuotaWindowLabel(w.name) : '', val });
+      });
+      return chips;
+    }
+
     function homeQuotaValue(account, entry, amount) {
       if (amount !== null) return '剩 ' + homeQuotaFormat.format(amount) + ' 积分';
       const allowance = entry?.allowance;
       if (allowance) {
-        const direct = billingAllowanceText(allowance);
+        const direct = homeQuotaAllowanceText(allowance);
         if (direct && allowance.unit !== 'credits') return direct === '不限额' ? direct : '剩 ' + direct;
         if (allowance.unlimited === true) return '不限额';
         const windows = Array.isArray(allowance.windows) ? allowance.windows : [];
         const amounts = windows.map(w => {
-          const value = billingAllowanceText(w, allowance.unit);
+          const value = homeQuotaAllowanceText(w, allowance.unit);
           return value ? (w?.name ? w.name + ' ' : '') + value : '';
         }).filter(Boolean);
         if (direct) amounts.unshift((account.provider === 'loomy' ? '永久额度 ' : '') + direct);
@@ -15876,6 +16626,14 @@ async function removeCustomProvider(id) {
       if (entry?.errorKind === 'sign_in_required') return '需重新登录';
       if (entry?.errorKind) return '额度暂不可用';
       return homeQuotaBusy ? '正在读取…' : '等待读取';
+    }
+
+    function homeQuotaIsStacked(item) {
+      if (item.amount !== null) return false;
+      if (item.provider === 'catpaw' && item.errorKind === 'sign_in_required' && item.id) return false;
+      if (Array.isArray(item.chips) && item.chips.length > 0) return true;
+      const txt = String(item.value || '');
+      return txt.includes(' · ') || txt.length > 12;
     }
 
     const homeQuotaExpandedGroups = new Set();
@@ -16096,16 +16854,50 @@ async function removeCustomProvider(id) {
     }
 
     function homeQuotaValueNode(item) {
-      if (item.provider === 'catpaw' && item.errorKind === 'sign_in_required' && item.id) {
-        return catPawReloginButton(item.id);
-      }
+      const relogin = item.provider === 'catpaw' && item.errorKind === 'sign_in_required' && item.id
+        ? catPawReloginButton(item.id) : null;
       if (item.amount !== null) {
         const val = document.createElement('span'); val.className = 'hq-val';
         val.append(document.createTextNode(homeQuotaFormat.format(item.amount)));
         const unit = document.createElement('span'); unit.className = 'hq-unit';
         unit.textContent = item.stale ? '积分 · 上次' : '积分';
+        if (!relogin && item.errorKind === 'sign_in_required') unit.textContent += ' · 需重新登录';
         val.append(unit);
+        if (relogin) val.append(relogin);
         return val;
+      }
+      if (relogin) return relogin;
+      if (Array.isArray(item.chips) && item.chips.length > 0) {
+        const box = document.createElement('div');
+        box.className = 'hq-chips';
+        item.chips.forEach(c => {
+          const chip = document.createElement('span');
+          chip.className = 'hq-chip';
+          if (c.name) {
+            const nm = document.createElement('span');
+            nm.className = 'hq-chip-name';
+            nm.textContent = c.name;
+            chip.append(nm);
+          }
+          const vl = document.createElement('span');
+          vl.className = 'hq-chip-val';
+          vl.textContent = c.val;
+          chip.append(vl);
+          box.append(chip);
+        });
+        if (item.stale) {
+          const note = document.createElement('span');
+          note.className = 'hq-chip';
+          note.textContent = '上次结果';
+          box.append(note);
+        }
+        if (item.stale && item.errorKind === 'sign_in_required') {
+          const err = document.createElement('span');
+          err.className = 'hq-chip hq-chip-err';
+          err.textContent = '需重新登录';
+          box.append(err);
+        }
+        return box;
       }
       const badge = document.createElement('span');
       const txt = item.value;
@@ -16133,7 +16925,10 @@ async function removeCustomProvider(id) {
         const errorKind = saved?.errorKind || '';
         if (errorKind === 'sign_in_required') attention++;
         const pctWindows = amount === null ? homeQuotaPercentWindows(saved) : [];
-        const value = homeQuotaValue(account, saved, amount) + (saved?.stale && saved.allowance ? ' · 上次结果' : '');
+        const chips = amount === null ? homeQuotaChips(account, saved, amount) : [];
+        const staleLabel = saved?.stale && saved.allowance ? ' · 上次结果' : '';
+        const authLabel = staleLabel && errorKind === 'sign_in_required' ? ' · 需重新登录' : '';
+        const value = homeQuotaValue(account, saved, amount) + staleLabel + authLabel;
         const displayName = (!account.hasLabel && saved?.displayName) ? saved.displayName : account.name;
         return {
           provider: account.provider,
@@ -16145,6 +16940,7 @@ async function removeCustomProvider(id) {
           stale: !!(saved?.stale && saved.allowance),
           errorKind,
           pctWindows,
+          chips,
           value
         };
       });
@@ -16239,6 +17035,7 @@ async function removeCustomProvider(id) {
             if (tail) shown = it.name + ' (' + tail + ')';
           }
           a.textContent = shown;
+          if (homeQuotaIsStacked(it)) r.classList.add('is-stacked');
           r.append(a, homeQuotaValueNode(it));
           return r;
         };
@@ -16308,6 +17105,7 @@ async function removeCustomProvider(id) {
           const a = document.createElement('span'); a.className = 'hq-single-a'; a.textContent = item.name;
           left.append(p, a);
           main.append(iconNode(item.provider, item.shortLabel, false), left);
+          if (homeQuotaIsStacked(item)) row.classList.add('is-stacked');
           row.append(main, homeQuotaValueNode(item));
           li.append(row);
         });
@@ -16328,6 +17126,29 @@ async function removeCustomProvider(id) {
       return !document.hidden && overview?.classList.contains('active') && !document.getElementById('overview-main-view')?.hidden;
     }
 
+    function homeQuotaTransientFailure(row) {
+      return row?.errorKind === 'unavailable' && ['timeout','network','dns','refused'].includes(row.failureKind);
+    }
+
+    async function readHomeQuotaProvider(provider, accountIds = []) {
+      const filter = accountIds.map(id => '&accountId=' + encodeURIComponent(id)).join('');
+      let response;
+      try {
+        response = await fetch(API_BASE + '/api/providers/billing?provider=' + encodeURIComponent(provider) + filter, {cache:'no-store'});
+      } catch (_) { return {retryDelay:250}; }
+      if (!response.ok) {
+        const busy = response.status === 409 && response.headers?.get('Retry-After') === '1';
+        return {retryDelay:busy ? 1000 : [408,502,503,504].includes(response.status) ? 250 : 0};
+      }
+      try {
+        const data = await response.json();
+        if (data.ok === true && data.provider === provider && Array.isArray(data.accounts)) {
+          return {rows:new Map(data.accounts.filter(a => a && typeof a.accountId === 'string').map(a => [a.accountId,a]))};
+        }
+      } catch (_) { /* Invalid data does not establish a transient failure. */ }
+      return {};
+    }
+
     async function refreshHomeQuota(manual = false) {
       if (typeof gatewayRunning === 'undefined' || !document.getElementById('home-quota')) return;
       const accounts = homeQuotaAccounts();
@@ -16344,35 +17165,48 @@ async function removeCustomProvider(id) {
       homeQuotaBusy = true;
       renderHomeQuota(accounts);
       const queue = providers.values();
+      const providerCurrent = provider => current() && (provider !== 'catpaw' || catPawRevision === catPawBalanceRevision);
+      const currentAccounts = provider => homeQuotaAccounts().filter(a => a.readable && a.provider === provider);
+      const apply = (result, selected) => {
+        for (const account of selected) {
+          const row = result.rows?.get(account.id);
+          const previous = homeQuotaCache.get(account.key);
+          const errorKind = row?.errorKind || 'unavailable';
+          const displayName = (typeof row?.displayName === 'string' && row.displayName.trim())
+            ? row.displayName.trim()
+            : (previous?.displayName || '');
+          if (row?.allowance && !row.errorKind) {
+            const now = Date.now();
+            const at = row.allowance.observedAt;
+            const observed = typeof at === 'number' && Number.isFinite(at) && at > 0 && at <= now ? at : now;
+            if (previous?.observed > observed) continue;
+            homeQuotaCache.set(account.key,{allowance:row.allowance,displayName,observed});
+          } else if (previous?.allowance) {
+            homeQuotaCache.set(account.key,{...previous,displayName,stale:true,errorKind});
+          } else homeQuotaCache.set(account.key,{errorKind,displayName});
+        }
+      };
       const read = async () => {
         for (const provider of queue) {
           if (!current()) return;
-          let rows = null;
-          try {
-            const response = await fetch(API_BASE + '/api/providers/billing?provider=' + encodeURIComponent(provider), {cache:'no-store'});
-            const data = await response.json();
-            if (response.ok && data.ok === true && data.provider === provider && Array.isArray(data.accounts)) {
-              rows = new Map(data.accounts.filter(a => a && typeof a.accountId === 'string').map(a => [a.accountId,a]));
-            }
-          } catch (_) { /* Retain known balances with their original observation time. */ }
-          if (!current()) return;
-          if (provider === 'catpaw' && catPawRevision !== catPawBalanceRevision) continue;
-          const active = new Set(homeQuotaAccounts().map(a => a.key));
-          for (const account of accounts) {
-            if (account.provider !== provider || !active.has(account.key)) continue;
-            const row = rows?.get(account.id);
-            const previous = homeQuotaCache.get(account.key);
-            const errorKind = row?.errorKind || 'unavailable';
-            const displayName = (typeof row?.displayName === 'string' && row.displayName.trim())
-              ? row.displayName.trim()
-              : (previous?.displayName || '');
-            if (row?.allowance && !row.errorKind) {
-              const at = row.allowance.observedAt;
-              homeQuotaCache.set(account.key,{allowance:row.allowance,displayName,observed:typeof at === 'number' && Number.isFinite(at) && at > 0 && at <= Date.now() ? at : Date.now()});
-            } else if (previous?.allowance && !['sign_in_required','unsupported','not_provided','key_not_supported'].includes(errorKind)) {
-              homeQuotaCache.set(account.key,{...previous,displayName,stale:true,errorKind});
-            } else homeQuotaCache.set(account.key,{errorKind,displayName});
-          }
+          const original = accounts.filter(a => a.readable && a.provider === provider);
+          const originalKeys = new Set(original.map(a => a.key));
+          const active = () => currentAccounts(provider).filter(a => originalKeys.has(a.key));
+          const result = await readHomeQuotaProvider(provider);
+          if (!providerCurrent(provider)) continue;
+          const selected = active();
+          apply(result, selected);
+          if (!homeQuotaVisible()) continue;
+          const retryKeys = new Set(selected.filter(a => result.retryDelay || homeQuotaTransientFailure(result.rows?.get(a.id))).map(a => a.key));
+          if (!retryKeys.size) continue;
+          renderHomeQuota(homeQuotaAccounts());
+          await new Promise(resolve => setTimeout(resolve, result.retryDelay || 250));
+          const pending = () => active().filter(a => retryKeys.has(a.key));
+          if (!providerCurrent(provider) || !homeQuotaVisible() || !pending().length) continue;
+          const batch = pending().slice(0, 32);
+          const retry = await readHomeQuotaProvider(provider, batch.map(a => a.id));
+          const retried = new Set(batch.map(a => a.key));
+          if (providerCurrent(provider)) apply(retry, pending().filter(a => retried.has(a.key)));
         }
       };
       try { await Promise.all([read(),read(),read()]); }
@@ -21759,7 +22593,7 @@ async function removeCustomProvider(id) {
       function open(source, content, actions = false) {
         if (current?.source === source && !current.closing) return dismiss();
         dismiss(false, false);
-        const root = source.closest('#account-manage-modal') || source.closest('.custom-api-overlay') || document.body;
+        const root = source.closest('#account-manage-modal') || source.closest('#csv-export-backdrop') || source.closest('.custom-api-overlay') || document.body;
         const overlay = document.createElement('div');
         overlay.className = 'glass-menu-overlay';
         const frame = document.createElement('div');
@@ -22372,6 +23206,77 @@ async function removeCustomProvider(id) {
         <button id="dup-btn-force" class="btn btn-outline" style="flex:1; justify-content:center; border-radius:20px; font-size:0.8rem; padding:9px 0; color:#fbbf24; border-color:rgba(245,158,11,0.4); background:rgba(245,158,11,0.10);" onclick="forceAddDuplicate()">仍然添加</button>
       </div>
       <div style="text-align:center; font-size:0.7rem; color:var(--text-muted); padding-bottom:14px;">回车 / 返回键 = 取消（安全默认）</div>
+    </div>
+  </div>
+
+  <!-- 治理页 CSV 日志导出底部面板（SAF 系统文件选择器保存） -->
+  <div id="csv-export-backdrop" class="csv-export-backdrop" role="dialog" aria-modal="true" aria-labelledby="csv-export-title" hidden onclick="if (event.target === this) closeCsvExportModal();">
+    <div class="csv-export-sheet">
+      <div class="csv-sheet-handle" aria-hidden="true"></div>
+      <div class="csv-sheet-head">
+        <div>
+          <h2 id="csv-export-title" class="csv-sheet-title">导出 CSV 日志</h2>
+          <p class="csv-sheet-sub">按时间与内容筛选导出，由系统选择保存位置</p>
+        </div>
+        <button type="button" class="csv-sheet-close" aria-label="关闭导出面板" onclick="closeCsvExportModal()">✕</button>
+      </div>
+
+      <div class="csv-sec">
+        <div class="csv-sec-label"><span>导出内容</span></div>
+        <div class="csv-seg" id="csv-scope-seg" role="group" aria-label="导出内容" style="--seg-n:3;--seg-idx:0">
+          <span class="csv-seg-pill" aria-hidden="true"></span>
+          <button type="button" class="csv-seg-btn" data-csv-scope="all" aria-pressed="true" onclick="setCsvExportScope('all')">调用流水</button>
+          <button type="button" class="csv-seg-btn" data-csv-scope="failed" aria-pressed="false" onclick="setCsvExportScope('failed')">仅失败诊断</button>
+          <button type="button" class="csv-seg-btn" data-csv-scope="summary" aria-pressed="false" onclick="setCsvExportScope('summary')">用量汇总</button>
+        </div>
+      </div>
+
+      <div class="csv-collapse" id="csv-group-collapse" aria-hidden="true">
+        <div class="csv-collapse-inner">
+          <div class="csv-sec-label"><span>汇总维度</span></div>
+          <div class="csv-seg" id="csv-group-seg" role="group" aria-label="汇总维度" style="--seg-n:2;--seg-idx:0">
+            <span class="csv-seg-pill" aria-hidden="true"></span>
+            <button type="button" class="csv-seg-btn" data-csv-group="model" aria-pressed="true" onclick="setCsvExportGroup('model')">按模型汇总</button>
+            <button type="button" class="csv-seg-btn" data-csv-group="provider" aria-pressed="false" onclick="setCsvExportGroup('provider')">按供应商汇总</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="csv-sec">
+        <div class="csv-sec-label"><span>时间范围</span></div>
+        <div class="csv-range-grid" id="csv-range-grid" role="group" aria-label="导出时间范围">
+          <button type="button" class="csv-range-pill" data-csv-range="today" aria-pressed="false" onclick="setCsvExportRange('today')">今天</button>
+          <button type="button" class="csv-range-pill" data-csv-range="1d" aria-pressed="true" onclick="setCsvExportRange('1d')">近 1 天</button>
+          <button type="button" class="csv-range-pill" data-csv-range="7d" aria-pressed="false" onclick="setCsvExportRange('7d')">近 7 天</button>
+          <button type="button" class="csv-range-pill" data-csv-range="30d" aria-pressed="false" onclick="setCsvExportRange('30d')">近 30 天</button>
+          <button type="button" class="csv-range-pill" data-csv-range="day" aria-pressed="false" onclick="setCsvExportRange('day')">指定日期</button>
+          <button type="button" class="csv-range-pill" data-csv-range="all" aria-pressed="false" onclick="setCsvExportRange('all')">全部</button>
+        </div>
+      </div>
+
+      <div class="csv-collapse" id="csv-day-collapse" aria-hidden="true">
+        <div class="csv-collapse-inner">
+          <div class="csv-sec-label"><label for="csv-export-day">选择日期（设备本地 00:00–23:59）</label></div>
+          <input type="date" id="csv-export-day" class="csv-field" onchange="onCsvExportDayChange(this.value)">
+        </div>
+      </div>
+
+      <div class="csv-sec">
+        <div class="csv-sec-label"><label for="csv-export-provider">供应商筛选</label></div>
+        <select id="csv-export-provider" class="csv-field" onchange="onCsvExportProviderChange(this.value)">
+          <option value="">全部供应商</option>
+        </select>
+      </div>
+
+      <div class="csv-preview">
+        <div id="csv-preview-main" class="csv-preview-main">近 1 天 · 全部调用流水 · 全部供应商</div>
+        <div id="csv-preview-file" class="csv-preview-file">allin-usage-1d.csv</div>
+      </div>
+
+      <div class="csv-actions">
+        <button type="button" class="csv-btn-cancel" onclick="closeCsvExportModal()">取消</button>
+        <button type="button" class="csv-btn-submit" id="csv-export-submit" onclick="submitCsvExport()">选择保存位置并导出</button>
+      </div>
     </div>
   </div>
 

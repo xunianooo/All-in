@@ -46,11 +46,16 @@ public final class QoderStream {
     private static Failure failure(int status, String body, boolean sent) throws IOException {
         try {
             JSONObject f = QoderFailurePolicy.failure(status, body);
-            // A range refusal names the ceiling; keep it so the caller can ask once more at it
-            // instead of throwing a history away or guessing a number.
+            String message = f.optString("error", "Qoder request failed");
+            // A validation response can authorize a corrected request. Range text in a
+            // queue response or an upstream failure cannot establish that the request was rejected.
+            int cap = 0;
+            boolean validationOrAuthRefusal = status == 400 || status == 401 || status == 403 || status == 422;
+            if (validationOrAuthRefusal && "Qoder refused the request max_tokens".equals(message)) {
+                cap = QoderFailurePolicy.rangeCap(body);
+            }
             return new Failure(f.optInt("status", 502), f.optInt("qoder_code", 0),
-                    f.optInt("retry_after", 0), QoderFailurePolicy.rangeCap(body), sent,
-                    f.optString("error", "Qoder request failed"));
+                    f.optInt("retry_after", 0), cap, sent, message);
         } catch (Exception ex) {
             throw new IOException("Invalid Qoder failure");
         }
@@ -206,7 +211,7 @@ public final class QoderStream {
     private static final class Call {
         String id = "", name = "";
         int outputIndex = -1; // Assigned when its first name is given, as npm events().
-        boolean emitted; int sentArgs;
+        boolean emitted, evicted; int sentArgs;
         final StringBuilder args = new StringBuilder();
     }
 
@@ -317,6 +322,7 @@ public final class QoderStream {
                 Call call = calls.get(index);
                 String id = stringField(item, "id"), type = stringField(item, "type");
                 if (call == null || (!id.isEmpty() && !call.id.isEmpty() && !call.id.equals(id))) {
+                    if (call != null) call.evicted = true;
                     if (begunCalls.size() >= 128) throw new IOException("Too many Qoder tools");
                     call = new Call(); calls.put(index, call); begunCalls.add(call);
                 }
@@ -428,7 +434,21 @@ public final class QoderStream {
             JSONArray result = new JSONArray();
             Set<String> ids = new HashSet<>();
             int index = 0;
-            List<Call> allCalls = new ArrayList<>(begunCalls);
+            List<Call> allCalls = new ArrayList<>();
+            int droppedNameless = 0;
+            for (Call call : begunCalls) {
+                // qfmodel 偶发在流尾附带未命名的残缺原生 tool_call（plugins#579）：
+                // 若此前已向客户端输出正文/思考/合法工具，丢弃该从未发出的残缺 call 以保全整轮回答；
+                // 若整轮无任何有效输出，则交由下方判为协议失败供网关重试或切号。
+                if (!call.emitted && !call.evicted && call.name.trim().isEmpty()) {
+                    droppedNameless++;
+                    continue;
+                }
+                allCalls.add(call);
+            }
+            if (droppedNameless > 0 && !business && allCalls.isEmpty() && textCalls.isEmpty()) {
+                throw new IOException("Qoder native tool call has no name");
+            }
             // A nameless earlier fragment may be named after a later call. The
             // upstream emits first-named calls first, not raw index/arrival order.
             allCalls.sort((a,b) -> Integer.compare(a.outputIndex,b.outputIndex));
@@ -445,7 +465,10 @@ public final class QoderStream {
             }
             checkToolChoice(result);
             if (original!=null && "required".equals(original.opt("tool_choice")) && result.length()==0) throw new IOException("Qoder omitted required tool");
-            if (finish.equals("tool_calls") && result.length() == 0) throw new IOException("Missing Qoder tool calls");
+            if (finish.equals("tool_calls") && result.length() == 0) {
+                if (droppedNameless > 0 && business) finish = "stop";
+                else throw new IOException("Missing Qoder tool calls");
+            }
             if (result.length() > 0 && finish.equals("length")) throw new IOException("Qoder tool call truncated");
             if (!finish.equals("stop") && !finish.equals("length") && !finish.equals("tool_calls") && !finish.equals("content_filter")) finish="stop";
             for(Call call:allCalls)forwardTool(call,out); // flush only any withheld Unicode tail; never duplicate the whole batch

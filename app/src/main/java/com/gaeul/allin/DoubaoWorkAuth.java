@@ -293,6 +293,7 @@ public final class DoubaoWorkAuth {
         else if (code == 710010202L || code == 710020202L) { status = 400; ourCode = "invalid_param"; }
         else if (code == 710022004L) { status = 403; ourCode = "captcha_required"; }
         else if (code == 710012004L) { status = 429; ourCode = "rate_limited"; }
+        else if (code == 710010702L) { status = 403; ourCode = "checkin_rejected"; }
 
         JSONObject decision = readDecision(payload);
         boolean challenge = (code == 710022004L) || (code == 710012004L && decision != null);
@@ -314,6 +315,8 @@ public final class DoubaoWorkAuth {
             hint = "豆包拒绝了请求参数（常见原因为单条内容超长），请精简上下文后重试";
         } else if ("rate_limited".equals(ourCode)) {
             hint = "豆包侧限流，请稍后再试";
+        } else if ("checkin_rejected".equals(ourCode)) {
+            hint = "签到只能在豆包电脑版完成，网页接口会被服务端拒绝，网关仅显示状态不代签";
         } else {
             hint = "";
         }
@@ -749,10 +752,16 @@ public final class DoubaoWorkAuth {
         return val < 1_000_000_000_000L ? val * 1000L : val;
     }
 
-    /** Best-effort temporary conversation cleanup (conversation_type=3) so sidebar stays clean. */
+    /** Enqueue cleanup for the legacy gateway callback. */
     public static void deleteConversationBestEffort(JSONObject account, String conversationId,
                                                     ConnectionFactory factory, String baseUrlOverride) {
-        if (account == null || conversationId == null || !conversationId.matches("[1-9][0-9]*")) return;
+        DoubaoWorkContext.enqueueCleanup(() -> deleteConversationOnWorker(account, conversationId, factory, baseUrlOverride));
+    }
+
+    /** Use from the context's cleanup worker with an account snapshot and an owned ID. */
+    static void deleteConversationOnWorker(JSONObject account, String conversationId,
+                                           ConnectionFactory factory, String baseUrlOverride) {
+        if (account == null || conversationId == null || !conversationId.matches("[1-9][0-9]{0,39}")) return;
         try {
             JSONObject uplink = new JSONObject()
                     .put("cmd", 4171)
@@ -777,8 +786,7 @@ public final class DoubaoWorkAuth {
                 byte[] bytes = uplink.toString().getBytes(StandardCharsets.UTF_8);
                 conn.setFixedLengthStreamingMode(bytes.length);
                 try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
-                int code = conn.getResponseCode();
-                readText(code >= 400 ? conn.getErrorStream() : conn.getInputStream(), 8192);
+                conn.getResponseCode();
             } finally {
                 conn.disconnect();
             }

@@ -17,18 +17,28 @@ final class RaccoonThinking {
         JSONArray levels=thinking==null?null:thinking.optJSONArray("display_levels");
         if(levels==null)return;
         TreeMap<Integer,String> allowed=new TreeMap<>();
+        java.util.HashMap<String,String> byLabel=new java.util.HashMap<>();
         for(int i=0;i<levels.length();i++) {
             JSONObject level=levels.optJSONObject(i);
             if(level==null)continue;
             String value=level.optString("value",level.optString("level", "")).trim();
-            if(value.matches("(?i)level[_-]?[1-5]"))allowed.put(value.charAt(value.length()-1)-'0',value);
+            if(value.matches("(?i)level[_-]?[1-5]")) {
+                allowed.put(value.charAt(value.length()-1)-'0',value);
+                String label=level.optString("label","").trim().toLowerCase(Locale.ROOT);
+                if(!label.isEmpty()&&!byLabel.containsKey(label))byLabel.put(label,value);
+            }
         }
         if(allowed.isEmpty())return;
         String effort=payload.optString("reasoning_effort", "").trim().toLowerCase(Locale.ROOT);
         payload.remove("reasoning_effort");
+        if("none".equals(effort)||"off".equals(effort)||"disabled".equals(effort)) {
+            payload.remove("raccoon_thinking_level");
+            return;
+        }
+        String labelled=byLabel.get(effort);
+        if(labelled!=null) { payload.put("raccoon_thinking_level",labelled); return; }
         int requested;
         switch(effort) {
-            case "none": case "off": case "disabled": payload.remove("raccoon_thinking_level"); return;
             case "minimal": requested=1; break;
             case "low": requested=2; break;
             case "medium": requested=3; break;

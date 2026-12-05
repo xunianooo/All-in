@@ -103,7 +103,7 @@ final class AccountPoolPolicy {
             if(account==null)continue;
             for(String field:new String[]{"token","access"}) {String token=value(account,field);if(!token.isEmpty())owned.add(token);}
             String token=value(account,"access");if(token.isEmpty())token=value(account,"token");
-            if(AccountGenerations.enabled(account) && !token.isEmpty())result.add(account);
+            if(AccountGenerations.enabled(account) && (!token.isEmpty() || ZCodeAuth.hasPatLocation(account)))result.add(account);
         }
         JSONArray keys=provider.optJSONArray("keys");
         String providerId=provider.optString("id","");

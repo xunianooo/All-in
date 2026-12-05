@@ -36,6 +36,10 @@ public final class ZCodeGiftPolicyHttpTest {
                     received[0]=request.toString("UTF-8"); calls.incrementAndGet(); String m=mode[0]; if (m.startsWith("busy")) { bodies.add(received[0]); times.add(System.nanoTime()); }
                     int status=m.equals("redirect")?302:(m.equals("rate") || m.startsWith("busy"))?429:m.equals("ok") || m.equals("slow")?200:405;
                     String text=m.equals("busyusage")?"{\"code\":3008,\"usage\":{\"input_tokens\":1}}":m.startsWith("busy")?"{\"code\":3008}":m.equals("3012")?"{\"code\":3012}":m.equals("edge")?"<html>errors.aliyun.com</html>":m.equals("huge")?new String(new char[70000]).replace('\0','x'):m.equals("ok")?"{\"content\":[]}":m.equals("rate")?"{\"error\":{\"code\":42901,\"message\":\"secret-token prompt\"}}":"plain";
+                    if (m.equals("version200") || m.equals("version202")) {
+                        status = m.equals("version200") ? 200 : 202;
+                        text = "{\"code\":0,\"msg\":\"\"}";
+                    }
                     byte[] data=text.getBytes("UTF-8"); String extra="";
                     if (m.equals("busygzip") || m.equals("busytruncated")) { ByteArrayOutputStream b=new ByteArrayOutputStream(); GZIPOutputStream z=new GZIPOutputStream(b); z.write("{\"code\":3008}".getBytes("UTF-8")); z.close(); data=b.toByteArray(); if(m.equals("busytruncated")) data=java.util.Arrays.copyOf(data,data.length-4); extra="Content-Encoding: gzip\r\n"; }
                     if (m.equals("gzip")) { ByteArrayOutputStream b=new ByteArrayOutputStream(); GZIPOutputStream z=new GZIPOutputStream(b); z.write("{\"code\":3012}".getBytes("UTF-8")); z.close(); data=b.toByteArray(); extra="Content-Encoding: gzip\r\n"; }
@@ -94,7 +98,17 @@ public final class ZCodeGiftPolicyHttpTest {
             check(budget.status==429 && calls.get()==budgetBefore+1,"insufficient budget preserves 429"); shortBudget.close();
             mode[0]="edge"; check(ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,false).edge,"edge");
             check(ZCodeGift.openStream("other","device","zai","m",request,"sess",3000,false).held,"edge network scope");
-            ZCodeGift.resetCooldownForTests(); mode[0]="ok"; JSONObject empty=new JSONObject("{\"messages\":[]}");
+            ZCodeGift.resetCooldownForTests();
+            mode[0]="version200";
+            ZCodeGift.Stream version=ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,false);
+            check(version.status==400 && version.sends==1 && !version.refused && version.is==null
+                    && "invalid_request_error".equals(new JSONObject(version.errorBody).getJSONObject("error").getString("type"))
+                    && ZCodeGift.hold("token","device",null)==null,"empty 200 returns version error without retry or cooldown");
+            mode[0]="version202";
+            ZCodeGift.Stream accepted=ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,false);
+            check(accepted.status==202 && accepted.is!=null,"other successful statuses retain their original status");
+            accepted.is.close();
+            mode[0]="ok"; JSONObject empty=new JSONObject("{\"messages\":[]}");
             ZCodeGift.Stream ok=ZCodeGift.openStream("token","device","zai","m",empty,"sess",3000,false);
             JSONObject uid=new JSONObject(new JSONObject(received[0]).getJSONObject("metadata").getString("user_id"));
             check(uid.getString("session_id").equals(sid[0]),"generated session matches"); ok.is.close();

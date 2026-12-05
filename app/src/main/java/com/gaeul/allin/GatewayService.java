@@ -3,6 +3,8 @@ package com.gaeul.allin;
 import android.app.*;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
@@ -249,6 +251,13 @@ public class GatewayService extends Service {
         catch (Throwable t) { return false; }
     }
 
+    static void signalTokenMaintenanceOnResume() {
+        GatewayService service = current;
+        if (service == null || service.disposed) return;
+        GatewayServer gateway = service.server;
+        if (gateway != null) gateway.signalTokenMaintenance();
+    }
+
     public static boolean requestHealthCheck(Context context, String reason) {
         if (context == null || !isGatewayEnabled(context)) return false;
         GatewayService instance = current;
@@ -458,6 +467,7 @@ public class GatewayService extends Service {
                 becameRunning = !running && aliveNow;
                 running = aliveNow;
             }
+            startHealthyTokenMaintenance(own);
             if (becameRunning) notifyStateChanged();
             return;
         }
@@ -591,6 +601,7 @@ public class GatewayService extends Service {
                                 shouldNotify = true;
                             }
                         }
+                        startHealthyTokenMaintenance(candidate);
                     } else if (!disposed && isGatewayEnabled(this)) {
                         boolean conflict = "IdentityMismatch".equals(immediate.error)
                                 || ("HttpStatus".equals(immediate.error) && (immediate.code == 401 || immediate.code == 403 || immediate.code == 404));
@@ -926,6 +937,27 @@ public class GatewayService extends Service {
         }
     }
 
+    private void startHealthyTokenMaintenance(GatewayServer gateway) {
+        if (!disposed && running && server == gateway) {
+            gateway.startTokenMaintenance(() -> tokenMaintenanceNetworkReady(gateway));
+        }
+    }
+
+    private boolean tokenMaintenanceNetworkReady(GatewayServer gateway) {
+        if (disposed || !running || server != gateway || !isGatewayEnabled(this)) return false;
+        try {
+            ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+            return connectivity != null && validatedInternet(connectivity.getNetworkCapabilities(connectivity.getActiveNetwork()));
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean validatedInternet(NetworkCapabilities capabilities) {
+        return capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+
     private void registerNetworkCallback() {
         if (Build.VERSION.SDK_INT < 24) return;
         try {
@@ -934,19 +966,32 @@ public class GatewayService extends Service {
             if (cm == null) return;
             android.net.ConnectivityManager.NetworkCallback cb = new android.net.ConnectivityManager.NetworkCallback() {
                 private android.net.Network latest;
+                private boolean validated;
                 @Override
                 public synchronized void onAvailable(android.net.Network network) {
                     if (disposed) return;
                     latest = network;
+                    validated = false;
                     networkAvailable = true;
                     networkHandler.removeCallbacks(networkCheck);
                     networkHandler.postDelayed(networkCheck, 750L);
                 }
 
                 @Override
+                public synchronized void onCapabilitiesChanged(android.net.Network network, NetworkCapabilities capabilities) {
+                    if (disposed || !network.equals(latest)) return;
+                    boolean available = validatedInternet(capabilities);
+                    boolean recovered = !validated && available;
+                    validated = available;
+                    GatewayServer gateway = server;
+                    if (recovered && gateway != null) gateway.signalTokenMaintenance();
+                }
+
+                @Override
                 public synchronized void onLost(android.net.Network network) {
                     if (disposed || !network.equals(latest)) return;
                     latest = null;
+                    validated = false;
                     networkAvailable = false;
                     networkHandler.removeCallbacks(networkCheck);
                 }
@@ -1016,7 +1061,12 @@ public class GatewayService extends Service {
                     try {
                         if(!java.security.MessageDigest.isEqual(expectedHash,AccountTransferCodec.digest(bytes)))throw AccountTransferCodec.invalid("账号已变化，请重新选择导出");
                         com.gaeul.allin.json.JSONObject config=new com.gaeul.allin.json.JSONObject(new String(bytes,java.nio.charset.StandardCharsets.UTF_8));
-                        java.util.Map<String,String> fences=AccountTransferProtection.read(new java.io.File(app.getFilesDir(),AccountTransferProtection.FILE));
+                        java.util.Map<String,String> fences;
+                        try {
+                            fences=AccountTransferProtection.readAllFromDirectory(app.getFilesDir());
+                        } catch(java.io.IOException damaged) {
+                            throw AccountTransferCodec.invalid("刷新保护文件无法完整读取，暂不能安全导出账号");
+                        }
                         com.gaeul.allin.json.JSONObject decorated=AccountTransferProtection.decorate(config,fences);
                         return AccountTransferCodec.export(AccountTransferProtection.decorateMiniMax(decorated,selected,new MiniMaxRefreshJournal(app.getFilesDir())),selected,now);
                     } finally {java.util.Arrays.fill(bytes,(byte)0);}
@@ -1075,11 +1125,28 @@ public class GatewayService extends Service {
                             new java.io.File(app.getFilesDir(), "config.json"), hash, damaged);
                 }
             }
+            public byte[] readProtectionForBackup(byte[] config) throws Exception {
+                synchronized (ENGINE_SERIAL) {
+                    GatewayService s = current;
+                    if (PENDING_STOPS.get() != 0) throw new IllegalStateException("gateway stopping");
+                    GatewayServer own = s == null ? null : s.server;
+                    return own != null
+                            ? own.captureBackupProtection(config)
+                            : BackupProtectionState.capture(app.getFilesDir(), config);
+                }
+            }
+            public String classifyRestoreMode(byte[] protection) {
+                return BackupProtectionState.classifyRestoreMode(app.getFilesDir(), protection);
+            }
             public void restoreIfUnchanged(byte[] hash, byte[] replacement, byte[] rollback) throws Exception {
+                restoreIfUnchanged(hash, replacement, null, rollback);
+            }
+            public void restoreIfUnchanged(byte[] hash, byte[] replacement, final byte[] protection, byte[] rollback) throws Exception {
                 synchronized (ENGINE_SERIAL) {
                     final GatewayService owner = current;
                     if (PENDING_STOPS.get() != 0) throw new IllegalStateException("gateway stopping");
                     com.gaeul.allin.json.JSONObject restoreConfig = EncryptedConfigBackup.validateConfig(replacement);
+                    if (protection != null) BackupProtectionState.validate(protection);
                     Object restoreNetwork = restoreConfig.opt("network");
                     if (restoreConfig.has("network") && !(restoreNetwork instanceof com.gaeul.allin.json.JSONObject))
                         throw new IllegalArgumentException("network config");
@@ -1131,8 +1198,12 @@ public class GatewayService extends Service {
                         }
                     };
                     try {
+                        final byte[] incomingConfig = replacement;
                         new BackupRestoreTransaction(config, new java.io.File(app.getFilesDir(), "config-rollback.aibk"),
-                                engine, stage -> { }).apply(hash, replacement, rollback);
+                                engine, stage -> { }).apply(hash, replacement, rollback,
+                                protection != null
+                                        ? () -> BackupProtectionState.mergeMonotonically(app.getFilesDir(), incomingConfig, protection)
+                                        : () -> BackupProtectionState.fenceLegacyBackupOneUseTokens(app.getFilesDir(), incomingConfig));
                     } catch (Exception failure) {
                         if (owner != null) {
                             synchronized (owner.lifecycle) {

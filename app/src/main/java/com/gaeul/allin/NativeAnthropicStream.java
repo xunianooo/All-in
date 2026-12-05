@@ -19,6 +19,7 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         default void onFailure(String lastEvent, String reason, Throwable cause) {}
     }
     private static final int MAX_FRAME = 4 * 1024 * 1024;
+    private static final int MAX_OPEN_BLOCKS = 128;
     private static final byte[] ERROR = ("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"upstream_error\",\"message\":\"Invalid or incomplete upstream stream\"}}\n\n").getBytes(StandardCharsets.UTF_8);
     private final InputStream upstream;
     private final PrivacyMasker.Session session;
@@ -28,6 +29,7 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
     private boolean hasThinking, hasText, hasToolOrRefusal;
     private final Map<Integer, Block> blocks = new HashMap<>();
     private final Set<Integer> used = new HashSet<>();
+    private final StreamLoopGuard loopGuard = new StreamLoopGuard();
     private byte[] output = new byte[0];
     private int position;
     private volatile boolean closed;
@@ -35,7 +37,9 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
     private volatile String lastEvent = "";
     private volatile String failureReason = "";
     private volatile Throwable failureCause;
-    private boolean waitForDelivery, deliveryConfirmed, cleanupSucceeded;
+    private boolean waitForDelivery, deliveryConfirmed;
+    private boolean cleanupStarted;
+    private volatile boolean cleanupSucceeded;
     private final byte[] inputBuffer = new byte[8192];
     private int inputPosition, inputLimit;
     private int pushed = -1;
@@ -86,9 +90,7 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         synchronized (this) { if (closed) return; closed = true; }
         boolean success = false;
         try {
-            try { upstream.close(); }
-            finally { if (closeAction != null) closeAction.run(); }
-            cleanupSucceeded = true;
+            cleanupUpstream();
             success = finished && position >= output.length && stopReason;
         } finally {
             // NanoHTTPD closes a successfully read body inside send(), before the
@@ -96,16 +98,42 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
             if (!(cleanupSucceeded && success && waitForDelivery && !deliveryConfirmed)) complete(success);
         }
     }
+    private void cleanupUpstream() throws IOException {
+        synchronized (this) {
+            if (cleanupStarted) return;
+            cleanupStarted = true;
+        }
+        try { upstream.close(); }
+        finally { if (closeAction != null) closeAction.run(); }
+        cleanupSucceeded = true;
+    }
+
+    private static final class LoopDetectedException extends Exception {
+        LoopDetectedException(String message) { super(message); }
+    }
     private void fail() { fail("", null); }
     private void fail(String reason, Throwable cause) {
+        failWithBytes(reason, cause, ERROR);
+    }
+    private void failWithMessage(String reason, String message) {
+        byte[] payload = ERROR;
+        try {
+            JSONObject err = new JSONObject().put("type", "upstream_error").put("message", message);
+            JSONObject env = new JSONObject().put("type", "error").put("error", err);
+            payload = ("event: error\ndata: " + env.toString() + "\n\n").getBytes(StandardCharsets.UTF_8);
+        } catch (Exception ignored) { }
+        failWithBytes(reason, null, payload);
+    }
+    private void failWithBytes(String reason, Throwable cause, byte[] errBytes) {
         if (reason != null && !reason.isEmpty() && (this.failureReason == null || this.failureReason.isEmpty())) {
             this.failureReason = reason;
         }
         if (cause != null && this.failureCause == null) this.failureCause = cause;
-        output = ERROR; position = 0; finished = true; stopReason = false; complete(false);
+        output = errBytes; position = 0; finished = true; stopReason = false; complete(false);
     }
     private int nextByte() throws IOException {
         if (pushed >= 0) { int value = pushed; pushed = -1; return value; }
+        if (inputLimit < 0) return -1;
         if (inputPosition == inputLimit) {
             inputLimit = upstream.read(inputBuffer, 0, inputBuffer.length);
             inputPosition = 0;
@@ -203,13 +231,17 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         } else {
             if (!started) throw new Exception();
             if ("content_block_start".equals(type)) {
-                if (stopReason) throw new Exception();
+                if (stopReason || blocks.size() >= MAX_OPEN_BLOCKS) throw new Exception();
                 int i = index(obj); if (used.size() >= 65536 || !used.add(i)) throw new Exception();
                 JSONObject block = obj.getJSONObject("content_block"); String kind = string(block, "type");
                 Block state = new Block(kind, session); blocks.put(i, state);
-                if ("thinking".equals(kind)) hasThinking |= !block.optString("thinking", "").isEmpty();
-                else if ("text".equals(kind)) hasText |= !block.optString("text", "").isEmpty();
-                else hasToolOrRefusal = true;
+                if ("thinking".equals(kind) || "text".equals(kind)) {
+                    boolean thinking = "thinking".equals(kind);
+                    String initial = string(block, thinking ? "thinking" : "text");
+                    if (thinking) hasThinking |= !initial.isEmpty();
+                    else hasText |= !initial.isEmpty();
+                    checkLoop(thinking ? initial : null, thinking ? null : initial);
+                } else hasToolOrRefusal = true;
                 if ("tool_use".equals(kind)) {
                     JSONObject input = block.getJSONObject("input");
                     if (masking()) { String before = input.toString(); unmaskInput(input, session); changed = !before.equals(input.toString()); }
@@ -227,13 +259,19 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
                 if ("thinking_delta".equals(kind) || "signature_delta".equals(kind)) {
                     if (!"thinking".equals(state.type)) throw new Exception();
                     String value = string(delta, "thinking_delta".equals(kind) ? "thinking" : "signature");
-                    if ("thinking_delta".equals(kind) && !value.isEmpty()) hasThinking = true;
+                    if ("thinking_delta".equals(kind) && !value.isEmpty()) {
+                        hasThinking = true;
+                        checkLoop(value, null);
+                    }
                 }
                 if (!"text_delta".equals(kind) && !"thinking_delta".equals(kind)
                         && !"signature_delta".equals(kind)) hasToolOrRefusal = true;
                 if (field != null) {
                     String before = string(delta, field);
-                    if ("text_delta".equals(kind) && !before.isEmpty()) hasText = true;
+                    if ("text_delta".equals(kind) && !before.isEmpty()) {
+                        hasText = true;
+                        checkLoop(null, before);
+                    }
                     if (masking()) { String after = state.unmask.feed(before); if (!before.equals(after)) { delta.put(field, after); changed = true; } }
                 }
             } else if ("content_block_stop".equals(type)) {
@@ -275,6 +313,11 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         if (prefix != null) { byte[] combined = new byte[prefix.length + result.length]; System.arraycopy(prefix, 0, combined, 0, prefix.length); System.arraycopy(result, 0, combined, prefix.length, result.length); result = combined; }
         return result;
     }
+    private void checkLoop(String thinking, String text) throws LoopDetectedException {
+        StreamLoopGuard.Trip trip = loopGuard.feed(thinking, text);
+        if (trip != null) throw new LoopDetectedException(trip.diagnosticMessage());
+    }
+
     private static byte[] rewrite(String[] lines, JSONObject obj) {
         StringBuilder out = new StringBuilder(); boolean inserted = false;
         for (String line : lines) {
@@ -294,6 +337,11 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         if (position >= output.length) {
             if (finished) { complete(stopReason); return -1; }
             try { byte[] f = frame(); if (f == null) fail("premature_eof", null); else { output = process(f); position = 0; } }
+            catch (LoopDetectedException loop) {
+                if (closed) throw new IOException("stream closed", loop);
+                try { cleanupUpstream(); } catch (IOException | RuntimeException ignored) { }
+                failWithMessage("output_loop_detected", loop.getMessage());
+            }
             catch (IOException e) {
                 if (closed) throw new IOException("stream closed", e);
                 fail(GatewayServer.classifyStreamReason(e), e);

@@ -179,7 +179,11 @@ public final class CommercialKeyPool {
     public static Decision classify(int status, String code, String message, boolean handedOff) {
         if (handedOff || status<=0) return new Decision(false,false,Scope.NONE);
         String text=((code==null?"":code)+" "+(message==null?"":message)).toLowerCase(Locale.ROOT);
-        boolean invalid=contains(text,"invalid_request","invalid request","context_length","context length","context window","model_not_found","model not found","invalid model","invalid parameter");
+        boolean overflow=contains(text,"context_length","context length","context window");
+        boolean modelMissing=!overflow && contains(text,"invalid_model","invalid model","model_not_found","model not found","unknown model","model does not exist","no such model","unsupported_model","unsupported model","model_not_available","model unavailable","模型不存在","不认识的模型","无此模型");
+        if (modelMissing) return new Decision(false,status==400 || status==403 || status==404 || status==422,Scope.NONE);
+        boolean invalid=overflow || contains(text,"invalid parameter")
+                || ((status==400 || status==422) && contains(text,"invalid_request","invalid request"));
         if (invalid) return new Decision(false,false,Scope.NONE);
         boolean shared=contains(text,"organization","organisation","project","shared quota","provider outage","service unavailable","capacity","overloaded");
         boolean rate=status==429;

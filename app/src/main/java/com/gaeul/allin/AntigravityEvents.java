@@ -10,10 +10,27 @@ import java.nio.charset.StandardCharsets;
 /** Reads Code Assist data lines and standalone JSON errors appended to the stream. */
 final class AntigravityEvents implements AutoCloseable {
     private final BoundedSseReader reader;
+    private final int aggregateLimit;
+    private int aggregateChars;
     private String pending;
 
     AntigravityEvents(InputStream upstream) {
+        this(upstream, 0);
+    }
+
+    AntigravityEvents(InputStream upstream, int aggregateLimit) {
+        this.aggregateLimit = aggregateLimit;
         reader = new BoundedSseReader(new InputStreamReader(upstream, StandardCharsets.UTF_8));
+    }
+
+    private String readLine() throws IOException {
+        String line = reader.readLine();
+        if (line != null && aggregateLimit > 0) {
+            int cost = line.length() + 1;
+            if (cost > aggregateLimit - aggregateChars) throw new IOException("Antigravity completion exceeded the aggregate response limit");
+            aggregateChars += cost;
+        }
+        return line;
     }
 
     JSONObject next() throws IOException {
@@ -31,7 +48,7 @@ final class AntigravityEvents implements AutoCloseable {
     }
 
     private String takeLine() throws IOException {
-        if (pending == null) return reader.readLine();
+        if (pending == null) return readLine();
         String line = pending;
         pending = null;
         return line;
@@ -58,7 +75,7 @@ final class AntigravityEvents implements AutoCloseable {
             }
             if (quoted || depth <= 0) return object(body.toString());
             if (depth > 64) throw new IOException("Antigravity error frame exceeds the nesting limit");
-            line = reader.readLine();
+            line = readLine();
             if (line != null && (line.startsWith("data:") || line.startsWith("event:") || line.startsWith(":"))) {
                 pending = line;
                 break;

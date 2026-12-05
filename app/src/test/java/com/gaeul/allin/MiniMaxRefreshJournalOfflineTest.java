@@ -35,6 +35,8 @@ public final class MiniMaxRefreshJournalOfflineTest {
   corruptionIsFailClosed();
   crashWindows();
   capacity();
+  archiveRotationAndRecovery();
+  importFenceMonotonic();
   observability();
   concurrency();
   System.out.println("MiniMaxRefreshJournalOfflineTest passed");
@@ -158,25 +160,61 @@ public final class MiniMaxRefreshJournalOfflineTest {
  }
 
  static void capacity() throws Exception {
-  Path dir=temp("minimax-capacity"); MiniMaxRefreshJournal full=MiniMaxTestJournal.fixture(dir.toFile());
+  Path dir=temp("minimax-capacity"); MiniMaxRefreshJournal full=MiniMaxTestJournal.fixture(dir.toFile(),1);
   for(int i=0;i<512;i++) { MiniMaxRefreshJournal.Ticket t=full.begin("a","token"+i);check(full.complete(t),"completion"); }
   MiniMaxRefreshJournal.Stats at=full.stats();
-  check(at.fences==512 && at.spent==512 && at.pending==0 && at.capacity==512,"capacity accounting");
+  check(at.fences==512 && at.spent==512 && at.pending==0 && at.capacity==512 && at.segments==1,"capacity accounting");
   long size=Files.size(journalFile(dir)); check(size<=128*1024,"a full journal exceeds its byte bound: "+size);
   byte[] before=Files.readAllBytes(journalFile(dir));
   full(()->full.begin("a","another"));
   check(Arrays.equals(before,Files.readAllBytes(journalFile(dir))),"a refused begin rewrote the journal");
   blocked(()->full.begin("other","token0"));
   blocked(()->full.begin("other","token511"));
-  MiniMaxRefreshJournal.Stats restarted=MiniMaxTestJournal.fixture(dir.toFile()).stats();
+  MiniMaxRefreshJournal.Stats restarted=MiniMaxTestJournal.fixture(dir.toFile(),1).stats();
   check(restarted.fences==512 && restarted.spent==512,"a full journal is unreadable after restart");
   check(!journalText(dir).contains("token511"),"no plaintext at capacity");
+ }
+
+ static void archiveRotationAndRecovery() throws Exception {
+  Path dir=temp("minimax-archive"); MiniMaxRefreshJournal j=MiniMaxTestJournal.fixture(dir.toFile(),3);
+  for(int i=0;i<520;i++) {
+   MiniMaxRefreshJournal.Ticket t=j.begin("a","rot-tok-"+i);
+   check(j.complete(t),"complete "+i);
+  }
+  Path arch1=dir.resolve("minimax-refresh.archive.0001.journal");
+  check(Files.isRegularFile(arch1),"spent records rotated into immutable archive segment 0001");
+  MiniMaxRefreshJournal.Stats st=j.stats();
+  check(st.fences==520 && st.spent==520 && st.pending==0 && st.segments==2 && st.capacity==512*3,"multi-segment accounting: "+st);
+  MiniMaxRefreshJournal reopened=MiniMaxTestJournal.fixture(dir.toFile(),3);
+  blocked(()->reopened.begin("b","rot-tok-0"));
+  blocked(()->reopened.begin("b","rot-tok-511"));
+  blocked(()->reopened.begin("b","rot-tok-519"));
+  check("spent".equals(reopened.protectionTag("rot-tok-0")) && "spent".equals(reopened.protectionTag("rot-tok-519")),"protectionTag covers archive and active");
+  String archLine=new String(Files.readAllBytes(arch1),"US-ASCII").split("\n")[1];
+  String actText=journalText(dir);
+  Files.write(journalFile(dir),(actText+archLine+"\n").getBytes("US-ASCII"));
+  MiniMaxRefreshJournal.Stats overlap=MiniMaxTestJournal.fixture(dir.toFile(),3).stats();
+  check(overlap.fences==520 && overlap.spent==520,"crash overlap deduplicates without losing fences");
+  Files.write(arch1,new byte[]{9,8,7});
+  refused(()->MiniMaxTestJournal.fixture(dir.toFile(),3).begin("a","fresh-after-corrupt"),"corrupt archive accepted");
+  try { MiniMaxTestJournal.fixture(dir.toFile(),3).stats(); throw new AssertionError("stats hid corrupt archive"); } catch(IOException expected) {}
+ }
+
+ static void importFenceMonotonic() throws Exception {
+  Path dir=temp("minimax-import"); MiniMaxRefreshJournal j=MiniMaxTestJournal.fixture(dir.toFile());
+  j.importFence("acc-1","rt-unknown",false);
+  check("unknown".equals(j.protectionTag("rt-unknown")),"imported unknown fence");
+  j.importFence("acc-1","rt-unknown",true);
+  check("spent".equals(j.protectionTag("rt-unknown")),"unknown monotonically upgraded to spent");
+  j.importFence("acc-1","rt-unknown",false);
+  check("spent".equals(j.protectionTag("rt-unknown")),"spent never downgraded back to unknown");
+  blocked(()->j.begin("acc-1","rt-unknown"));
  }
 
  static void observability() throws Exception {
   Path dir=temp("minimax-stats"); MiniMaxRefreshJournal j=MiniMaxTestJournal.fixture(dir.toFile());
   MiniMaxRefreshJournal.Stats empty=j.stats();
-  check(!empty.journalPresent && !empty.keyPresent && empty.fences==0 && empty.bytes==0 && empty.capacity==512,"fresh diagnostics");
+  check(!empty.journalPresent && !empty.keyPresent && empty.fences==0 && empty.bytes==0 && empty.capacity==MiniMaxRefreshJournal.MAX_RECORDS && empty.segments==0,"fresh diagnostics");
   check(!dir.resolve("minimax-refresh.key").toFile().exists() && !journalFile(dir).toFile().exists() && !dir.resolve("minimax-refresh.lock").toFile().exists(),"stats has side effects");
   MiniMaxRefreshJournal.Ticket t=j.begin("secret-account","secret-refresh");
   MiniMaxRefreshJournal.Stats pending=j.stats();

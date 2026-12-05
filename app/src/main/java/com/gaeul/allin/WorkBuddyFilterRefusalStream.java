@@ -41,9 +41,9 @@ import com.gaeul.allin.json.JSONObject;
  *       {@code \u00a0}、{@code \ufeff} 等。实际载荷是换行包裹的句子，二者一致。</li>
  * </ul>
  *
- * <p>本类尚未接线：{@code GatewayServer} 的 WorkBuddy 流式分支需要在交给
- * {@code streamForwardResponse} 之前包一层（见 docs/workbuddy-filter-refusal-stream.md）。
- * 非流式的同一条抑制已由 {@code GatewayServer} 在聚合完成后单独实现。
+ * <p>同时对齐 {@code opencode-workbuddy-auth 0.2.38}（#1532）：WorkBuddy 会在每个流式 delta
+ * 携带空的 {@code "tool_calls": []}，导致部分 OpenAI 兼容客户端误判思考块结束；本流在输出每个事件前
+ * 仅移除空 {@code tool_calls} 数组，保留真实工具调用及所有其他字段。
  */
 final class WorkBuddyFilterRefusalStream extends InputStream {
 
@@ -102,7 +102,7 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
         String event = readEvent();
         if (event == null) {
             // 上游结束而抑制还没定论：压住的原样吐出，不把截断当拒绝（插件 flush 的行为）。
-            pending.addAll(held);
+            for (int i = 0; i < held.size(); i++) pending.add(tidy(held.get(i)));
             held.clear();
             heldChars = 0;
             open = false;
@@ -110,6 +110,18 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
             return;
         }
         pending.addAll(accept(event));
+    }
+
+    /** 仅剥离 delta.tool_calls 空数组（对齐 0.2.38 tidy，#1532），真实调用及其他帧逐字节不动。 */
+    private static String tidy(String event) {
+        JSONObject body = chunkOf(event);
+        JSONObject choice = body == null ? null : firstChoice(body);
+        JSONObject delta = choice == null ? null : choice.optJSONObject("delta");
+        if (delta == null) return event;
+        Object tools = delta.opt("tool_calls");
+        if (!(tools instanceof JSONArray) || ((JSONArray) tools).length() > 0) return event;
+        delta.remove("tool_calls");
+        return "data: " + body.toString();
     }
 
     /** 一个完整 SSE 事件（不含结尾空行）；null 表示上游结束。 */
@@ -129,7 +141,7 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
     /** 一个事件的处理结果，顺序即输出顺序；空列表表示被压住。 */
     private List<String> accept(String event) {
         List<String> out = new ArrayList<String>(2);
-        if (!open) { out.add(event); return out; }
+        if (!open) { out.add(tidy(event)); return out; }
         JSONObject body = chunkOf(event);
         JSONObject choice = body == null ? null : firstChoice(body);
         JSONObject delta = choice == null ? null : choice.optJSONObject("delta");
@@ -155,7 +167,7 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
         if (calls || (!text.isEmpty() && !filterSaid(said.toString() + text))) {
             open = false;
             release(out);
-            out.add(event);
+            out.add(tidy(event));
             return out;
         }
 
@@ -165,12 +177,12 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
         if ("content_filter".equals(finish) && said.length() > 0) {
             open = false;
             for (int i = 0; i < held.size(); i++) {
-                String without = without(held.get(i));
+                String without = without(tidy(held.get(i)));
                 if (!without.isEmpty()) out.add(without);
             }
             held.clear();
             heldChars = 0;
-            String stripped = without(event);
+            String stripped = without(tidy(event));
             if (!stripped.isEmpty()) out.add(stripped);
             return out;
         }
@@ -178,15 +190,15 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
         if (hasFinish) {
             open = false;
             release(out);
-            out.add(event);
+            out.add(tidy(event));
             return out;
         }
         // 还没出现任何正文（role / reasoning / usage / 心跳）：立即放行，不拖慢普通回复。
         if (said.length() == 0) {
-            out.add(event);
+            out.add(tidy(event));
             return out;
         }
-        held.add(event);
+        held.add(tidy(event));
         heldChars += event.length();
         if (held.size() > MAX_HELD_EVENTS || heldChars > MAX_HELD_CHARS) {
             // 超限按「不是那句拒绝」处理：放开并停止抑制，绝不无限压住一个正常流。
@@ -197,7 +209,7 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
     }
 
     private void release(List<String> out) {
-        out.addAll(held);
+        for (int i = 0; i < held.size(); i++) out.add(tidy(held.get(i)));
         held.clear();
         heldChars = 0;
     }

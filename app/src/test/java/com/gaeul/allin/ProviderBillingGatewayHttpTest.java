@@ -11,12 +11,17 @@ import java.nio.charset.StandardCharsets;
 
 public final class ProviderBillingGatewayHttpTest {
     static void check(boolean condition,String message) { if(!condition) throw new AssertionError(message); }
-    static NanoHTTPD.IHTTPSession request(String ip,String method,String key,String id) {
+    static NanoHTTPD.IHTTPSession request(String ip,String method,String key,String id,String... accountIds) {
         // Management endpoints use the private management credential, not the inference key.
         String credential = "fixture-auth".equals(key) ? GatewayManagementCredential.get() : key;
         NanoHTTPD.IHTTPSession base=RoutingSetupOfflineTest.request(ip,"/api/providers/billing",method,"",credential);
         return (NanoHTTPD.IHTTPSession)Proxy.newProxyInstance(ProviderBillingGatewayHttpTest.class.getClassLoader(),new Class[]{NanoHTTPD.IHTTPSession.class},(p,m,a)-> {
-            if(m.getName().equals("getParameters")) return Collections.singletonMap("provider",Collections.singletonList(id));
+            if(m.getName().equals("getParameters")) {
+                Map<String, List<String>> parameters = new HashMap<>();
+                parameters.put("provider", Collections.singletonList(id));
+                if (accountIds.length > 0) parameters.put("accountId", Arrays.asList(accountIds));
+                return parameters;
+            }
             return m.invoke(base,a);
         });
     }
@@ -133,6 +138,16 @@ public final class ProviderBillingGatewayHttpTest {
             }
             check(summaries.get() == 36 && paid.get() == 36 && free.get() == 36 && nicknames.get() == 36,
                     "one summary, paid/free package lookup and nickname per account");
+            try (NanoHTTPD.Response retry = gateway.serve(request("127.0.0.1", "GET", "fixture-auth", "workbuddy", "wb-17"))) {
+                JSONArray retried = new JSONObject(ResponsesGatewayOfflineTest.read(retry.getData())).getJSONArray("accounts");
+                check(retry.getStatus().getRequestStatus() == 200 && retried.length() == 1
+                        && "wb-17".equals(retried.getJSONObject(0).getString("accountId")), "filtered retry returns only its target");
+            }
+            check(summaries.get() == 37 && paid.get() == 37 && free.get() == 37,
+                    "filtered retry performs no quota query for the other 35 accounts");
+            try (NanoHTTPD.Response missing = gateway.serve(request("127.0.0.1", "GET", "fixture-auth", "workbuddy", "absent"))) {
+                check(missing.getStatus().getRequestStatus() == 404 && summaries.get() == 37, "unknown target sends nothing");
+            }
             check(peak.get() >= 2 && peak.get() <= 6, "bounded concurrency 2..6, got " + peak.get());
             check(elapsedMs < 2000L, "36 accounts should finish concurrently (<2000ms), got " + elapsedMs + "ms");
             System.out.println("36 synthetic billing accounts, peak=" + peak.get() + ", elapsedMs=" + elapsedMs

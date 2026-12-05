@@ -14,6 +14,7 @@ public final class RequestContext implements OutboundLimiter.Cancellation, AutoC
     public final long deadlineNanos;
     final ProviderQuirks.Snapshot quirks;
     final String explicitSession, authScope;
+    String copilotConversationScope = "";
     // Opaque conversation state, acquired before account selection and owned by this request.
     String conversationSession = "", conversationModel = "";
     SessionAffinity.Key conversationKey;
@@ -34,6 +35,7 @@ public final class RequestContext implements OutboundLimiter.Cancellation, AutoC
     private final Set<Runnable> cleanups = new HashSet<>();
     private volatile Phase phase = Phase.UNCOMMITTED;
     private volatile String reason = "";
+    private String antigravityBare429CooledAccount;
     final RequestDiagnostics.Logical diagnosticScope = new RequestDiagnostics.Logical();
     // The existing generic body observer also sees HTTP framing. Do not promote it to diagnostic BUSINESS.
     private boolean diagnosticHeadersSeen;
@@ -58,8 +60,16 @@ public final class RequestContext implements OutboundLimiter.Cancellation, AutoC
         return (phase==Phase.UNCOMMITTED || phase==Phase.HEADERS) && !isCancelled();
     }
     public String cancelReason() { return reason; }
+    synchronized boolean claimAntigravityBare429Cooldown(String accountIdentity) {
+        if (accountIdentity == null || accountIdentity.isEmpty()) return false;
+        if (antigravityBare429CooledAccount == null) {
+            antigravityBare429CooledAccount = accountIdentity;
+            return true;
+        }
+        return antigravityBare429CooledAccount.equals(accountIdentity);
+    }
     public synchronized void awaitMillis(long millis) throws IOException,InterruptedException {
-        long end=System.nanoTime()+Math.max(0,millis)*1000000L;
+        long end = System.nanoTime() + Math.max(0L, Math.min(millis, remainingMillis())) * 1000000L;
         while(true) { check(); long left=Math.min(end-System.nanoTime(),deadlineNanos-System.nanoTime());
             if(left<=0) { check();return; }
             java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this,left);

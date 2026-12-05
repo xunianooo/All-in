@@ -441,19 +441,28 @@ public class UsageLedger {
 
     // ---------------------------------------------------------------- 生命周期
 
+    public static void ensureInitialized(File filesDir) {
+        if (filesDir == null) return;
+        synchronized (LOCK) {
+            if (baseDir != null) return;
+        }
+        init(filesDir);
+    }
+
     public static void init(File filesDir) {
         synchronized(REBUILD_LOCK) {
             synchronized(LOCK) {
-                closeWriter();baseDir=new File(filesDir,DIR);DAYS.clear();unpersisted.clear();unpersistedPatches.clear();fileRanges.clear();
+                closeWriter();currentFile=null;currentMonth="";baseDir=filesDir==null?null:new File(filesDir,DIR);DAYS.clear();unpersisted.clear();unpersistedPatches.clear();fileRanges.clear();
                 heatDays.clear();lostHours.clear();retainedBytes=pendingBytes=0;
                 droppedPendingRows=cacheEvictions=aggregateOverflowRows=0;gapsDirty=gapStateUncertain=false;
                 firstTimestamp=Long.MAX_VALUE;invalidLines=readErrors=persistenceErrors=uncertainWrites=0;
-                if(!baseDir.exists()&&!baseDir.mkdirs())persistenceErrors++;
-                loadGaps();generation++;ledgerMutationSeq++;fileHeatCache.clear();invalidateQueryCaches();ledgerMayHavePatches=true;initializing=false;LOCK.notifyAll();
+                if(baseDir!=null&&!baseDir.exists()&&!baseDir.mkdirs())persistenceErrors++;
+                if(baseDir!=null)loadGaps();
+                generation++;ledgerMutationSeq++;fileHeatCache.clear();invalidateQueryCaches();ledgerMayHavePatches=baseDir!=null;initializing=false;LOCK.notifyAll();
             }
             // Deterministic init concurrency seam: records may arrive here, never counted twice.
             Runnable hook=rebuildSnapshotHook;if(hook!=null)hook.run();
-            synchronized(LOCK){openWriter();}
+            synchronized(LOCK){if(baseDir!=null)openWriter();}
         }
     }
 
@@ -525,6 +534,7 @@ public class UsageLedger {
     }
 
     private static void openWriter() {
+        if(baseDir==null)return;
         try {
             closeWriter();String m=monthKey(System.currentTimeMillis());currentMonth=m;
             int sequence=0;File chosen=new File(baseDir,"ledger-"+m+".jsonl");
@@ -714,6 +724,7 @@ public class UsageLedger {
     }
 
     private static int appendRawLineResult(String line) {
+        if(baseDir==null)return APPEND_FAILED_ROLLED_BACK;
         long before=-1;
         try {
             if(writer==null||!monthKey(System.currentTimeMillis()).equals(currentMonth)||currentFile.length()>=maxFileBytes)openWriter();
@@ -1257,6 +1268,7 @@ public class UsageLedger {
     private static JSONObject rawTotals(Totals t)throws Exception {JSONObject out=new JSONObject();for(java.lang.reflect.Field f:Totals.class.getFields())if(f.getType()==long.class)out.put(f.getName(),f.getLong(t));return out;}
     private static Totals restoreTotals(JSONObject raw)throws Exception {Totals t=new Totals();for(java.lang.reflect.Field f:Totals.class.getFields())if(f.getType()==long.class){Object n=raw.opt(f.getName());if(!(n instanceof Number))throw new IOException("Invalid aggregate");f.setLong(t,((Number)n).longValue());}return t;}
     private static void saveGaps(){
+        if(baseDir==null)return;
         try {JSONArray hours=new JSONArray();for(Map.Entry<Long,LostBucket> e:lostHours.entrySet()){LostBucket b=e.getValue();hours.put(new JSONObject().put("hour",e.getKey()).put("min",b.min).put("max",b.max).put("rows",b.rows).put("totals",rawTotals(b.totals)));}
             JSONObject state=new JSONObject().put("schema",1).put("dropped",droppedPendingRows).put("overflow",aggregateOverflowRows).put("uncertain",gapStateUncertain).put("hours",hours);
             AtomicConfigFile.write(new File(baseDir,"ledger-gaps.json"),state.toString());gapsDirty=false;
@@ -2598,6 +2610,284 @@ public class UsageLedger {
         return new QueryRows(out, res.patchBucketOverflow);
     }
 
+    static final int MAX_CSV_EXPORT_ROWS = 5000;
+    static final int MAX_CSV_EXPORT_BYTES = 6 * 1024 * 1024;
+    private static final String UTF8_BOM = "\uFEFF";
+
+    public static final class CsvQuery {
+        public final String range;
+        public final int days;
+        public final String day;
+        public final String scope;
+        public final String group;
+        public final String provider;
+
+        private CsvQuery(String range, int days, String day, String scope, String group, String provider) {
+            this.range = range;
+            this.days = days;
+            this.day = day;
+            this.scope = scope;
+            this.group = group;
+            this.provider = provider;
+        }
+
+        public static CsvQuery of(String range, int days, String day, String scope, String group, String provider) {
+            String r = range == null ? "" : range.trim().toLowerCase(Locale.US);
+            if (!r.isEmpty() && !"today".equals(r) && !"1d".equals(r) && !"7d".equals(r)
+                    && !"30d".equals(r) && !"day".equals(r) && !"all".equals(r)) {
+                throw new IllegalArgumentException("invalid range");
+            }
+            int d = days;
+            if (d < 1) d = 1;
+            if (d > 365) d = 365;
+            String dd = day == null ? "" : day.trim();
+            if ("day".equals(r)) {
+                if (!dd.matches("\\d{4}-\\d{2}-\\d{2}")) throw new IllegalArgumentException("invalid day");
+                SimpleDateFormat strict = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                strict.setLenient(false);
+                try {
+                    Date parsed = strict.parse(dd);
+                    if (parsed == null || !dd.equals(strict.format(parsed))) {
+                        throw new IllegalArgumentException("invalid day");
+                    }
+                } catch (Exception e) {
+                    throw new IllegalArgumentException("invalid day");
+                }
+            } else {
+                dd = "";
+            }
+            String sc = scope == null ? "" : scope.trim().toLowerCase(Locale.US);
+            if (sc.isEmpty()) sc = "all";
+            if (!"all".equals(sc) && !"failed".equals(sc) && !"summary".equals(sc)) {
+                throw new IllegalArgumentException("invalid scope");
+            }
+            String gp = group == null ? "" : group.trim().toLowerCase(Locale.US);
+            if (!"provider".equals(gp)) gp = "model";
+            String pv = provider == null ? "" : provider.trim();
+            if (!pv.isEmpty() && !pv.matches("[a-zA-Z0-9_.-]{1,64}")) {
+                throw new IllegalArgumentException("invalid provider");
+            }
+            return new CsvQuery(r, d, dd, sc, gp, pv);
+        }
+
+        public static CsvQuery fromParameters(Map<String, List<String>> params) {
+            String range = firstParam(params, "range");
+            String day = firstParam(params, "day");
+            String scope = firstParam(params, "scope");
+            String group = firstParam(params, "group");
+            String provider = firstParam(params, "provider");
+            int days = 7;
+            String daysStr = firstParam(params, "days");
+            if (!daysStr.isEmpty()) {
+                try { days = Integer.parseInt(daysStr); } catch (Exception ignored) { }
+            }
+            if (range.isEmpty() && !day.isEmpty()) range = "day";
+            return of(range, days, day, scope, group, provider);
+        }
+
+        private static String firstParam(Map<String, List<String>> params, String key) {
+            if (params == null) return "";
+            List<String> list = params.get(key);
+            return (list == null || list.isEmpty() || list.get(0) == null) ? "" : list.get(0).trim();
+        }
+    }
+
+    public static final class CsvResult {
+        public final String content;
+        public final String suggestedFileName;
+        public final int rows;
+        public final boolean truncated;
+
+        CsvResult(String content, String suggestedFileName, int rows, boolean truncated) {
+            this.content = content;
+            this.suggestedFileName = suggestedFileName;
+            this.rows = rows;
+            this.truncated = truncated;
+        }
+    }
+
+    public static String suggestedCsvFileName(CsvQuery query) {
+        CsvQuery q = query == null ? CsvQuery.of("7d", 7, "", "all", "model", "") : query;
+        return buildCsvFileName(q, System.currentTimeMillis(), TimeZone.getDefault());
+    }
+
+    public static CsvResult exportCsv(CsvQuery query) {
+        return exportCsv(query, System.currentTimeMillis(), TimeZone.getDefault());
+    }
+
+    static CsvResult exportCsv(CsvQuery query, long now, TimeZone zone) {
+        CsvQuery q = query == null ? CsvQuery.of("7d", 7, "", "all", "model", "") : query;
+        long[] window = resolveExportWindow(q, now, zone);
+        long from = window[0], through = window[1];
+        String fileName = buildCsvFileName(q, now, zone);
+        if ("summary".equals(q.scope)) {
+            return exportSummaryCsv(q, from, through, fileName);
+        }
+        return exportDetailCsv(q, from, through, fileName, zone);
+    }
+
+    private static long[] resolveExportWindow(CsvQuery q, long now, TimeZone zone) {
+        if ("all".equals(q.range)) return new long[]{0L, Long.MAX_VALUE};
+        if ("1d".equals(q.range)) return new long[]{Math.max(0L, now - 86400000L), now};
+        if ("today".equals(q.range)) {
+            Calendar start = Calendar.getInstance(zone, Locale.US);
+            start.setTimeInMillis(now);
+            start.set(Calendar.HOUR_OF_DAY, 0); start.set(Calendar.MINUTE, 0);
+            start.set(Calendar.SECOND, 0); start.set(Calendar.MILLISECOND, 0);
+            return new long[]{start.getTimeInMillis(), now};
+        }
+        if ("7d".equals(q.range) || "30d".equals(q.range)) {
+            int span = "30d".equals(q.range) ? 30 : 7;
+            Calendar start = Calendar.getInstance(zone, Locale.US);
+            start.setTimeInMillis(now);
+            start.set(Calendar.HOUR_OF_DAY, 0); start.set(Calendar.MINUTE, 0);
+            start.set(Calendar.SECOND, 0); start.set(Calendar.MILLISECOND, 0);
+            start.add(Calendar.DAY_OF_MONTH, 1 - span);
+            return new long[]{start.getTimeInMillis(), now};
+        }
+        if ("day".equals(q.range)) {
+            SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            df.setTimeZone(zone);
+            df.setLenient(false);
+            try {
+                Date parsed = df.parse(q.day);
+                if (parsed == null || !q.day.equals(df.format(parsed))) throw new IllegalArgumentException("invalid day");
+                Calendar c = Calendar.getInstance(zone, Locale.US);
+                c.setTime(parsed);
+                c.set(Calendar.HOUR_OF_DAY, 0); c.set(Calendar.MINUTE, 0);
+                c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0);
+                long start = c.getTimeInMillis();
+                c.add(Calendar.DAY_OF_MONTH, 1);
+                long end = c.getTimeInMillis() - 1L;
+                return new long[]{start, end};
+            } catch (Exception e) {
+                throw new IllegalArgumentException("invalid day");
+            }
+        }
+        return new long[]{Math.max(0L, now - (long) q.days * 86400000L), now};
+    }
+
+    private static String buildCsvFileName(CsvQuery q, long now, TimeZone zone) {
+        String today = dayKey(now, zone);
+        String prefix = "failed".equals(q.scope) ? "allin-failed"
+                : "summary".equals(q.scope) ? ("allin-summary-" + q.group)
+                : "allin-usage";
+        String rangePart;
+        if ("day".equals(q.range)) rangePart = "day-" + q.day;
+        else if (!q.range.isEmpty()) rangePart = q.range + "-" + today;
+        else rangePart = q.days + "d-" + today;
+        String provPart = q.provider.isEmpty() ? "" : ("-" + q.provider.replaceAll("[^a-zA-Z0-9_-]", "_"));
+        return prefix + provPart + "-" + rangePart + ".csv";
+    }
+
+    private static CsvResult exportSummaryCsv(CsvQuery q, long from, long through, String fileName) {
+        final String providerFilter = q.provider.isEmpty() ? null : q.provider;
+        final Totals grand = new Totals();
+        final Map<String, Totals> by = new LinkedHashMap<String, Totals>();
+        VisitResult visit = visitRowsWithState(from, through, true, r -> {
+            if (providerFilter != null && !providerFilter.equals(r.prov)) return;
+            grand.add(r);
+            String key = "provider".equals(q.group)
+                    ? (r.prov == null || r.prov.isEmpty() ? "未知" : r.prov)
+                    : (r.model == null || r.model.isEmpty() ? "未知" : r.model);
+            key = limitedKey(by, key);
+            Totals t = by.get(key);
+            if (t == null) { t = new Totals(); by.put(key, t); }
+            t.add(r);
+        });
+        if (providerFilter == null) {
+            synchronized (LOCK) {
+                for (LostBucket lost : lostHours.values()) {
+                    if (lost.min >= from && lost.max <= through) grand.merge(lost.totals);
+                }
+            }
+        }
+        List<Map.Entry<String, Totals>> entries = new ArrayList<Map.Entry<String, Totals>>(by.entrySet());
+        entries.sort((a, b) -> {
+            int cmp = Long.compare(b.getValue().tokens(), a.getValue().tokens());
+            if (cmp != 0) return cmp;
+            cmp = Long.compare(b.getValue().requests, a.getValue().requests);
+            if (cmp != 0) return cmp;
+            return a.getKey().compareTo(b.getKey());
+        });
+        StringBuilder sb = new StringBuilder(UTF8_BOM);
+        sb.append("dimension,name,requests,failed,attempts,attempt_failed,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,total_tokens,cache_hit_rate_pct,avg_ttft_ms,avg_ms,decode_tok_per_sec\n");
+        for (Map.Entry<String, Totals> e : entries) {
+            appendSummaryCsvRow(sb, q.group, e.getKey(), e.getValue());
+        }
+        if (!entries.isEmpty() || grand.requests > 0 || grand.attempts > 0) {
+            appendSummaryCsvRow(sb, "total", "TOTAL", grand);
+        }
+        synchronized (LOCK) {
+            if (droppedPendingRows > 0) {
+                sb.append("# Missing details after storage failure: ").append(droppedPendingRows)
+                        .append("; aggregates retained within bounded coverage.\n");
+            }
+        }
+        if (visit.patchBucketOverflow) {
+            sb.append("# Incomplete patch resolution: patch bucket depth limit exceeded.\n");
+        }
+        return new CsvResult(sb.toString(), fileName, entries.size(), false);
+    }
+
+    private static void appendSummaryCsvRow(StringBuilder sb, String dimension, String name, Totals t) {
+        double[] hr = t.hitRate();
+        String hitPct = hr[1] > 0 ? String.format(Locale.US, "%.1f", hr[0] * 100.0) : "";
+        long avgMs = t.requests == 0 ? 0 : t.msSum / t.requests;
+        String speed = t.decodeMs > 0 ? String.format(Locale.US, "%.1f", t.speed()) : "";
+        sb.append(csvSafeEsc(dimension)).append(',')
+                .append(csvSafeEsc(name)).append(',')
+                .append(t.requests).append(',')
+                .append(t.failed).append(',')
+                .append(t.attempts).append(',')
+                .append(t.attemptFailed).append(',')
+                .append(t.input).append(',')
+                .append(t.output).append(',')
+                .append(t.cacheRead).append(',')
+                .append(t.cacheWrite).append(',')
+                .append(t.reasoning).append(',')
+                .append(t.tokens()).append(',')
+                .append(hitPct).append(',')
+                .append(t.timed > 0 ? String.valueOf(t.meanTtft()) : "").append(',')
+                .append(avgMs).append(',')
+                .append(speed).append('\n');
+    }
+
+    private static CsvResult exportDetailCsv(CsvQuery q, long from, long through, String fileName, TimeZone zone) {
+        boolean failedOnly = "failed".equals(q.scope);
+        String providerFilter = q.provider.isEmpty() ? null : q.provider;
+        FilteredRowsResult res = newestFilteredWithState(from, through, MAX_CSV_EXPORT_ROWS + 1, failedOnly, providerFilter);
+        boolean rowTruncated = res.rows.size() > MAX_CSV_EXPORT_ROWS;
+        List<Row> all = rowTruncated ? new ArrayList<Row>(res.rows.subList(0, MAX_CSV_EXPORT_ROWS)) : res.rows;
+        all.sort(Comparator.comparingLong(r -> r.t));
+        StringBuilder sb = new StringBuilder(UTF8_BOM);
+        sb.append("time,provider,model,requested,input,output,cache_read,cache_write,reasoning,ttft_ms,decode_ms,ms,status,tries,error,request_id,credential_id,attempt,terminal,usage_source,cache_source,reasoning_source,counted_input,counted_output,request_count,attempt_count,attempt_failed,failure_phase,failure_cause,failure_kind,upstream_error_code,upstream_status,last_sse_event,terminal_seen,failure_reason,read_timeout,tls_error,premature_eof,upstream_explicit_error,conversion_validation_failed,conversion_status,delivery_status\n");
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
+        f.setTimeZone(zone);
+        boolean byteTruncated = false;
+        int written = 0;
+        for (Row r : all) {
+            if (sb.length() >= MAX_CSV_EXPORT_BYTES) { byteTruncated = true; break; }
+            appendDetailCsvRow(sb, f, r, true);
+            written++;
+        }
+        boolean truncated = rowTruncated || byteTruncated;
+        if (truncated) {
+            sb.append("# Export limited to ").append(written).append(" rows (mobile safety bound: ")
+                    .append(MAX_CSV_EXPORT_ROWS).append(" rows / 6 MiB); narrow the date range or provider filter for full details.\n");
+        }
+        synchronized (LOCK) {
+            if (droppedPendingRows > 0) {
+                sb.append("# Missing details after storage failure: ").append(droppedPendingRows)
+                        .append("; aggregates retained within bounded coverage.\n");
+            }
+        }
+        if (res.patchBucketOverflow) {
+            sb.append("# Incomplete patch resolution: patch bucket depth limit exceeded; delivery/conversion status on affected rows may be incomplete.\n");
+        }
+        return new CsvResult(sb.toString(), fileName, written, truncated);
+    }
+
     public static String csv(int days) {
         long from = System.currentTimeMillis() - (long) days * 86400000L;
         StringBuilder sb = new StringBuilder();
@@ -2607,43 +2897,7 @@ public class UsageLedger {
         List<Row> all = res.rows;
         all.sort(Comparator.comparingLong(r->r.t));
         for (Row r : all) {
-            int upStatus = r.effectiveUpstreamHttpStatus();
-            sb.append(f.format(new Date(r.t))).append(',')
-                    .append(csvEsc(r.prov)).append(',')
-                    .append(csvEsc(r.model)).append(',')
-                    .append(csvEsc(r.req)).append(',')
-                    .append(!r.effectiveInputKnown() ? "" : String.valueOf(r.in)).append(',')
-                    .append(!r.effectiveOutputKnown() ? "" : String.valueOf(r.out)).append(',')
-                    .append(!r.isLegacy() && !"known".equals(r.cacheSource) && !"estimated".equals(r.cacheSource) && !"partial".equals(r.cacheSource) ? "" : String.valueOf(r.cacheRead)).append(',')
-                    .append(!r.isLegacy() && !"known".equals(r.cacheSource) && !"estimated".equals(r.cacheSource) && !"partial".equals(r.cacheSource) ? "" : String.valueOf(r.cacheWrite)).append(',')
-                    .append(!r.isLegacy() && !"known".equals(r.reasoningSource) && !"estimated".equals(r.reasoningSource) && !"partial".equals(r.reasoningSource) ? "" : String.valueOf(r.reasoning)).append(',')
-                    .append(r.ttft < 0 ? "" : r.ttft).append(',')
-                    .append(r.decMs < 0 ? "" : r.decMs).append(',')
-                    .append(r.ms).append(',')
-                    .append(r.status).append(',')
-                    .append(r.tries).append(',')
-                    .append(csvEsc(r.err)).append(',')
-                    .append(csvEsc(r.requestId)).append(',').append(csvEsc(r.credentialId)).append(',')
-                    .append(r.attempt).append(',').append(r.isTerminal()).append(',')
-                    .append(csvEsc(r.effectiveUsageSource())).append(',').append(csvEsc("unknown".equals(r.cacheSource)?"":r.cacheSource)).append(',').append(csvEsc("unknown".equals(r.reasoningSource)?"":r.reasoningSource)).append(',')
-                    .append(!r.effectiveInputKnown() ? "" : String.valueOf(r.countedInput())).append(',')
-                    .append(!r.effectiveOutputKnown() ? "" : String.valueOf(r.countedOutput())).append(',')
-                    .append(r.isTerminal() ? 1 : 0).append(',').append(r.isAttempt() ? 1 : 0).append(',').append(r.isAttempt() && r.failed() ? 1 : 0).append(',')
-                    .append(csvEsc(r.effectiveFailurePhase())).append(',')
-                    .append(csvEsc(r.effectiveFailureCause())).append(',')
-                    .append(csvEsc(r.failureKind)).append(',')
-                    .append(csvEsc(r.upstreamErrorCode)).append(',')
-                    .append(upStatus > 0 ? String.valueOf(upStatus) : "").append(',')
-                    .append(csvEsc(r.effectiveLastSseEvent())).append(',')
-                    .append(r.sseTerminal == null ? "" : String.valueOf(r.sseTerminal)).append(',')
-                    .append(csvEsc(r.effectiveFailureReason())).append(',')
-                    .append(r.isReadTimeout()).append(',')
-                    .append(r.isTlsError()).append(',')
-                    .append(r.isPrematureEof()).append(',')
-                    .append(r.isUpstreamExplicitError()).append(',')
-                    .append(r.isConversionValidationFailed()).append(',')
-                    .append(csvEsc(r.bridgeStatus)).append(',')
-                    .append(csvEsc(r.deliveryStatus)).append('\n');
+            appendDetailCsvRow(sb, f, r, false);
         }
         if(all.size()==1000)sb.append("# Export limited to the latest 1000 rows; use paged history for older rows.").append((char)10);
         synchronized(LOCK){if(droppedPendingRows>0)sb.append("# Missing details after storage failure: ").append(droppedPendingRows).append("; aggregates retained within bounded coverage.").append((char)10);}
@@ -2651,10 +2905,64 @@ public class UsageLedger {
         return sb.toString();
     }
 
+    private static void appendDetailCsvRow(StringBuilder sb, SimpleDateFormat f, Row r, boolean formulaSafe) {
+        int upStatus = r.effectiveUpstreamHttpStatus();
+        sb.append(f.format(new Date(r.t))).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.prov) : csvEsc(r.prov)).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.model) : csvEsc(r.model)).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.req) : csvEsc(r.req)).append(',')
+                .append(!r.effectiveInputKnown() ? "" : String.valueOf(r.in)).append(',')
+                .append(!r.effectiveOutputKnown() ? "" : String.valueOf(r.out)).append(',')
+                .append(!r.isLegacy() && !"known".equals(r.cacheSource) && !"estimated".equals(r.cacheSource) && !"partial".equals(r.cacheSource) ? "" : String.valueOf(r.cacheRead)).append(',')
+                .append(!r.isLegacy() && !"known".equals(r.cacheSource) && !"estimated".equals(r.cacheSource) && !"partial".equals(r.cacheSource) ? "" : String.valueOf(r.cacheWrite)).append(',')
+                .append(!r.isLegacy() && !"known".equals(r.reasoningSource) && !"estimated".equals(r.reasoningSource) && !"partial".equals(r.reasoningSource) ? "" : String.valueOf(r.reasoning)).append(',')
+                .append(r.ttft < 0 ? "" : r.ttft).append(',')
+                .append(r.decMs < 0 ? "" : r.decMs).append(',')
+                .append(r.ms).append(',')
+                .append(r.status).append(',')
+                .append(r.tries).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.err) : csvEsc(r.err)).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.requestId) : csvEsc(r.requestId)).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.credentialId) : csvEsc(r.credentialId)).append(',')
+                .append(r.attempt).append(',').append(r.isTerminal()).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.effectiveUsageSource()) : csvEsc(r.effectiveUsageSource())).append(',')
+                .append(formulaSafe ? csvSafeEsc("unknown".equals(r.cacheSource)?"":r.cacheSource) : csvEsc("unknown".equals(r.cacheSource)?"":r.cacheSource)).append(',')
+                .append(formulaSafe ? csvSafeEsc("unknown".equals(r.reasoningSource)?"":r.reasoningSource) : csvEsc("unknown".equals(r.reasoningSource)?"":r.reasoningSource)).append(',')
+                .append(!r.effectiveInputKnown() ? "" : String.valueOf(r.countedInput())).append(',')
+                .append(!r.effectiveOutputKnown() ? "" : String.valueOf(r.countedOutput())).append(',')
+                .append(r.isTerminal() ? 1 : 0).append(',').append(r.isAttempt() ? 1 : 0).append(',').append(r.isAttempt() && r.failed() ? 1 : 0).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.effectiveFailurePhase()) : csvEsc(r.effectiveFailurePhase())).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.effectiveFailureCause()) : csvEsc(r.effectiveFailureCause())).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.failureKind) : csvEsc(r.failureKind)).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.upstreamErrorCode) : csvEsc(r.upstreamErrorCode)).append(',')
+                .append(upStatus > 0 ? String.valueOf(upStatus) : "").append(',')
+                .append(formulaSafe ? csvSafeEsc(r.effectiveLastSseEvent()) : csvEsc(r.effectiveLastSseEvent())).append(',')
+                .append(r.sseTerminal == null ? "" : String.valueOf(r.sseTerminal)).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.effectiveFailureReason()) : csvEsc(r.effectiveFailureReason())).append(',')
+                .append(r.isReadTimeout()).append(',')
+                .append(r.isTlsError()).append(',')
+                .append(r.isPrematureEof()).append(',')
+                .append(r.isUpstreamExplicitError()).append(',')
+                .append(r.isConversionValidationFailed()).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.bridgeStatus) : csvEsc(r.bridgeStatus)).append(',')
+                .append(formulaSafe ? csvSafeEsc(r.deliveryStatus) : csvEsc(r.deliveryStatus)).append('\n');
+    }
+
+    private static String csvSafeEsc(String s) {
+        if (s == null || s.isEmpty()) return "";
+        char c0 = s.charAt(0);
+        String v = s;
+        if (c0 == '=' || c0 == '+' || c0 == '@' || c0 == '\t' || c0 == '\r'
+                || (c0 == '-' && !s.matches("-[0-9]+(\\.[0-9]+)?"))) {
+            v = "'" + s;
+        }
+        return csvEsc(v);
+    }
+
     private static String csvEsc(String s) {
         if (s == null) return "";
         String t = s.replace("\"", "\"\"");
-        if (t.indexOf(',') >= 0 || t.indexOf('"') >= 0 || t.indexOf('\n') >= 0) {
+        if (t.indexOf(',') >= 0 || t.indexOf('"') >= 0 || t.indexOf('\n') >= 0 || t.indexOf('\r') >= 0) {
             return "\"" + t + "\"";
         }
         return t;

@@ -149,6 +149,40 @@ public final class FailureLayersOfflineTest {
         if (args.length == 0 || "layers".equals(args[0])) layers();
         if (args.length == 0 || "describe".equals(args[0])) describe();
         if (args.length == 0 || "fold".equals(args[0])) nothingFolded();
+        // 16 类细粒度故障归因覆盖
+        eq(FailureLayers.http(408), FailureLayers.Kind.TIMEOUT, "408 timeout");
+        eq(FailureLayers.http(504), FailureLayers.Kind.TIMEOUT, "504 timeout");
+        eq(FailureLayers.http(499), FailureLayers.Kind.CANCELLED, "499 cancelled");
+        eq(FailureLayers.fromResponse(400, "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"safety policy blocked\"}}"),
+                FailureLayers.Kind.CONTENT_POLICY, "content policy code");
+        eq(FailureLayers.fromResponse(403, "{\"error\":{\"message\":\"blocked by content policy\"}}"),
+                FailureLayers.Kind.CONTENT_POLICY, "content policy message under 403");
+        eq(FailureLayers.fromResponse(403, "{\"error\":{\"code\":40301,\"message\":\"blocked by content policy\"}}"),
+                FailureLayers.Kind.CONTENT_POLICY, "403 with vendor numeric code still refines to content policy");
+        eq(FailureLayers.classifyErrorSignals(403, "40301", "insufficient quota for plan"),
+                FailureLayers.Kind.QUOTA, "403 classifyErrorSignals with non-zero code refines to quota");
+        eq(FailureLayers.classifyErrorSignals(403, "40302", "maximum context length exceeded"),
+                FailureLayers.Kind.CONTEXT_LIMIT, "403 classifyErrorSignals with non-zero code refines to context limit");
+        eq(FailureLayers.fromResponse(403, "{\"error\":{\"code\":40399,\"message\":\"access denied\"}}"),
+                FailureLayers.Kind.RESTRICTED, "plain 403 with non-zero code falls back to restricted");
+        eq(FailureLayers.fromResponse(400, "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too many tokens\"}}"),
+                FailureLayers.Kind.CONTEXT_LIMIT, "context limit code");
+        eq(FailureLayers.fromResponse(400, "{\"error\":{\"message\":\"maximum context length exceeded\"}}"),
+                FailureLayers.Kind.CONTEXT_LIMIT, "context limit text");
+        eq(FailureLayers.fromResponse(422, "{\"error\":{\"message\":\"account does not support the requested model\"}}"),
+                FailureLayers.Kind.NOT_FOUND, "422 unsupported model");
+        eq(FailureLayers.fromResponse(503, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"high demand\"}}"),
+                FailureLayers.Kind.RATE, "overloaded 503 maps to rate");
+        eq(FailureLayers.fromResponse(502, "{\"error\":{\"message\":\"Bad gateway\"}}"),
+                FailureLayers.Kind.UPSTREAM_5XX, "plain upstream 5xx");
+        eq(FailureLayers.fromResponse(504, "gateway timeout error code: 524"),
+                FailureLayers.Kind.TIMEOUT, "504 / 524 timeout");
+        eq(FailureLayers.fromResponse(499, "client canceled request"),
+                FailureLayers.Kind.CANCELLED, "499 cancelled");
+        eq(FailureLayers.layer(FailureLayers.Kind.CONTENT_POLICY), FailureLayers.Layer.INFERENCE, "content policy layer");
+        eq(FailureLayers.layer(FailureLayers.Kind.CONTEXT_LIMIT), FailureLayers.Layer.INFERENCE, "context limit layer");
+        eq(FailureLayers.layer(FailureLayers.Kind.CANCELLED), FailureLayers.Layer.INFERENCE, "cancelled layer");
+        eq(FailureLayers.layer(FailureLayers.Kind.UPSTREAM_5XX), FailureLayers.Layer.INFERENCE, "upstream 5xx layer");
         System.out.println("FailureLayersOfflineTest passed");
     }
 }

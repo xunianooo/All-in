@@ -30,9 +30,35 @@ public final class TraeProtocol {
         public final String code;
         public final int status;
         public final String safeMessage;
-        private UpstreamError(String code, int status, String message) {
-            super(message); this.code=code; this.status=status; this.safeMessage=message;
+        public final String plan;
+        private UpstreamError(String code, int status, String message, String plan) {
+            super(message); this.code=code; this.status=status; this.safeMessage=message; this.plan=plan==null?"":plan;
         }
+    }
+    static String extractPlan(JSONObject detail, JSONObject root) {
+        String plan=planFromExtra(detail==null?null:detail.opt("extra"));
+        if(plan.isEmpty()&&root!=null&&root!=detail)return planFromExtra(root.opt("extra"));
+        return plan;
+    }
+    private static String planFromExtra(Object extra) {
+        JSONObject obj=null;
+        if(extra instanceof JSONObject)obj=(JSONObject)extra;
+        else if(extra instanceof String){String s=((String)extra).trim();if(s.startsWith("{"))try{obj=new JSONObject(s);}catch(Exception ignored){}}
+        if(obj==null||!obj.has("plan")||obj.isNull("plan"))return "";
+        Object raw=obj.opt("plan");
+        if(raw instanceof Number){double n=((Number)raw).doubleValue();if(Double.isFinite(n)&&n==Math.rint(n)&&n>=0&&n<=10000)return Long.toString((long)n);}
+        else if(raw instanceof String){String s=((String)raw).trim();if(s.matches("[0-9]{1,5}")){int n=Integer.parseInt(s);if(n<=10000)return Integer.toString(n);}}
+        return "";
+    }
+    static String planDisplayName(String plan) {
+        if("0".equals(plan))return "Free";
+        if("1".equals(plan))return "Pro";
+        if("2".equals(plan))return "Pro+";
+        if("3".equals(plan))return "Ultra";
+        if("4".equals(plan))return "Trial";
+        if("5".equals(plan))return "Lite";
+        if("100".equals(plan))return "Express";
+        return "plan "+plan;
     }
     private static UpstreamError upstreamError(JSONObject body) {
         JSONObject error=body.optJSONObject("error");
@@ -43,14 +69,16 @@ public final class TraeProtocol {
         if(rawCode==null && detail!=body)rawCode=body.opt("code");
         String code=rawCode instanceof Number || rawCode instanceof String ? rawCode.toString() : "";
         if(!code.matches("[0-9]{1,32}"))code="unknown";
+        String plan="1005".equals(code)?extractPlan(detail,body):"";
         String message=""; for(Object v:new Object[]{detail.opt("message"),detail.opt("msg"),detail.opt("Message"),body.opt("message"),body.opt("msg")}) if(v instanceof String && !((String)v).isEmpty()){message=(String)v;break;}
         String lower=message.toLowerCase(Locale.ROOT);
         int status; String safe;
         if(code.equals("1001") || code.equals("401")) {status=401;safe="Trae 登录已失效，请重新登录";}
+        else if(code.equals("1005") && !plan.isEmpty()) {status=403;safe="当前 Trae 账号套餐（"+planDisplayName(plan)+"）不支持所选模型";}
         else if(code.equals("4008") || code.equals("1005") || lower.matches("(?s).*\\b(quota|rate|exceed(?:ed|s|ing)?)\\b.*")) {status=429;safe="Trae 请求频率或额度已达限制，请稍后重试";}
         else if(code.equals("4001") || code.equals("4023")) {status=400;safe="Trae 不支持请求的功能";}
         else {status=502;safe="Trae 上游返回错误";}
-        return new UpstreamError(code,status,safe);
+        return new UpstreamError(code,status,safe,plan);
     }
 
     private static String required(JSONObject o,String k) throws IOException { Object v=o.opt(k); if(!(v instanceof String)||((String)v).trim().isEmpty()) throw bad("missing "+k); return (String)v; }
@@ -378,14 +406,17 @@ public final class TraeProtocol {
             String result=finishReason==null?"stop":finishReason;
             // Use only the actual sent limit and an explicit supplier output count.
             // No enterprise 2000-token heuristic is applied to CN personal models.
+            // Trae's completion_tokens counts reasoning tokens, which max_tokens does not bound (0.2.54).
             long output=usage==null?0:usage.optLong("completion_tokens",0);
-            if("stop".equals(result)&&!unmappedFinish&&outputLimit>0&&output>0&&output>=outputLimit)return "length";
+            JSONObject cd=usage==null?null:usage.optJSONObject("completion_tokens_details");
+            long reasoning=cd!=null?cd.optLong("reasoning_tokens",0):(usage==null?0:usage.optLong("reasoning_tokens",0));
+            if("stop".equals(result)&&!unmappedFinish&&outputLimit>0&&output>0&&(output==outputLimit||(output-reasoning)>=outputLimit))return "length";
             return result;
         }
         public List<JSONObject> accept(String event,String data) throws Exception {if(terminal||ended)throw bad("event after terminal");if(data==null)data="";size+=data.length();if(data.length()>LIMIT||size>8*LIMIT)throw bad("stream buffer limit");String e=(event==null?"":event).replaceAll("([a-z0-9])([A-Z])","$1_$2").replaceAll("[^A-Za-z0-9]+","_").toLowerCase(Locale.ROOT).replaceAll("^_+|_+$","");if(data.equals("[DONE]")){List<JSONObject> result=complete();terminal=true;return result;}// Progress notices carry a bare string, not an object; they carry no answer.
         boolean auxiliary=AUXILIARY_EVENTS.contains(e);
         if(auxiliary && !data.trim().startsWith("{"))return Collections.emptyList();
-        JSONObject d=data.trim().isEmpty()?new JSONObject():strictObject(data);if(e.equals("error")||d.has("error")||(d.optJSONObject("ResponseMetadata")!=null && d.optJSONObject("ResponseMetadata").has("Error"))||(d.optInt("code",0)!=0&&(d.has("message")||d.has("msg"))&&!d.has("response")&&!d.has("content")))throw upstreamError(d);if(e.equals("token_usage")){putUsage(d.optJSONObject("usage")!=null?d.optJSONObject("usage"):d);return Collections.emptyList();}if(e.equals("done")||e.equals("response_done")||e.equals("stream_done")||e.equals("stream_finish")){putUsage(d.optJSONObject("usage"));finish(d);List<JSONObject> result=complete();terminal=true;return result;}if(e.equals("extra_info"))return Collections.emptyList();if(!Arrays.asList("","output","message","delta","content","text","answer","chunk","output_delta","message_delta").contains(e)){if(hasSemantic(d)||!AUXILIARY_EVENTS.contains(e))throw bad("unsupported semantic event: "+e);return Collections.emptyList();}List<JSONObject> out=new ArrayList<>();JSONObject delta=d.optJSONObject("delta");if(delta==null)delta=new JSONObject();String r=firstNonempty(d.opt("reasoning_content"),d.opt("reasoning"));boolean deltaReasoning=r.isEmpty();if(deltaReasoning)r=firstNonempty(delta.opt("reasoning_content"),delta.opt("reasoning"));if(!r.isEmpty()){String add=r;if(!deltaReasoning){ // Top-level Trae reasoning can be cumulative; retain the upstream heuristic.
+        JSONObject d=data.trim().isEmpty()?new JSONObject():strictObject(data);if(e.equals("error")||d.has("error")||(d.optJSONObject("ResponseMetadata")!=null && d.optJSONObject("ResponseMetadata").has("Error"))||(d.optInt("code",0)!=0&&(d.has("message")||d.has("msg")||(d.optInt("code",0)==1005&&d.has("extra")))&&!d.has("response")&&!d.has("content")))throw upstreamError(d);if(e.equals("token_usage")){putUsage(d.optJSONObject("usage")!=null?d.optJSONObject("usage"):d);return Collections.emptyList();}if(e.equals("done")||e.equals("response_done")||e.equals("stream_done")||e.equals("stream_finish")){putUsage(d.optJSONObject("usage"));finish(d);List<JSONObject> result=complete();terminal=true;return result;}if(e.equals("extra_info"))return Collections.emptyList();if(!Arrays.asList("","output","message","delta","content","text","answer","chunk","output_delta","message_delta").contains(e)){if(hasSemantic(d)||!AUXILIARY_EVENTS.contains(e))throw bad("unsupported semantic event: "+e);return Collections.emptyList();}List<JSONObject> out=new ArrayList<>();JSONObject delta=d.optJSONObject("delta");if(delta==null)delta=new JSONObject();String r=firstNonempty(d.opt("reasoning_content"),d.opt("reasoning"));boolean deltaReasoning=r.isEmpty();if(deltaReasoning)r=firstNonempty(delta.opt("reasoning_content"),delta.opt("reasoning"));if(!r.isEmpty()){String add=r;if(!deltaReasoning){ // Top-level Trae reasoning can be cumulative; retain the upstream heuristic.
             if(r.equals(lastThought)&&r.length()>=8)add="";else if(thought.length()>=16&&r.startsWith(thought))add=r.substring(thought.length());else if(thought.length()>=16&&r.length()>=16&&thought.endsWith(r))add="";lastThought=r;}
             thought+=add;if(thought.length()>LIMIT)throw bad("reasoning buffer limit");if(!add.isEmpty())out.add(chunk(new JSONObject().put("reasoning_content",add),null));}Object t=d.has("response")?d.opt("response"):d.has("content")?d.opt("content"):delta.has("content")?delta.opt("content"):d.opt("delta");if(t!=null&&t!=JSONObject.NULL&&!(t instanceof String)&&!(t instanceof JSONObject))throw bad("unsupported output content");if(t instanceof String){text.append((String)t);if(text.length()>LIMIT)throw bad("text buffer limit"); drainText(out,false);}JSONArray a=d.optJSONArray("tool_calls");if(a==null)a=delta.optJSONArray("tool_calls");if(a!=null)for(int i=0;i<a.length();i++)nativeCall(a.getJSONObject(i));putUsage(d.optJSONObject("usage"));finish(d);return out;}
         private static String firstNonempty(Object... values){for(Object v:values)if(v instanceof String&&!((String)v).isEmpty())return (String)v;return "";}

@@ -52,6 +52,30 @@ public class BackupRestoreTransactionOfflineTest {
         try { new BackupRestoreTransaction(config,snapshot,stopFailure,point -> { if(point.equals("replaced")) throw new Exception("fail"); }).apply(hash,NEW,encrypted); throw new AssertionError("failure missing"); } catch (IllegalStateException expected) { }
         eq(OLD,Files.readAllBytes(config.toPath())); eq(bytes("old snapshot"),Files.readAllBytes(snapshot.toPath()));
         if(stopFailure.starts!=0) throw new AssertionError("must not restart after stop failure");
+
+        // Protection merge failure before config replacement leaves config untouched and restarts old engine.
+        Files.write(config.toPath(), OLD); Files.write(snapshot.toPath(), bytes("old snapshot"));
+        Engine mergeAbort = new Engine(config);
+        try {
+            new BackupRestoreTransaction(config, snapshot, mergeAbort, point -> {}).apply(hash, NEW, encrypted, () -> { throw new java.io.IOException("simulated disk full"); });
+            throw new AssertionError("accepted failed protection merge");
+        } catch (java.io.IOException expected) { }
+        eq(OLD, Files.readAllBytes(config.toPath())); eq(bytes("old snapshot"), Files.readAllBytes(snapshot.toPath()));
+        if (mergeAbort.starts < 1) throw new AssertionError("old engine not restarted after protection merge failure");
+
+        // Fault right after protectionMerged rolls back config.json while preserving monotonic protection writes.
+        Files.write(config.toPath(), OLD); Files.write(snapshot.toPath(), bytes("old snapshot"));
+        final boolean[] mergedRan = {false};
+        Engine afterMergeFail = new Engine(config);
+        try {
+            new BackupRestoreTransaction(config, snapshot, afterMergeFail, point -> { if ("protectionMerged".equals(point)) throw new Exception("interrupted after merge"); })
+                    .apply(hash, NEW, encrypted, () -> { mergedRan[0] = true; });
+            throw new AssertionError("accepted protectionMerged fault");
+        } catch (AssertionError e) { throw e; } catch (Exception expected) { }
+        if (!mergedRan[0]) throw new AssertionError("protectionMerge did not execute");
+        eq(OLD, Files.readAllBytes(config.toPath())); eq(bytes("old snapshot"), Files.readAllBytes(snapshot.toPath()));
+        if (afterMergeFail.starts < 1) throw new AssertionError("old engine not restarted after protectionMerged fault");
+
         System.out.println("BackupRestoreTransactionOfflineTest OK");
     }
 }

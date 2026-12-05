@@ -63,12 +63,35 @@ public class QoderAuth {
           + "XcW+ML9FoCI6AOvOzwIDAQAB\n"
           + "-----END PUBLIC KEY-----";
 
-    // 必须与 Qoder 桌面端（0.4.8 / build 79743374）实际使用的版本一致：
-    // 信封同时声明 Cosy-ClientType: 10（桌面端），版本对不上会被拒。
-    // 插件取值见 packages/qoder/index.mjs 的 COSY_VERSION。
-    public static final String COSY_VERSION = "1.1.69";
+    // 必须与 Qoder 桌面端（0.5.20）内置 worker runtime 实际版本一致：
+    // 信封同时声明 Cosy-ClientType: 10（桌面端），旧版 1.1.69 会导致 Qoder CN 反复 10605 排队（plugins#1560）。
+    // 插件取值见 packages/qoder/index.mjs (0.2.90) 的 COSY_VERSION。
+    public static final String COSY_VERSION = "1.1.96-hotfix.8";
     public static final String QODER_SYS =
             "You are a Qoder agent. Use the instructions below and the tools available to you to assist the user.";
+
+    // 仅精准规避已实锤触发 Qoder CN 400 / 10605 死排队的外部 CLI 固定句式，
+    // 绝不对任意大写名称做宽泛改写，避免误伤手机端酒馆/聊天客户端的正常角色设定。
+    private static final java.util.regex.Pattern CLAUDE_CODE_LINE = java.util.regex.Pattern.compile(
+            "You\\s+are\\s+Claude\\s+Code,\\s+Anthropic's\\s+official\\s+CLI\\s+for\\s+Claude(?:,\\s+running\\s+within\\s+the\\s+Claude\\s+Agent\\s+SDK)?\\.");
+    private static final String AGENT_SDK_LINE =
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+    private static final java.util.regex.Pattern DEEPSEEK_HARNESS_LINE = java.util.regex.Pattern.compile(
+            "(?im)^([ \\t]*)You are an AI agent powered by DeepSeek Harness(?=\\.?[ \\t]*(?:$|\\r?$))");
+    private static final java.util.regex.Pattern KIMI_CODE_LINE = java.util.regex.Pattern.compile(
+            "(?im)^([ \\t]*)You\\s+are\\s+Kimi\\s+Code\\b");
+    private static final java.util.regex.Pattern KNOWN_CLI_COMMA_LINE = java.util.regex.Pattern.compile(
+            "(?m)\\bYou are (ZCode|Codex),[ \\t]*(?=(?:an?|the|based|built|powered|running|made|created|developed|trained)\\b)");
+
+    /** 仅对发往 Qoder CN 的 system prompt 做精准 CLI 身份句式规避，不触碰用户消息与通用角色提示词。 */
+    static String sanitizeSystemPrompt(String text) {
+        if (text == null || text.isEmpty()) return "";
+        String out = KIMI_CODE_LINE.matcher(text).replaceAll("$1You are a coding agent");
+        out = CLAUDE_CODE_LINE.matcher(out).replaceAll(java.util.regex.Matcher.quoteReplacement(AGENT_SDK_LINE));
+        out = DEEPSEEK_HARNESS_LINE.matcher(out).replaceAll("$1You are an AI agent, powered by DeepSeek Harness");
+        out = KNOWN_CLI_COMMA_LINE.matcher(out).replaceAll("You are $1. You are ");
+        return out;
+    }
 
     /** 一次进行中的登录 */
     public static class Flow {
@@ -642,7 +665,7 @@ public class QoderAuth {
                 }
             }
         }
-        if (userSys.length() > 0) sysText.append("\n\n").append(userSys);
+        if (userSys.length() > 0) sysText.append("\n\n").append(sanitizeSystemPrompt(userSys.toString()));
 
         JSONObject sysBlock = new JSONObject();
         sysBlock.put("type", "text");
@@ -679,6 +702,14 @@ public class QoderAuth {
         o.put("request_set_id", sessionId);
         o.put("chat_record_id", request);
         o.put("session_id", sessionId);
+        // 与 Qoder 桌面端 0.5.20 / COSY_VERSION 1.1.96-hotfix.8 配套的顶层聊天协议字段（APP_CHAT）
+        o.put("stream", true);
+        o.put("chat_task", "FREE_INPUT");
+        o.put("is_reply", true);
+        o.put("is_retry", false);
+        o.put("source", 1);
+        o.put("version", "3");
+        o.put("aliyun_user_type", "");
         o.put("parameters", params);
         o.put("business", business);
         o.put("agent_id", "agent_common");

@@ -506,6 +506,15 @@ public final class QoderProtocol {
         for(int i=0;i<messages.length();i++) { JSONObject m=messages.optJSONObject(i); JSONArray content=m==null?null:m.optJSONArray("content"); if(content!=null) for(int j=0;j<content.length();j++) {JSONObject part=content.optJSONObject(j); if(part!=null && "image_url".equals(part.optString("type"))) return true;} }
         return false;
     }
+    /** Kimi 模型在仅有 tool_calls、content 为空的历史轮会返回 400（plugins#1213），需补单空格。 */
+    static boolean isKimiModel(JSONObject model) {
+        if (model == null) return false;
+        String key = model.optString("key", "").trim();
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        if (lowerKey.startsWith("kmodel")) return true;
+        String joined = (key + " " + model.optString("display_name", "") + " " + model.optString("name", "")).toLowerCase(Locale.ROOT);
+        return joined.contains("kimi");
+    }
     /** True only for the Qoder listing's explicit is_vl capability. False also means unknown. */
     public static boolean supportsImages(JSONObject modelMeta) { return modelMeta!=null && Boolean.TRUE.equals(modelMeta.opt("is_vl")); }
     private static JSONObject user(JSONArray b) throws Exception { return new JSONObject().put("role","user").put("content",b).put("contents",b); }
@@ -591,6 +600,7 @@ public final class QoderProtocol {
         if("required".equals(choice) && !nil(rawTools) && ((JSONArray)rawTools).length()>0) { JSONObject sysBlock=sys.optJSONObject(0); if(sysBlock==null) throw bad("Invalid base system"); String prompt=sysBlock.optString("text",""); if(!prompt.contains("You must call an available function in this response.")) sysBlock.put("text",prompt+"\nYou must call an available function in this response."); }
         JSONObject params=body.optJSONObject("parameters"); if(params==null) throw bad("Base parameters required");
         reasoning(body,openai);
+        boolean kimiCallSpace = isKimiModel(body.optJSONObject("model_config"));
         JSONArray out=new JSONArray().put(new JSONObject().put("role","system").put("content",copy(sys)));
         Map<String,String> names=new LinkedHashMap<String,String>();
         Set<String> ids=new HashSet<String>(); ArrayList<String> open=null; Set<String> kept=new HashSet<String>();
@@ -652,7 +662,9 @@ public final class QoderProtocol {
                         names.put(id,name); turned.add(id);
                         made.put(new JSONObject().put("id",id).put("type","function").put("function",new JSONObject().put("name",name).put("arguments",args)));
                     }
-                    JSONObject assistant=new JSONObject().put("role","assistant").put("content",text(blocks(m.opt("content"),false))).put("tool_calls",made);
+                    String callText=text(blocks(m.opt("content"),false));
+                    if(callText.isEmpty() && kimiCallSpace) callText=" ";
+                    JSONObject assistant=new JSONObject().put("role","assistant").put("content",callText).put("tool_calls",made);
                     if(!thought.isEmpty()) assistant.put("reasoning_content",thought);
                     out.put(assistant);
                     /* The results after this turn that name a call of it are kept, so a result

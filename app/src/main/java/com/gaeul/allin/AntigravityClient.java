@@ -783,11 +783,14 @@ public class AntigravityClient {
         return out;
     }
 
+    private static final int MAX_COMPLETION_CHARS = 4 * 1024 * 1024;
+    private static final int MAX_COMPLETION_TOOL_CALLS = 1024;
+
     public static Decoded decodeAll(InputStream upstream) throws Exception {
         Decoded d = new Decoded();
         StringBuilder text = new StringBuilder();
         StringBuilder think = new StringBuilder();
-        try (AntigravityEvents events = new AntigravityEvents(upstream)) {
+        try (AntigravityEvents events = new AntigravityEvents(upstream, MAX_COMPLETION_CHARS)) {
             JSONObject event;
             while ((event = events.next()) != null) {
                 String error = AntigravityEvents.error(event);
@@ -817,6 +820,7 @@ public class AntigravityClient {
                             if (p == null) continue;
                             JSONObject fc = p.optJSONObject("functionCall");
                             if (fc != null) {
+                                if (d.toolCalls.length() >= MAX_COMPLETION_TOOL_CALLS) throw new IOException("Antigravity completion exceeded the tool call limit");
                                 JSONObject call = new JSONObject();
                                 String id = fc.optString("id", "");
                                 if (id.isEmpty()) id = "call_" + randomHex(6);

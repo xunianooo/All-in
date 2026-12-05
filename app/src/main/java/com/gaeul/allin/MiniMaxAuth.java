@@ -120,6 +120,20 @@ public class MiniMaxAuth {
         public String refresh = "";
         public long expires = 0L;
         public String userId = "";
+        public String displayName = "";
+    }
+
+    /** 账号身份信息（来自 /v1/api/user/info），用于区分真实 realUserID 与可读展示名。 */
+    public static final class Identity {
+        public String realUserID = "";
+        public String email = "";
+        public String name = "";
+
+        public String displayName() {
+            if (email != null && !email.isEmpty()) return email;
+            if (name != null && !name.isEmpty()) return name;
+            return realUserID == null ? "" : realUserID;
+        }
     }
 
     public static class PollResult {
@@ -269,7 +283,7 @@ public class MiniMaxAuth {
         if (uri.isEmpty()) uri = j.optString("verification_url", "");
         long expiredIn = j.optLong("expired_in", 0L);
         long expiresIn = j.optLong("expires_in", 0L);
-        long interval = j.optLong("interval", 5L);
+        long rawInterval = j.optLong("interval", 0L);
 
         // MiniMax 自己的变体：没有 device_code，只有 user_code（轮询时用 user_code）
         boolean byUser = deviceCode.isEmpty() && !userCode.isEmpty() && expiredIn > 0;
@@ -285,11 +299,75 @@ public class MiniMaxAuth {
         f.verificationUri = uri;
         String complete = j.optString("verification_uri_complete", "");
         f.verificationUriComplete = complete.isEmpty() ? uri : complete;
-        long secs = expiresIn > 0 ? expiresIn : 600L;
-        f.deadline = System.currentTimeMillis() + secs * 1000L;
-        f.intervalMs = byUser ? Math.max(1000L, interval) : Math.max(1000L, interval * 1000L);
-        f.createdAt = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        long secs = deviceDeadlineSeconds(expiresIn, expiredIn, now);
+        f.deadline = now + secs * 1000L;
+        f.intervalMs = devicePollIntervalMs(byUser, rawInterval);
+        f.createdAt = now;
         return f;
+    }
+
+    /** MiniMax 访问令牌有效期契约（秒）：对齐上游 opencode-minimax-auth@0.2.12，仅接受有限正整数秒并设防溢出上下界。 */
+    static final long MIN_ACCESS_TTL_SECONDS = 60L;
+    static final long MAX_ACCESS_TTL_SECONDS = 365L * 24L * 3600L;
+    static final long MAX_DEVICE_DEADLINE_SECONDS = 3600L;
+
+    static final long MAX_DEVICE_POLL_INTERVAL_MS = 60_000L;
+
+    /**
+     * 唯一的 MiniMax 访问令牌到期时间解析契约：仅认秒级有限正整数 {@code expires_in}，
+     * 缺失、非正、小数、NaN/Infinity、超界（如误传毫秒或可能导致 long 溢出）一律返回 -1L，由调用方按不可确认/失败处理。
+     */
+    static long parseAccessExpiresAtMs(JSONObject j, long nowMs) {
+        if (j == null || !j.has("expires_in") || nowMs <= 0L) return -1L;
+        Object raw = j.opt("expires_in");
+        if (!(raw instanceof Number)) return -1L;
+        long secs;
+        if (raw instanceof Integer || raw instanceof Long || raw instanceof Short || raw instanceof Byte) {
+            secs = ((Number) raw).longValue();
+        } else if (raw instanceof java.math.BigDecimal) {
+            java.math.BigDecimal bd = ((java.math.BigDecimal) raw).stripTrailingZeros();
+            if (bd.scale() > 0) return -1L;
+            try { secs = bd.longValueExact(); } catch (ArithmeticException overflow) { return -1L; }
+        } else if (raw instanceof java.math.BigInteger) {
+            try { secs = ((java.math.BigInteger) raw).longValueExact(); } catch (ArithmeticException overflow) { return -1L; }
+        } else {
+            double d = ((Number) raw).doubleValue();
+            if (!Double.isFinite(d) || d != Math.floor(d) || d < MIN_ACCESS_TTL_SECONDS || d > MAX_ACCESS_TTL_SECONDS) {
+                return -1L;
+            }
+            secs = (long) d;
+        }
+        if (secs < MIN_ACCESS_TTL_SECONDS || secs > MAX_ACCESS_TTL_SECONDS) return -1L;
+        long deltaMs = secs * 1000L;
+        if (nowMs > Long.MAX_VALUE - deltaMs) return -1L;
+        return nowMs + deltaMs;
+    }
+
+    /** 对齐上游 opencode-minimax-auth@0.2.12：byUser 携带毫秒 interval 时按毫秒取，缺失则两种变体统一回退 5000ms；防溢出并设 60s 上限。 */
+    static long devicePollIntervalMs(boolean byUser, long rawInterval) {
+        if (rawInterval <= 0L) return 5000L;
+        if (byUser) return Math.min(MAX_DEVICE_POLL_INTERVAL_MS, Math.max(1000L, rawInterval));
+        if (rawInterval >= MAX_DEVICE_POLL_INTERVAL_MS / 1000L) return MAX_DEVICE_POLL_INTERVAL_MS;
+        return Math.max(1000L, rawInterval * 1000L);
+    }
+
+    /** 兼容 expires_in 与 MiniMax 变体 expired_in（秒或毫秒时间戳），加合理上限夹紧防溢出，缺省回退 600 秒。 */
+    static long deviceDeadlineSeconds(long expiresIn, long expiredIn, long nowMs) {
+        if (expiresIn > 0L) return Math.min(expiresIn, MAX_DEVICE_DEADLINE_SECONDS);
+        if (expiredIn > 0L) {
+            long secs;
+            if (expiredIn < 1_000_000_000_000L) {
+                secs = expiredIn;
+            } else if (expiredIn > nowMs) {
+                long diff = expiredIn - nowMs;
+                secs = diff / 1000L + (diff % 1000L > 0L ? 1L : 0L);
+            } else {
+                secs = 0L;
+            }
+            if (secs > 0L) return Math.min(secs, MAX_DEVICE_DEADLINE_SECONDS);
+        }
+        return 600L;
     }
 
     public static PollResult pollDeviceFlow(Flow f) {
@@ -326,16 +404,30 @@ public class MiniMaxAuth {
             String access = j.optString("access_token", "");
 
             if (!access.isEmpty() && err.isEmpty()) {
-                long expiresIn = j.optLong("expires_in", 0L);
+                long expiresAt = parseAccessExpiresAtMs(j, System.currentTimeMillis());
+                if (expiresAt <= 0L) {
+                    pr.status = "failed";
+                    pr.error = "MiniMax 返回的令牌有效期无效，请重新登录";
+                    return pr;
+                }
                 SignIn si = new SignIn();
                 si.access = access;
                 si.refresh = j.optString("refresh_token", "");
-                si.expires = expiresIn > 0
-                        ? System.currentTimeMillis() + expiresIn * 1000L
-                        : System.currentTimeMillis() + 3600L * 1000L;
-                si.userId = jwtClaim(access, "email");
-                if (si.userId.isEmpty()) si.userId = jwtClaim(access, "name");
-                if (si.userId.isEmpty()) si.userId = jwtClaim(access, "sub");
+                si.expires = expiresAt;
+                // 登录阶段尽力查询真实 realUserID（短超时、失败不阻塞登录）；
+                // 若查不到则将 userId 留空，交由首次签到安全回填，避免把 JWT sub/email 误存为 uid。
+                Identity who = fetchIdentity(access);
+                if (who != null && !who.realUserID.isEmpty()) {
+                    si.userId = who.realUserID;
+                    si.displayName = who.displayName();
+                } else {
+                    si.userId = "";
+                    String label = jwtClaim(access, "email");
+                    if (label.isEmpty()) label = jwtClaim(access, "name");
+                    if (label.isEmpty()) label = jwtClaim(access, "account_id");
+                    if (label.isEmpty()) label = jwtClaim(access, "sub");
+                    si.displayName = label;
+                }
                 pr.status = "ready";
                 pr.signIn = si;
                 return pr;
@@ -484,14 +576,18 @@ public class MiniMaxAuth {
             if (access.isEmpty()) {
                 throw RefreshFailure.outcomeUnknown(status, "MiniMax refresh missing access_token", null);
             }
-            long expiresIn = j.optLong("expires_in", 0L);
+            long expiresAt = parseAccessExpiresAtMs(j, System.currentTimeMillis());
+            if (expiresAt <= 0L) {
+                throw RefreshFailure.outcomeUnknown(status, "MiniMax refresh returned invalid expires_in", null);
+            }
+            String nr = j.optString("refresh_token", "").trim();
+            if (nr.isEmpty() || nr.equals(refreshToken)) {
+                throw RefreshFailure.outcomeUnknown(status, "MiniMax refresh did not rotate refresh_token", null);
+            }
             SignIn si = new SignIn();
             si.access = access;
-            String nr = j.optString("refresh_token", "");
-            si.refresh = nr.isEmpty() ? refreshToken : nr;
-            si.expires = expiresIn > 0
-                    ? System.currentTimeMillis() + expiresIn * 1000L
-                    : System.currentTimeMillis() + 3600L * 1000L;
+            si.refresh = nr;
+            si.expires = expiresAt;
             return si;
         } catch (RefreshFailure rf) {
             throw rf;
@@ -514,59 +610,16 @@ public class MiniMaxAuth {
         }
     }
 
-    /**
-     * 保证账号手里有可用 access：临期（10 分钟）就用 refresh 换，换了就写回账号对象。
-     * 返回 true 表示账号对象被改过（调用方要 saveConfig —— refresh token 是一次性的）。
-     */
-    public static boolean ensureToken(JSONObject acc) {
-        if (acc == null) return false;
-        synchronized (REFRESH_LOCK) {
-            String access = acc.optString("access", acc.optString("token", ""));
-            long exp = acc.optLong("expires", 0L);
-            long now = System.currentTimeMillis();
-            if (!access.isEmpty() && exp > now + LEAD_MS) return false;
-            String rt = acc.optString("refresh", "");
-            if (rt.isEmpty()) return false;
-            SignIn si = refresh(rt);
-            if (si == null || si.access.isEmpty()) return false;
-            try {
-                acc.put("access", si.access);
-                acc.put("token", si.access);
-                acc.put("refresh", si.refresh);
-                acc.put("expires", si.expires);
-            } catch (Exception ignored) {
-            }
-            return true;
-        }
-    }
-
-    /** 强制刷新（上游 401 时用，不看时钟）：成功写回账号对象并返回 true */
-    public static boolean forceRefresh(JSONObject acc) {
-        if (acc == null) return false;
-        synchronized (REFRESH_LOCK) {
-            String rt = acc.optString("refresh", "");
-            if (rt.isEmpty()) return false;
-            SignIn si = refresh(rt);
-            if (si == null || si.access.isEmpty()) return false;
-            try {
-                acc.put("access", si.access);
-                acc.put("token", si.access);
-                acc.put("refresh", si.refresh);
-                acc.put("expires", si.expires);
-            } catch (Exception ignored) {
-            }
-            return true;
-        }
-    }
-
     // ===== MiniMax Code 的「签名账号 API」：每日签到、user/info =====
     // 这组接口不是 Bearer 就够：网关校验 yy 与 x-signature 两个 MD5 签名，
     // 还要把 mcode 客户端的一整套 query（device_platform/biz_id/app_id/...）带上。
 
     /** MiniMax Code 的签名密钥（来自客户端二进制，见插件 SIGN_SECRET） */
     public static final String SIGN_SECRET = "I*7Cf%WZ#S&%1RlZJ&C2";
-    /** 签名账号 API 的 host（国内站 agent.minimaxi.com，不是聊天用的 agent.minimax.cn） */
+    /** 签名账号 API 的主 host（国内站 agent.minimaxi.com，不是聊天用的 agent.minimax.cn） */
     public static final String AGENT = "https://agent.minimaxi.com";
+    /** 签名账号 API 的备用 host（与 agent.minimaxi.com 同套接口与凭据，用于建连/TLS 握手失败时回退） */
+    public static final String AGENT_FALLBACK = "https://agent.minimax.cn";
     /** 签到请求要按桌面端 0.6.12 的形态带上这几个 query */
     public static final String CHECKIN_QUERY = "device_platform=web&is_desktop=1&desktop_version=0.6.12";
 
@@ -611,6 +664,10 @@ public class MiniMaxAuth {
 
     /** 拼出签到/账号接口的完整 URL（含 mcode 的固定参数与签名时间戳） */
     private static String signedUrl(String path, String userID, long now) {
+        return signedUrl(AGENT, path, userID, now);
+    }
+
+    private static String signedUrl(String origin, String path, String userID, long now) {
         int tzSec = java.util.TimeZone.getDefault().getOffset(now) / 1000;
         StringBuilder q = new StringBuilder();
         q.append("device_platform=web").append("&biz_id=3").append("&app_id=3001")
@@ -627,7 +684,33 @@ public class MiniMaxAuth {
         int queryAt = path.indexOf('?');
         String basePath = queryAt < 0 ? path : path.substring(0, queryAt);
         String extra = queryAt < 0 ? "" : path.substring(queryAt + 1);
-        return AGENT + basePath + "?" + q + (extra.isEmpty() ? "" : "&" + extra);
+        return origin + basePath + "?" + q + (extra.isEmpty() ? "" : "&" + extra);
+    }
+
+    /**
+     * 仅判定「发包前建连/DNS/TLS 握手即失败」的错误：
+     * 超时（SocketTimeoutException）、线程中断与已收到 HTTP 响应的错误一律不回退，
+     * 避免弱网下超时翻倍或对写请求造成重放。
+     */
+    static boolean isUnreachedBeforeResponse(Throwable error) {
+        if (Thread.currentThread().isInterrupted()) return false;
+        boolean connectionFailure = false;
+        int depth = 0;
+        for (Throwable e = error; e != null && depth++ < 8; e = e.getCause()) {
+            if (e instanceof java.io.InterruptedIOException || e instanceof InterruptedException) return false;
+            if (e instanceof javax.net.ssl.SSLHandshakeException
+                    || e instanceof javax.net.ssl.SSLPeerUnverifiedException
+                    || e instanceof java.net.ConnectException
+                    || e instanceof java.net.UnknownHostException) {
+                connectionFailure = true;
+            }
+        }
+        return connectionFailure;
+    }
+
+    private static String unreachedReason(Throwable error) {
+        if (error == null) return "unreachable";
+        return error.getClass().getSimpleName();
     }
 
     private static void applySignedHeaders(HttpURLConnection conn, String pathWithQuery, String access,
@@ -648,42 +731,57 @@ public class MiniMaxAuth {
         conn.setRequestProperty("x-signature", sig);
     }
 
-    /** 签名 GET：返回 {code, body} */
+    /** 签名 GET：返回 {code, body}；主 host 发包前建连/TLS 失败时回退至 AGENT_FALLBACK 一次 */
     private static JSONObject signedGet(String path, String access, String userID) throws Exception {
         return signedGet(path,access,userID,System.currentTimeMillis(),MiniMaxAuth::open);
     }
     static JSONObject signedGet(String path,String access,String userID,long now,AllowanceConnectionFactory factory) throws Exception {
-        String url = signedUrl(path, userID, now);
-        String pathWithQuery = url.substring(AGENT.length());
-        HttpURLConnection conn = factory.open(url);
-        conn.setInstanceFollowRedirects(false);
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(20000);
-        applySignedHeaders(conn, pathWithQuery, access, userID, null, now);
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-        String raw = read(is);
-        JSONObject out = new JSONObject();
-        out.put("_status", code);
+        return withAgentFallback((origin, sent) -> signedGetOnce(origin, path, access, userID, now, factory, sent));
+    }
+    private static JSONObject signedGetOnce(String origin, String path, String access, String userID, long now,
+                                            AllowanceConnectionFactory factory, boolean[] sent) throws Exception {
+        String url = signedUrl(origin, path, userID, now);
+        String pathWithQuery = url.substring(origin.length());
+        HttpURLConnection conn = null;
         try {
-            out.put("_body", new JSONObject(raw));
-        } catch (Exception e) {
-            out.put("_raw", raw);
+            conn = factory.open(url);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            applySignedHeaders(conn, pathWithQuery, access, userID, null, now);
+            connectForAccountRequest(conn, sent);
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String raw = read(is);
+            JSONObject out = new JSONObject();
+            out.put("_status", code);
+            try {
+                out.put("_body", new JSONObject(raw));
+            } catch (Exception e) {
+                out.put("_raw", raw);
+            }
+            return out;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
-        return out;
     }
 
-    /** Bounded read-only account query. No refresh, redirect, sign-in or claim. */
+    /** Bounded read-only account query. No refresh, redirect, sign-in or claim; pre-response TLS/connect falls back once. */
     static JSONObject signedAllowanceGet(String path, String access, String userID, long now,
                                           AllowanceConnectionFactory factory) throws Exception {
+        return withAgentFallback((origin, sent) -> signedAllowanceGetOnce(origin, path, access, userID, now, factory, sent));
+    }
+    private static JSONObject signedAllowanceGetOnce(String origin, String path, String access, String userID, long now,
+                                                     AllowanceConnectionFactory factory, boolean[] sent) throws Exception {
         if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
-        String url = signedUrl(path, userID, now);
+        String url = signedUrl(origin, path, userID, now);
         HttpURLConnection conn = factory.open(url);
         try {
             conn.setRequestMethod("GET"); conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(3000); conn.setReadTimeout(5000);
-            applySignedHeaders(conn, url.substring(AGENT.length()), access, userID, null, now);
+            applySignedHeaders(conn, url.substring(origin.length()), access, userID, null, now);
+            connectForAccountRequest(conn, sent);
             int status = conn.getResponseCode();
             if (status != 200) throw new java.io.IOException("MiniMax account HTTP " + status);
             try (InputStream in = conn.getInputStream(); java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
@@ -698,36 +796,122 @@ public class MiniMaxAuth {
         } finally { conn.disconnect(); }
     }
 
-    /** 签名 POST（body 参与签名） */
+    /** 签名 POST（body 参与签名）；仅在写入首字节前建连/TLS 失败时回退一次，已发字节绝不重放 */
     private static JSONObject signedPost(String path, String access, String userID, String jsonBody) throws Exception {
         return signedPost(path,access,userID,jsonBody,System.currentTimeMillis(),MiniMaxAuth::open);
     }
     static JSONObject signedPost(String path,String access,String userID,String jsonBody,long now,AllowanceConnectionFactory factory) throws Exception {
         // Sign and send one normalized string; never re-serialize after signing.
-        if(jsonBody==null)jsonBody="{}";
-        String url = signedUrl(path, userID, now);
-        String pathWithQuery = url.substring(AGENT.length());
-        HttpURLConnection conn = factory.open(url);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(20000);
-        applySignedHeaders(conn, pathWithQuery, access, userID, jsonBody, now);
-        OutputStream os = conn.getOutputStream();
-        os.write(jsonBody.getBytes("UTF-8"));
-        os.flush();
-        os.close();
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-        String raw = read(is);
-        JSONObject out = new JSONObject();
-        out.put("_status", code);
+        String body = jsonBody == null ? "{}" : jsonBody;
+        return withAgentFallback((origin, sent) -> signedPostOnce(origin, path, access, userID, body, now, factory, sent));
+    }
+
+    private interface AgentRequest {
+        JSONObject execute(String origin, boolean[] sent) throws Exception;
+    }
+
+    private static JSONObject withAgentFallback(AgentRequest request) throws Exception {
+        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
+        boolean[] sent = {false};
         try {
-            out.put("_body", new JSONObject(raw));
-        } catch (Exception e) {
-            out.put("_raw", raw);
+            return request.execute(AGENT, sent);
+        } catch (Exception primaryError) {
+            if (sent[0] || !isUnreachedBeforeResponse(primaryError)) throw primaryError;
+            boolean[] fallbackSent = new boolean[]{false};
+            try {
+                return request.execute(AGENT_FALLBACK, fallbackSent);
+            } catch (Exception fallbackError) {
+                if (fallbackSent[0] || !isUnreachedBeforeResponse(fallbackError)) throw fallbackError;
+                throw new java.io.IOException("MiniMax account API unreachable on agent.minimaxi.com ("
+                        + unreachedReason(primaryError) + ") and agent.minimax.cn ("
+                        + unreachedReason(fallbackError) + ")", fallbackError);
+            }
         }
-        return out;
+    }
+    private static void connectForAccountRequest(HttpURLConnection conn, boolean[] sent) throws java.io.IOException {
+        conn.connect();
+        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
+        // Opening a request stream or waiting for response headers may dispatch the request.
+        sent[0] = true;
+    }
+
+    private static JSONObject signedPostOnce(String origin, String path, String access, String userID, String jsonBody,
+                                             long now, AllowanceConnectionFactory factory, boolean[] sent) throws Exception {
+        String url = signedUrl(origin, path, userID, now);
+        String pathWithQuery = url.substring(origin.length());
+        byte[] payload = jsonBody.getBytes("UTF-8");
+        HttpURLConnection conn = null;
+        try {
+            conn = factory.open(url);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            applySignedHeaders(conn, pathWithQuery, access, userID, jsonBody, now);
+            conn.setFixedLengthStreamingMode(payload.length);
+            connectForAccountRequest(conn, sent);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+                os.flush();
+            }
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String raw = read(is);
+            JSONObject out = new JSONObject();
+            out.put("_status", code);
+            try {
+                out.put("_body", new JSONObject(raw));
+            } catch (Exception e) {
+                out.put("_raw", raw);
+            }
+            return out;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static JSONObject extractUserInfo(JSONObject body) {
+        if (body == null) return null;
+        JSONObject data = body.optJSONObject("data");
+        JSONObject u = data == null ? null : data.optJSONObject("userInfo");
+        if (u == null && data != null) u = data.optJSONObject("user_info");
+        if (u == null) u = body.optJSONObject("userInfo");
+        if (u == null) u = body.optJSONObject("user_info");
+        return u;
+    }
+
+    private static String firstTrimmed(JSONObject obj, String... keys) {
+        if (obj == null) return "";
+        for (String key : keys) {
+            String v = obj.optString(key, "").trim();
+            if (!v.isEmpty()) return v;
+        }
+        return "";
+    }
+
+    /** 短超时尽力查询账号身份（realUserID、邮箱、昵称），登录时调用，失败返回 null */
+    public static Identity fetchIdentity(String access) {
+        return fetchIdentity(access, System.currentTimeMillis(), MiniMaxAuth::open);
+    }
+    static Identity fetchIdentity(String access, long now, AllowanceConnectionFactory factory) {
+        if (access == null || access.isEmpty()) return null;
+        try {
+            JSONObject r = signedAllowanceGet("/v1/api/user/info", access, "", now, factory);
+            JSONObject body = r.optJSONObject("_body");
+            if (body == null || !checkinBusinessOk(body)) return null;
+            JSONObject u = extractUserInfo(body);
+            if (u == null) return null;
+            String id = firstTrimmed(u, "realUserID", "real_user_id");
+            if (id.isEmpty()) return null;
+            Identity out = new Identity();
+            out.realUserID = id;
+            out.email = firstTrimmed(u, "userEmail", "email", "userMail", "user_email");
+            out.name = firstTrimmed(u, "name", "userName", "user_name");
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** 读账号真实 user id（签到必须以它作 user_id） */
@@ -735,15 +919,9 @@ public class MiniMaxAuth {
         try {
             JSONObject r = signedGet("/v1/api/user/info", access, "");
             JSONObject body = r.optJSONObject("_body");
-            if (body == null) return "";
-            JSONObject data = body.optJSONObject("data");
-            JSONObject u = data == null ? null : data.optJSONObject("userInfo");
-            if (u == null && data != null) u = data.optJSONObject("user_info");
-            if (u == null) u = body.optJSONObject("userInfo");
-            if (u == null) return "";
-            String id = u.optString("realUserID", "");
-            if (id.isEmpty()) id = u.optString("real_user_id", "");
-            return id;
+            if (body == null || !checkinBusinessOk(body)) return "";
+            JSONObject u = extractUserInfo(body);
+            return firstTrimmed(u, "realUserID", "real_user_id");
         } catch (Exception e) {
             return "";
         }
@@ -751,54 +929,127 @@ public class MiniMaxAuth {
 
     /**
      * 每日签到：读一周面板（status 1 未开始 / 2 可领 / 3 已领 / 4 不可领），今天可领就领一次。
-     * 返回 {ok, outcome(claimed|done|inactive|ineligible|failed), credit, streak, error, status}
+     * 返回 {ok, outcome(claimed|done|inactive|ineligible|auth_required|unknown|failed), credit, streak, error, status}
      */
     static Integer checkinInteger(Object value) {
         if(value instanceof Number){double n=((Number)value).doubleValue();return Double.isFinite(n)&&n==Math.rint(n)&&n>=0&&n<=Integer.MAX_VALUE?(int)n:null;}
         if(value instanceof String&&((String)value).matches("[0-9]{1,9}"))return Integer.parseInt((String)value);
         return null;
     }
+    private static boolean isAuthRefusedResponse(int httpStatus, JSONObject body) {
+        if (httpStatus == 401) return true;
+        if (body != null) {
+            JSONObject si = body.optJSONObject("statusInfo");
+            if (si != null && si.has("code")) {
+                Integer c = checkinInteger(si.opt("code"));
+                if (c != null && c.intValue() == 1000048) return true;
+            }
+        }
+        return false;
+    }
     private static boolean checkinBusinessOk(JSONObject body) {
         if(body.has("code")){Integer code=checkinInteger(body.opt("code"));if(code==null||code!=0)return false;}
         JSONObject base=body.optJSONObject("base_resp");if(base!=null&&base.has("status_code")){Integer code=checkinInteger(base.opt("status_code"));if(code==null||code!=0)return false;}
+        JSONObject statusInfo=body.optJSONObject("statusInfo");if(statusInfo!=null&&statusInfo.has("code")){Integer code=checkinInteger(statusInfo.opt("code"));if(code==null||code!=0)return false;}
         return true;
+    }
+    private static int checkinStreak(java.util.List<JSONObject> sorted, int fromIndex) {
+        int streak = 0;
+        for (int j = fromIndex; j >= 0; j--) {
+            Integer s = checkinInteger(sorted.get(j).opt("status"));
+            if (s != null && s.intValue() == 3) streak++;
+            else break;
+        }
+        return streak;
     }
     private static void checkinCredit(JSONObject out,Object value) { Integer n=checkinInteger(value);if(n!=null)out.put("credit",n); }
     public static JSONObject checkin(String access,String userID){return checkin(access,userID,true);}
     static JSONObject checkin(String access, String userID,boolean claimAllowed) {
+        return checkin(access, userID, claimAllowed, System.currentTimeMillis(), MiniMaxAuth::open);
+    }
+    static JSONObject checkin(String access, String userID, boolean claimAllowed, long now, AllowanceConnectionFactory factory) {
         CheckinEvidence.query();
         JSONObject out = new JSONObject();
         try {
             String uid = userID == null ? "" : userID.trim();
-            if (uid.isEmpty()) uid = realUserID(access);
+            if (uid.isEmpty()) {
+                JSONObject infoResp = signedGet("/v1/api/user/info", access, "", now, factory);
+                int infoStatus = infoResp.optInt("_status", 0);
+                JSONObject infoBody = infoResp.optJSONObject("_body");
+                if (isAuthRefusedResponse(infoStatus, infoBody)) {
+                    out.put("ok", false).put("status", infoStatus).put("outcome", "auth_required")
+                            .put("_authRefusedBeforeClaim", true)
+                            .put("error", "MiniMax 登录态被账号接口拒绝");
+                    return out;
+                }
+                if (infoStatus >= 200 && infoStatus < 300 && infoBody != null && checkinBusinessOk(infoBody)) {
+                    uid = firstTrimmed(extractUserInfo(infoBody), "realUserID", "real_user_id");
+                }
+            }
             if (uid.isEmpty()) {
                 out.put("ok", false);
                 out.put("error", "读不到 MiniMax 账号的 realUserID，无法签到");
                 return out;
             }
-            JSONObject st = signedGet("/minimax-cloud/api/v1/signin/status", access, uid);
+            JSONObject st = signedGet("/minimax-cloud/api/v1/signin/status", access, uid, now, factory);
             JSONObject body = st.optJSONObject("_body");
-            out.put("status", st.optInt("_status", 0));
+            int stStatus = st.optInt("_status", 0);
+            out.put("status", stStatus);
+            if (isAuthRefusedResponse(stStatus, body)) {
+                out.put("ok", false).put("outcome", "auth_required")
+                        .put("_authRefusedBeforeClaim", true)
+                        .put("error", "MiniMax 登录态被签到接口拒绝");
+                return out;
+            }
             if (body == null) {
                 out.put("ok", false);
-                out.put("error", "签到面板返回非 JSON: " + st.optString("_raw", ""));
+                out.put("error", "签到面板返回非 JSON");
                 return out;
             }
-            if(st.optInt("_status",0)<200||st.optInt("_status",0)>=300||!checkinBusinessOk(body))return out.put("ok",false).put("outcome","unknown").put("verified",false).put("message","官方签到状态未成功返回，未发送领取请求");
+            if(stStatus<200||stStatus>=300||!checkinBusinessOk(body))return out.put("ok",false).put("outcome","failed").put("verified",false).put("claimPossible",false).put("safeToRetry",true).put("message","官方签到状态未成功返回，未发送领取请求");
             JSONObject data = body.optJSONObject("data");
             JSONArray days = data == null ? null : data.optJSONArray("days");
-            if (days == null || days.length() == 0) {
-                out.put("ok", false);
-                out.put("error", "签到面板里没有 days 字段: " + body.toString());
-                return out;
+            if (days == null || days.length() != 7) {
+                return out.put("ok", false).put("outcome", "failed").put("verified", false)
+                        .put("claimPossible", false).put("safeToRetry", true)
+                        .put("message", "官方签到面板须包含完整七天，未发送领取请求");
             }
-            JSONObject today = null;
+            java.util.List<JSONObject> sorted = new java.util.ArrayList<JSONObject>(days.length());
             for (int i = 0; i < days.length(); i++) {
                 JSONObject d = days.optJSONObject(i);
-                if (d != null && Boolean.TRUE.equals(d.opt("is_today"))) {
-                    today = d;
-                    break;
+                if (d == null || checkinInteger(d.opt("day_no")) == null) {
+                    return out.put("ok", false).put("outcome", "failed").put("verified", false)
+                            .put("claimPossible", false).put("safeToRetry", true)
+                            .put("message", "官方签到面板条目不完整，未发送领取请求");
                 }
+                sorted.add(d);
+            }
+            java.util.Collections.sort(sorted, (a, b) -> Integer.compare(
+                    checkinInteger(a.opt("day_no")), checkinInteger(b.opt("day_no"))));
+            for (int i = 0; i < sorted.size(); i++) {
+                if (checkinInteger(sorted.get(i).opt("day_no")) != i + 1) {
+                    return out.put("ok", false).put("outcome", "failed").put("verified", false)
+                            .put("claimPossible", false).put("safeToRetry", true)
+                            .put("message", "官方签到面板序号异常，未发送领取请求");
+                }
+            }
+            JSONObject today = null;
+            int todayIndex = -1;
+            int todayCount = 0;
+            int claimableCount = 0;
+            for (int i = 0; i < sorted.size(); i++) {
+                JSONObject d = sorted.get(i);
+                if (Boolean.TRUE.equals(d.opt("is_today"))) {
+                    todayCount++;
+                    if (today == null) { today = d; todayIndex = i; }
+                }
+                Integer stVal = checkinInteger(d.opt("status"));
+                if (stVal != null && stVal.intValue() == 2) claimableCount++;
+            }
+            if (todayCount > 1 || claimableCount > 1) {
+                return out.put("ok", false).put("outcome", "failed").put("verified", false)
+                        .put("claimPossible", false).put("safeToRetry", true)
+                        .put("message", "官方签到面板状态重复异常，未发送领取请求");
             }
             if (today == null) {
                 out.put("ok", true);
@@ -806,13 +1057,15 @@ public class MiniMaxAuth {
                 return out;
             }
             Integer dayValue=checkinInteger(today.opt("status"));
-            if(dayValue==null||dayValue<1||dayValue>4)return out.put("ok",false).put("outcome","unknown").put("verified",false).put("message","官方今日状态不完整，未发送领取请求");
+            if(dayValue==null||dayValue<1||dayValue>4)return out.put("ok",false).put("outcome","failed").put("verified",false).put("claimPossible",false).put("safeToRetry",true).put("message","官方今日状态不完整，未发送领取请求");
             int dstatus=dayValue;
             out.put("dayStatus", dstatus);
             if (dstatus == 3) {
                 out.put("ok", true);
                 out.put("outcome", "done").put("verified",true).put("message","今日已签到，无需重复签到");
                 checkinCredit(out,today.opt("points"));
+                int streak = checkinStreak(sorted, todayIndex);
+                if (streak > 0) out.put("streak", streak);
                 out.put("uid", uid);
                 return out;
             }
@@ -830,12 +1083,12 @@ public class MiniMaxAuth {
             }
             if(!claimAllowed)return out.put("ok",true).put("outcome","not_checked").put("verified",true).put("message","今日尚未签到");
             CheckinEvidence.claim();
-            JSONObject claim = signedPost("/minimax-cloud/api/v1/signin/claim", access, uid, "{}");
+            JSONObject claim = signedPost("/minimax-cloud/api/v1/signin/claim", access, uid, "{}", now, factory);
             JSONObject cb = claim.optJSONObject("_body");
             out.put("claimStatus", claim.optInt("_status", 0));
             if (cb == null) {
                 out.put("ok", false);
-                out.put("error", "领取返回非 JSON: " + claim.optString("_raw", ""));
+                out.put("error", "领取返回非 JSON");
                 return out;
             }
             JSONObject cd = cb.optJSONObject("data");
@@ -844,15 +1097,19 @@ public class MiniMaxAuth {
             int r=resultValue==null?0:resultValue;
             out.put("ok",success);
             if(success&&cd!=null)checkinCredit(out,cd.opt("points"));
+            if(success) {
+                int streak = checkinStreak(sorted, todayIndex - 1) + 1;
+                if (streak > 0) out.put("streak", streak);
+            }
             out.put("outcome",success?(r==1?"claimed":"done"):"unknown");
             out.put("verified",success).put("evidenceType","official_claim");
-            if (r != 1 && r != 2) out.put("error", "未知 claim_result: " + (cd == null ? "null" : cd.toString()));
+            if (r != 1 && r != 2) out.put("error", "领取结果无法确认");
             out.put("uid", uid);
             return out;
         } catch (Exception e) {
             try {
                 out.put("ok", false);
-                out.put("error", e.getMessage() == null ? "签到失败" : e.getMessage());
+                out.put("error", "MiniMax 签到请求失败（" + e.getClass().getSimpleName() + "）");
             } catch (Exception ignored) {
             }
             return out;

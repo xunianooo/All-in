@@ -181,6 +181,17 @@ public final class QoderStreamOfflineTest {
         fake = new Fake(403, new Source("{\"code\":10605}"));
         try { open(fake); throw new AssertionError("HTTP queue accepted"); }
         catch (QoderStream.Failure ex) { check(ex.status == 503, "HTTP queue mapping"); }
+        String range = "Range of max_tokens should be [1, 32]";
+        for (int status : new int[]{400, 500}) {
+            fake = new Fake(status, new Source(new JSONObject().put("message", range).toString()));
+            try { open(fake); throw new AssertionError("range refusal accepted"); }
+            catch (QoderStream.Failure ex) {
+                check(ex.sentOrUnknown && ex.maxTokensCap == (status == 400 ? 32 : 0), "range retry requires a validation response");
+            }
+        }
+        fake = new Fake(400, new Source(new JSONObject().put("code", 10605).put("message", range).toString()));
+        try { open(fake); throw new AssertionError("queue accepted"); }
+        catch (QoderStream.Failure ex) { check(ex.status == 503 && ex.maxTokensCap == 0, "queue verdict takes priority over range text"); }
         String first = delta(new JSONObject().put("content", "hello"), null);
         invalid(first + queue, original());
         invalid(first, original());
@@ -290,6 +301,20 @@ public final class QoderStreamOfflineTest {
                     "usage normalization and zero detail omission");
             check(observed[0].getInt("completion_tokens") == 7, "observer missed latest usage");
         }
+        // Trailing unnamed native tool call after valid content is dropped instead of breaking the turn (plugins#579).
+        String trailingNameless = delta(new JSONObject().put("content", "answer text"), null)
+                + tools(tool(0, "nameless-1", null, "{\"x\":1}"))
+                + delta(new JSONObject(), "tool_calls") + done();
+        try (QoderStream.Stream stream = open(new Fake(200, new Source(trailingNameless)))) {
+            JSONObject agg = stream.aggregate();
+            JSONObject choice = agg.getJSONArray("choices").getJSONObject(0);
+            check("stop".equals(choice.getString("finish_reason")), "dropped trailing nameless call restores stop finish");
+            check("answer text".equals(choice.getJSONObject("message").getString("content")), "visible text preserved");
+            check(!choice.getJSONObject("message").has("tool_calls"), "unnamed call never emitted");
+        }
+        // A reply with ONLY an unnamed native tool call (no text/reasoning/named tool) must still fail.
+        invalid(tools(tool(0, "nameless-only", null, "{\"x\":1}")) + delta(new JSONObject(), "tool_calls") + done(), original());
+
         String invalid = delta(new JSONObject().put("content", "visible"), null)
                 + tools(tool(0, "native", "one", "{}")) + delta(new JSONObject(), "unrecognized") + done();
         try (QoderStream.Stream stream = open(new Fake(200, new Source(invalid)))) {

@@ -88,6 +88,7 @@ public class LoginActivity extends Activity {
     private boolean workBuddyInitializing;
     private Button workBuddyDoneButton;
     private Button workBuddyReopenBrowserButton;
+    private Button workBuddyCopyLinkButton;
     private String workBuddyBrowserUrl = "";
     private long workBuddyBrowserDeadline;
     private String currentState = "";
@@ -97,6 +98,7 @@ public class LoginActivity extends Activity {
     private volatile int raccoonOAuthGeneration;
     private String currentZCodeSite = "zai";
     private String zcodeFlowId = "";
+    private volatile int zcodeGeneration;
     private String clineFlowId = "";
     /** GitHub Copilot / MiniMax 这类纯设备流的当前 flowId */
     private String deviceFlowId = "";
@@ -172,7 +174,7 @@ public class LoginActivity extends Activity {
         }
         String siteArg = getIntent().getStringExtra("site");
         if (siteArg != null && !siteArg.isEmpty()) {
-            currentZCodeSite = "bigmodel".equals(siteArg) ? "bigmodel" : "zai";
+            currentZCodeSite = ZCodeAuth.normalizeLogin(siteArg);
         }
 
         LinearLayout root = new LinearLayout(this);
@@ -209,7 +211,7 @@ public class LoginActivity extends Activity {
 
         // 右上角“完成/提取”按钮
         Button doneBtn = new Button(this);
-        doneBtn.setText("完成入池");
+        doneBtn.setText("zcode".equals(currentProvider) ? "检查状态" : "完成入池");
         if (usesWorkBuddyAuthorization()) workBuddyDoneButton = doneBtn;
         doneBtn.setTextColor(Color.WHITE);
         doneBtn.setBackgroundColor(Color.parseColor("#10b981"));
@@ -219,6 +221,7 @@ public class LoginActivity extends Activity {
             @Override
             public void onClick(View v) {
                 if ("trae-cn".equals(currentProvider)) checkTraeStatus();
+                else if ("zcode".equals(currentProvider)) checkZCodeStatusManual();
                 else if (usesWorkBuddyAuthorization()) {
                     if(workBuddyInitializing)return;
                     if(isPolling) {
@@ -274,15 +277,27 @@ public class LoginActivity extends Activity {
             content.setOrientation(LinearLayout.VERTICAL);
             content.setPadding(30, 32, 30, 20);
             TextView instructions = new TextView(this);
-            instructions.setText("点击右上角开始后，授权链接有效期为 5 分钟。浏览器完成操作后，可返回这里查看入池状态。");
+            instructions.setText("点击右上角开始后，授权链接有效期为 5 分钟。浏览器完成操作后，可返回这里查看入池状态。\n\n"
+                    + "若登录页只显示标题、页面一直白屏，通常是因为静态资源域名 download.codebuddy.ai 未走代理或被拦截：\n"
+                    + "1. 请将代理切为全局模式（或确保 workbuddy.ai 与 codebuddy.ai 同走海外代理，且浏览器在代理名单内）；\n"
+                    + "2. 点击下方「复制授权链接」改用 Chrome / Edge 打开完成登录。");
             instructions.setTextColor(Color.WHITE);
-            instructions.setTextSize(15);
+            instructions.setTextSize(14);
+            instructions.setLineSpacing(4f, 1.15f);
             content.addView(instructions);
+            LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            btnLp.topMargin = 20;
             workBuddyReopenBrowserButton = new Button(this);
             workBuddyReopenBrowserButton.setText("重新打开浏览器");
             workBuddyReopenBrowserButton.setVisibility(View.GONE);
             workBuddyReopenBrowserButton.setOnClickListener(v -> openWorkBuddyBrowser());
-            content.addView(workBuddyReopenBrowserButton);
+            content.addView(workBuddyReopenBrowserButton, btnLp);
+            workBuddyCopyLinkButton = new Button(this);
+            workBuddyCopyLinkButton.setText("复制授权链接（用 Chrome / Edge 打开）");
+            workBuddyCopyLinkButton.setVisibility(View.GONE);
+            workBuddyCopyLinkButton.setOnClickListener(v -> copyWorkBuddyBrowserUrl());
+            content.addView(workBuddyCopyLinkButton, btnLp);
             root.addView(content);
             setContentView(root);
             return;
@@ -363,6 +378,9 @@ public class LoginActivity extends Activity {
                         && url != null && url.contains("doubao.com")) {
                     mainHandler.removeCallbacks(doubaoPoll);
                     if (doubaoAttempts < DOUBAO_MAX_ATTEMPTS) postLoginUi(doubaoPoll);
+                }
+                if ("zcode".equals(currentProvider) && url != null) {
+                    handleZCodePageFinished(url);
                 }
                 // 页面加载完成时不主动关闭页面，确保用户可以自如在网页内输入与登录
                 if ("codex".equals(currentProvider)) {
@@ -636,9 +654,28 @@ public class LoginActivity extends Activity {
             browser.addCategory(Intent.CATEGORY_BROWSABLE);
             startActivity(browser);
         } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
-            String message = "无法打开系统浏览器。可在浏览器可用后点「重新打开浏览器」。";
+            String message = "无法打开系统浏览器。可点「复制授权链接」粘贴到 Chrome / Edge 打开，或稍后点「重新打开浏览器」。";
             subtitleView.setText(message);
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void copyWorkBuddyBrowserUrl() {
+        if (workBuddyBrowserUrl.isEmpty()) return;
+        if (android.os.SystemClock.elapsedRealtime() >= workBuddyBrowserDeadline) {
+            subtitleView.setText("本次授权已过期。请先点「检查入池」或「重试确认」核对结果。");
+            return;
+        }
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) {
+                Toast.makeText(this, "剪贴板不可用，请重试", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("WorkBuddy AI 授权链接", workBuddyBrowserUrl));
+            Toast.makeText(this, "已复制授权链接，请粘贴到 Chrome / Edge 完成登录", Toast.LENGTH_LONG).show();
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(this, "复制失败，请检查剪贴板权限", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -649,6 +686,7 @@ public class LoginActivity extends Activity {
         currentState="";
         workBuddyDoneButton.setText("申请授权中");
         if (workBuddyReopenBrowserButton != null) workBuddyReopenBrowserButton.setVisibility(View.GONE);
+        if (workBuddyCopyLinkButton != null) workBuddyCopyLinkButton.setVisibility(View.GONE);
         final int generation=++workBuddyGeneration;
         subtitleView.setText("正在申请官方授权；本次登录不会移除已入池账号…");
         startLoginTask(() -> {
@@ -692,7 +730,8 @@ public class LoginActivity extends Activity {
                         workBuddyBrowserUrl = authUrl;
                         workBuddyBrowserDeadline = browserDeadline;
                         workBuddyReopenBrowserButton.setVisibility(View.VISIBLE);
-                        subtitleView.setText("请在系统浏览器完成登录。All In 正在等待授权回执。");
+                        if (workBuddyCopyLinkButton != null) workBuddyCopyLinkButton.setVisibility(View.VISIBLE);
+                        subtitleView.setText("请在系统浏览器完成登录（若白屏请切全局代理或复制链接用 Chrome/Edge 打开）。All In 正在等待授权回执。");
                         startWorkBuddyPolling(state, generation);
                         openWorkBuddyBrowser();
                     } else {
@@ -710,33 +749,56 @@ public class LoginActivity extends Activity {
         });
     }
 
+    private void handleZCodePageFinished(String url) {
+        final String hint = ZCodeAuth.pageHint(currentZCodeSite, url);
+        if (!hint.isEmpty() && isPolling) {
+            postLoginUi(() -> {
+                if (isPolling) subtitleView.setText(hint);
+            });
+        }
+        if (url.startsWith("https://zcode.z.ai/api/v1/oauth/cli/callback/") && isPolling && !zcodeFlowId.isEmpty()) {
+            final int gen = zcodeGeneration;
+            startLoginTask(() -> pollZCodeOnce(gen, false));
+        }
+    }
+
     /**
-     * 收到 zcode://oauth/callback 回跳：授权已完成，立刻加速轮询一次。
-     * 真正换 Key 仍由网关完成（poll 只需 flowId，不依赖这里的 code）。
+     * 收到 zcode://oauth/callback 回跳（兜底兼容）：兼容 Z.ai 的 code 与 BigModel 的 authCode，
+     * 并立即触发一次网关轮询确认入池。
      */
     private void onOAuthCallback(String url) {
         String code = "";
+        String authCode = "";
         try {
             android.net.Uri u = android.net.Uri.parse(url);
             code = u.getQueryParameter("code");
+            authCode = u.getQueryParameter("authCode");
         } catch (Exception ignored) {
         }
-        final boolean hasCode = code != null && !code.isEmpty();
+        final boolean hasCode = (code != null && !code.isEmpty()) || (authCode != null && !authCode.isEmpty());
         postLoginUi(new Runnable() {
             @Override
             public void run() {
-                subtitleView.setText(hasCode ? "授权成功，正在换取 API Key…" : "授权回调已收到，正在确认登录状态…");
-                Toast.makeText(LoginActivity.this, "✅ 授权成功，正在入池…", Toast.LENGTH_SHORT).show();
+                subtitleView.setText(hasCode ? "授权成功，正在换取凭证并入池…" : "授权回调已收到，正在确认登录状态…");
+                Toast.makeText(LoginActivity.this, "✅ 授权回调已收到，正在入池…", Toast.LENGTH_SHORT).show();
             }
         });
+        if (isPolling && !zcodeFlowId.isEmpty()) {
+            final int gen = zcodeGeneration;
+            startLoginTask(() -> pollZCodeOnce(gen, false));
+        }
     }
 
     /**
      * ZCode 登录：原生侧开一个 cli 流程拿到授权页，WebView 只负责让用户登录，
-     * 之后原生侧轮询，成功时由网关把 <id>.<secret> 写进供应商池。
+     * 之后原生侧轮询，成功时由网关把凭证（API Key / 短期 PAT）写进供应商池。
      */
     private void initZCodeAuth() {
-        final String siteName = "bigmodel".equals(currentZCodeSite) ? "BigModel（智谱）" : "Z.ai";
+        final int generation = ++zcodeGeneration;
+        isPolling = false;
+        zcodeFlowId = "";
+        final String siteName = "bigmodel".equals(currentZCodeSite) ? "BigModel（智谱）"
+                : ("zai_cn".equals(currentZCodeSite) ? "Z.ai 国内站（zchat.z.ai）" : "Z.ai（国际站）");
         subtitleView.setText("正在向 ZCode 申请 " + siteName + " 登录通道…");
         startLoginTask(new Runnable() {
             @Override
@@ -747,12 +809,14 @@ public class LoginActivity extends Activity {
                     // 走 raw socket：明文 HTTP 在本机被系统禁止，HttpURLConnection 直接会被拦
                     String gwBody = gatewayGet(api);
                     if (gwBody == null) throw new java.io.IOException("连接网关失败（网关未启动？）");
+                    if (generation != zcodeGeneration) return;
                     final JSONObject res = new JSONObject(gwBody);
                     if (!res.optBoolean("ok", false)) {
                         final String err = res.optString("error", "初始化失败");
                         postLoginUi(new Runnable() {
                             @Override
                             public void run() {
+                                if (generation != zcodeGeneration) return;
                                 subtitleView.setText("初始化失败：" + err);
                                 Toast.makeText(LoginActivity.this, err, Toast.LENGTH_LONG).show();
                             }
@@ -766,15 +830,17 @@ public class LoginActivity extends Activity {
                     postLoginUi(new Runnable() {
                         @Override
                         public void run() {
+                            if (generation != zcodeGeneration) return;
                             subtitleView.setText("请在下方登录 " + siteName + "，成功后自动入池");
                             webView.loadUrl(authUrl);
-                            startZCodePolling(interval);
+                            startZCodePolling(interval, generation);
                         }
                     });
                 } catch (final Exception e) {
                     postLoginUi(new Runnable() {
                         @Override
                         public void run() {
+                            if (generation != zcodeGeneration) return;
                             subtitleView.setText("连接网关失败：" + e.getMessage());
                         }
                     });
@@ -1490,64 +1556,115 @@ public class LoginActivity extends Activity {
         });
     }
 
-    private void startZCodePolling(final long intervalMs) {
+    /**
+     * ZCode 禁止走通用 Cookie/JWT 抓页入池（chat.z.ai / zchat.z.ai 会签发游客或网页 JWT，
+     * 不是 Coding Plan API Key / PAT）。右上角按钮改为即时查询轮询状态，或在流程失效/跳离工作台时重新发起。
+     */
+    private void checkZCodeStatusManual() {
+        String curUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : "";
+        String pageHint = ZCodeAuth.pageHint(currentZCodeSite, curUrl);
+        if (!isPolling || zcodeFlowId.isEmpty() || (!pageHint.isEmpty() && !curUrl.contains("/api/v1/oauth/cli/callback/"))) {
+            Toast.makeText(this, "正在重新发起 ZCode 授权登录…", Toast.LENGTH_SHORT).show();
+            initZCodeAuth();
+            return;
+        }
+        subtitleView.setText("正在向 ZCode 确认本次授权状态…");
+        final int gen = zcodeGeneration;
+        startLoginTask(() -> pollZCodeOnce(gen, true));
+    }
+
+    private boolean pollZCodeOnce(final int generation, final boolean manual) {
+        if (!isPolling || generation != zcodeGeneration || zcodeFlowId.isEmpty()) return true;
+        try {
+            String api = "http://127.0.0.1:3425/api/auth/zcode/poll?flowId="
+                    + URLEncoder.encode(zcodeFlowId, "UTF-8");
+            // 走 raw socket：明文 HTTP 在本机被系统禁止，HttpURLConnection 直接会被拦
+            String gwBody = gatewayGet(api);
+            if (gwBody == null) throw new java.io.IOException("连接网关失败（网关未启动？）");
+            if (!isPolling || generation != zcodeGeneration) return true;
+            final JSONObject res = new JSONObject(gwBody);
+            String status = res.optString("status", "");
+
+            if (res.optBoolean("ok", false) && "ready".equals(status)) {
+                isPolling = false;
+                final String plan = res.optString("plan", "");
+                final String who = res.optString("account", "");
+                postLoginUi(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != zcodeGeneration) return;
+                        String tail = plan.isEmpty() ? "" : "（" + plan + "）";
+                        Toast.makeText(LoginActivity.this,
+                                "🎉 ZCode 账号" + (who.isEmpty() ? "" : " [" + who + "]")
+                                        + " 已入池" + tail,
+                                Toast.LENGTH_LONG).show();
+                        finish();
+                    }
+                });
+                return true;
+            }
+
+            if ("failed".equals(status) || "no-plan".equals(status) || "duplicate".equals(status)
+                    || (!res.optBoolean("ok", true) && status.isEmpty())) {
+                isPolling = false;
+                final String err = res.optString("error", "登录失败");
+                postLoginUi(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != zcodeGeneration) return;
+                        subtitleView.setText(err);
+                        Toast.makeText(LoginActivity.this, err, Toast.LENGTH_LONG).show();
+                    }
+                });
+                return true;
+            }
+
+            if (manual) {
+                postLoginUi(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != zcodeGeneration || !isPolling) return;
+                        subtitleView.setText("尚未收到 ZCode 授权完成信号，请继续在下方页面完成登录（成功后会自动入池）");
+                        Toast.makeText(LoginActivity.this, "尚未完成授权，请先在下方登录并同意授权", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        } catch (final Exception e) {
+            if (manual) {
+                postLoginUi(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (generation != zcodeGeneration) return;
+                        Toast.makeText(LoginActivity.this, "状态查询失败，请稍后重试", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        }
+        return false;
+    }
+
+    private void startZCodePolling(final long intervalMs, final int generation) {
         isPolling = true;
         startLoginTask(new Runnable() {
             @Override
             public void run() {
                 long deadline = System.currentTimeMillis() + 6 * 60 * 1000L;
-                while (isPolling && System.currentTimeMillis() < deadline) {
+                while (isPolling && generation == zcodeGeneration && System.currentTimeMillis() < deadline) {
                     try {
                         Thread.sleep(intervalMs);
-                        if (!isPolling) break;
-
-                        String api = "http://127.0.0.1:3425/api/auth/zcode/poll?flowId="
-                                + URLEncoder.encode(zcodeFlowId, "UTF-8");
-                        // 走 raw socket：明文 HTTP 在本机被系统禁止，HttpURLConnection 直接会被拦
-                    String gwBody = gatewayGet(api);
-                    if (gwBody == null) throw new java.io.IOException("连接网关失败（网关未启动？）");
-                    final JSONObject res = new JSONObject(gwBody);
-                        String status = res.optString("status", "");
-
-                        if (res.optBoolean("ok", false) && "ready".equals(status)) {
-                            isPolling = false;
-                            final String plan = res.optString("plan", "");
-                            final String who = res.optString("account", "");
-                            postLoginUi(new Runnable() {
-                                @Override
-                                public void run() {
-                                    String tail = plan.isEmpty() ? "" : "（" + plan + "）";
-                                    Toast.makeText(LoginActivity.this,
-                                            "🎉 ZCode 账号" + (who.isEmpty() ? "" : " [" + who + "]")
-                                                    + " 已入池" + tail,
-                                            Toast.LENGTH_LONG).show();
-                                    finish();
-                                }
-                            });
-                            return;
-                        }
-
-                        if ("failed".equals(status) || "no-plan".equals(status) || "duplicate".equals(status)) {
-                            isPolling = false;
-                            final String err = res.optString("error", "登录失败");
-                            postLoginUi(new Runnable() {
-                                @Override
-                                public void run() {
-                                    subtitleView.setText(err);
-                                    Toast.makeText(LoginActivity.this, err, Toast.LENGTH_LONG).show();
-                                }
-                            });
-                            return;
-                        }
-                    } catch (Exception ignored) {
+                    } catch (InterruptedException ignored) {
+                        break;
                     }
+                    if (!isPolling || generation != zcodeGeneration) break;
+                    if (pollZCodeOnce(generation, false)) return;
                 }
-                if (isPolling) {
+                if (isPolling && generation == zcodeGeneration) {
                     isPolling = false;
                     postLoginUi(new Runnable() {
                         @Override
                         public void run() {
-                            subtitleView.setText("登录超时，请返回后重新发起");
+                            if (generation != zcodeGeneration) return;
+                            subtitleView.setText("登录超时，请点右上角「检查状态」重新发起");
                         }
                     });
                 }
@@ -1628,6 +1745,7 @@ public class LoginActivity extends Activity {
                 currentState = "";
                 workBuddyBrowserUrl = "";
                 if (workBuddyReopenBrowserButton != null) workBuddyReopenBrowserButton.setVisibility(View.GONE);
+                if (workBuddyCopyLinkButton != null) workBuddyCopyLinkButton.setVisibility(View.GONE);
             }
             workBuddyDoneButton.setText(fresh?"重新授权":"重试确认");
             subtitleView.setText(message);
@@ -1721,6 +1839,7 @@ public class LoginActivity extends Activity {
         if ("deepseek_web".equals(currentProvider)) { extractDeepSeek(isManualClick); return; }
         if ("doubao-work".equals(currentProvider)) { extractDoubaoWork(isManualClick); return; }
         if ("zhipu_web".equals(currentProvider)) return;
+        if ("zcode".equals(currentProvider)) { checkZCodeStatusManual(); return; }
         // 1. 原生 CookieManager 扫描（直接从底层的 Cookie 数据库提取，包含 HttpOnly 与跨子域名 Cookie）
         String tokenFound = "";
         String userFound = getProviderDisplayName(currentProvider) + "用户";

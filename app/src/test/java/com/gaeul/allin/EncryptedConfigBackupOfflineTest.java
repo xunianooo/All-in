@@ -51,6 +51,106 @@ public class EncryptedConfigBackupOfflineTest {
         BackupCoordinator.Preview p2 = BackupCoordinator.preview(failing, encrypted, pass());
         fails(() -> BackupCoordinator.apply(failing, p2, pass())); if (!Arrays.equals(config, failing.state)) throw new AssertionError("rollback");
         Thread.currentThread().interrupt(); fails(() -> EncryptedConfigBackup.decrypt(encrypted, pass())); Thread.interrupted();
+
+        // Version 2 backup: carries matched account refresh protection + manifest digests, verifies tamper, merges monotonically.
+        java.nio.file.Path srcDir = java.nio.file.Files.createTempDirectory("backup-v2-src-");
+        java.nio.file.Path dstDir = java.nio.file.Files.createTempDirectory("backup-v2-dst-");
+        byte[] v2Config = bytes("{\"server\":{},\"providers\":["
+                + "{\"id\":\"workbuddy\",\"accounts\":[{\"id\":\"wb1\",\"refresh\":\"wb-rt-spent\",\"access\":\"wb-acc\"}]},"
+                + "{\"id\":\"minimax-code\",\"accounts\":[{\"id\":\"mm1\",\"refresh\":\"mm-rt-spent\",\"access\":\"mm-acc\"}]}"
+                + "]}");
+        String wbDigest = AccountTransferProtection.digest("workbuddy", "wb-rt-spent");
+        String localNewerDigest = AccountTransferProtection.digest("workbuddy", "wb-rt-newer-local");
+        java.nio.file.Files.write(srcDir.resolve("refresh-uncertain.workbuddy.fence"),
+                ("s workbuddy " + wbDigest + "\n").getBytes(StandardCharsets.US_ASCII));
+        MiniMaxRefreshJournal srcMm = MiniMaxTestJournal.fixture(srcDir.toFile());
+        MiniMaxRefreshJournal.Ticket mmT = srcMm.begin("mm1", "mm-rt-spent");
+        srcMm.complete(mmT);
+        byte[] capturedProtection = BackupProtectionState.capture(srcDir.toFile(), v2Config, srcMm);
+        String protText = new String(capturedProtection, StandardCharsets.UTF_8);
+        if (protText.contains("wb-rt-spent") || protText.contains("mm-rt-spent") || protText.contains("mm1"))
+            throw new AssertionError("protection payload leaked raw credential or account id");
+        byte[] v2Cipher = EncryptedConfigBackup.encryptV2(v2Config, capturedProtection, pass());
+        try (EncryptedConfigBackup.Payload pV2 = EncryptedConfigBackup.decryptPayload(v2Cipher, pass())) {
+            if (pV2.version != 2 || !pV2.protectionIncluded || pV2.protectedEntries != 2 || !Arrays.equals(v2Config, pV2.config))
+                throw new AssertionError("v2 roundtrip mismatch");
+        }
+        // Legacy v1 decryptPayload clearly marks protectionIncluded=false
+        try (EncryptedConfigBackup.Payload pV1 = EncryptedConfigBackup.decryptPayload(encrypted, pass())) {
+            if (pV1.version != 1 || pV1.protectionIncluded || pV1.protection != null)
+                throw new AssertionError("v1 payload metadata mismatch");
+        }
+        // Flipping header flags or ciphertext fails GCM AAD authentication
+        byte[] badFlags = v2Cipher.clone(); badFlags[7] ^= 1;
+        fails(() -> EncryptedConfigBackup.decryptPayload(badFlags, pass()));
+        byte[] badBody = v2Cipher.clone(); badBody[badBody.length - 1] ^= 1;
+        fails(() -> EncryptedConfigBackup.decryptPayload(badBody, pass()));
+
+        // Monotonic union restore onto a different device that already has newer local spent record
+        java.nio.file.Files.write(dstDir.resolve("refresh-uncertain.workbuddy.fence"),
+                ("s workbuddy " + localNewerDigest + "\n").getBytes(StandardCharsets.US_ASCII));
+        MiniMaxRefreshJournal dstMm = MiniMaxTestJournal.fixture(dstDir.toFile());
+        BackupProtectionState.mergeMonotonically(dstDir.toFile(), v2Config, capturedProtection, dstMm);
+        java.util.Map<String, String> mergedFences = AccountTransferProtection.readAllFromDirectory(dstDir.toFile());
+        if (!"spent".equals(mergedFences.get(localNewerDigest)) || !"spent".equals(mergedFences.get(wbDigest)))
+            throw new AssertionError("monotonic merge lost local or backup fence");
+        if (!"spent".equals(dstMm.protectionTag("mm-rt-spent")))
+            throw new AssertionError("new-device MiniMax journal did not absorb backup spent fence");
+
+        // Second-pass hardening regressions:
+        // 1) Damaged legacy refresh-uncertain.fence fails closed even with empty fences
+        java.nio.file.Path corruptLegacyDir = java.nio.file.Files.createTempDirectory("backup-v2-legacy-bad-");
+        java.nio.file.Files.write(corruptLegacyDir.resolve("refresh-uncertain.fence"), "bad line\n".getBytes(StandardCharsets.US_ASCII));
+        byte[] emptyProt = bytes("{\"schemaVersion\":1,\"scope\":\"matched_account_fences\",\"fences\":{}}");
+        fails(() -> BackupProtectionState.mergeMonotonically(corruptLegacyDir.toFile(), config, emptyProt, MiniMaxTestJournal.fixture(corruptLegacyDir.toFile())));
+
+        // 2) Damaged minimax-refresh.journal fails closed in BOTH capture() and mergeMonotonically() even when config has no minimax-code accounts
+        java.nio.file.Path corruptMmDir = java.nio.file.Files.createTempDirectory("backup-v2-mm-bad-");
+        java.nio.file.Files.write(corruptMmDir.resolve("minimax-refresh.journal"), new byte[]{1, 2, 3});
+        fails(() -> BackupProtectionState.capture(corruptMmDir.toFile(), config, MiniMaxTestJournal.fixture(corruptMmDir.toFile())));
+        fails(() -> BackupProtectionState.mergeMonotonically(corruptMmDir.toFile(), config, emptyProt, MiniMaxTestJournal.fixture(corruptMmDir.toFile())));
+
+        // 3) Strict protection schema rejects fractional schemaVersion and unknown keys
+        fails(() -> BackupProtectionState.validate(bytes("{\"schemaVersion\":1.5,\"scope\":\"matched_account_fences\",\"fences\":{}}")));
+        fails(() -> BackupProtectionState.validate(bytes("{\"schemaVersion\":1,\"scope\":\"matched_account_fences\",\"fences\":{},\"extra\":1}")));
+
+        // 4) UsageLedger.init(null) + record() never creates relative usage/ dir or throws NPE
+        UsageLedger.init(null);
+        UsageLedger.Row synthetic = new UsageLedger.Row();
+        synthetic.t = System.currentTimeMillis(); synthetic.prov = "paced"; synthetic.model = "m1"; synthetic.status = 200;
+        UsageLedger.record(synthetic);
+        if (new java.io.File("usage").exists())
+            throw new AssertionError("UsageLedger.init(null) leaked relative usage/ dir into working tree");
+
+        // 5) Restore mode classification (same_device vs cross_device vs legacy_unprotected)
+        if (!BackupProtectionState.MODE_SAME_DEVICE.equals(BackupProtectionState.classifyRestoreMode(srcDir.toFile(), capturedProtection)))
+            throw new AssertionError("same_device mode mismatch");
+        if (!BackupProtectionState.MODE_CROSS_DEVICE.equals(BackupProtectionState.classifyRestoreMode(dstDir.toFile(), capturedProtection)))
+            throw new AssertionError("cross_device mode mismatch");
+        if (!BackupProtectionState.MODE_LEGACY_UNPROTECTED.equals(BackupProtectionState.classifyRestoreMode(srcDir.toFile(), null)))
+            throw new AssertionError("legacy_unprotected mode mismatch");
+
+        // 6) Legacy v1 backup restore monotonically fences one-use refresh tokens as unknown (requiring re-auth)
+        //    without ever downgrading or removing existing local spent anti-replay fences.
+        java.nio.file.Path v1Dir = java.nio.file.Files.createTempDirectory("backup-v1-reauth-");
+        String existingSpentDigest = AccountTransferProtection.digest("workbuddy", "wb-rt-spent");
+        String freshLegacyDigest = AccountTransferProtection.digest("workbuddy", "wb-rt-legacy-unverified");
+        java.nio.file.Files.write(v1Dir.resolve("refresh-uncertain.workbuddy.fence"),
+                ("s workbuddy " + existingSpentDigest + "\n").getBytes(StandardCharsets.US_ASCII));
+        byte[] v1RestoreConfig = bytes("{\"server\":{},\"providers\":["
+                + "{\"id\":\"workbuddy\",\"accounts\":[{\"id\":\"wb1\",\"refresh\":\"wb-rt-spent\"},{\"id\":\"wb2\",\"refresh\":\"wb-rt-legacy-unverified\"}]},"
+                + "{\"id\":\"minimax-code\",\"accounts\":[{\"id\":\"mm1\",\"refresh\":\"mm-rt-legacy-unverified\"}]}"
+                + "]}");
+        MiniMaxRefreshJournal v1Mm = MiniMaxTestJournal.fixture(v1Dir.toFile());
+        BackupProtectionState.fenceLegacyBackupOneUseTokens(v1Dir.toFile(), v1RestoreConfig, v1Mm);
+        java.util.Map<String, String> v1Fences = AccountTransferProtection.readAllFromDirectory(v1Dir.toFile());
+        if (!"spent".equals(v1Fences.get(existingSpentDigest)))
+            throw new AssertionError("v1 legacy restore downgraded existing local spent fence");
+        if (!"unknown".equals(v1Fences.get(freshLegacyDigest)))
+            throw new AssertionError("v1 legacy restore did not fence unverified one-use workbuddy refresh token");
+        if (!"unknown".equals(v1Mm.protectionTag("mm-rt-legacy-unverified")))
+            throw new AssertionError("v1 legacy restore did not fence unverified MiniMax refresh token");
+
         System.out.println("EncryptedConfigBackupOfflineTest OK");
     }
 }

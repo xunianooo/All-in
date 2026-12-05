@@ -683,6 +683,31 @@ final class ZCodeGift {
         long length=conn.getContentLengthLong();
         return length>=0 && count[0]!=length ? null : result;
     }
+    /**
+     * 对齐上游 refusedEnvelope()（0.1.74, plugins#1639）：
+     * ZCode 拒绝过旧客户端版本时返回空 200 {"code":0,"msg":"","logid":"..."}，
+     * 既没有正文也没有错误字段；识别后直接返回 400 版本提示，避免误判为流截断或反复重试。
+     */
+    static boolean isRefusedVersionEnvelope(String text) {
+        if (text == null || text.length() > 1024) return false;
+        String trimmed = text.trim();
+        if (trimmed.isEmpty() || trimmed.charAt(0) != '{') return false;
+        try {
+            com.gaeul.allin.json.JSONTokener tokener = new com.gaeul.allin.json.JSONTokener(trimmed);
+            Object parsed = tokener.nextValue();
+            if (!(parsed instanceof JSONObject) || tokener.nextClean() != 0) return false;
+            JSONObject b = (JSONObject) parsed;
+            if (!"0".equals(String.valueOf(b.opt("code")))) return false;
+            if (!b.optString("msg", "").isEmpty()) return false;
+            for (String k : new String[]{"data", "error", "content", "choices", "result", "usage", "parts", "candidates"}) {
+                if (b.has(k)) return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static String localError(String message, long retry) {
         JSONObject error = new JSONObject(); JSONObject root = new JSONObject();
         try { error.put("type", "local_cooldown"); error.put("message", message); error.put("retry_after_ms", retry); root.put("error", error); }
@@ -807,6 +832,12 @@ final class ZCodeGift {
                 byte[] data; try (InputStream read=input) { data=readBounded(read,8*1024*1024); }
                 if (data == null) { out.status=-1; out.error="Response exceeds local limit"; return out; }
                 String text=new String(data,"UTF-8");
+                if (out.status == 200 && isRefusedVersionEnvelope(text)) {
+                    out.status=400;
+                    out.error="ZCode client version refused (" + APP_VERSION + ")";
+                    out.errorBody="{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"ZCode 返回了空响应 {code:0,msg:\\\"\\\"}，当前客户端版本号 (" + APP_VERSION + ") 可能已过期，请升级 All In 后重试。\"}}";
+                    return out;
+                }
                 if (data.length <= 65536 && ZCodeRefusalPolicy.classify(405,text)==ZCodeRefusalPolicy.Kind.ACCOUNT) {
                     out.status=405; out.errorBody=text; out.businessCode=safeBusinessCode(text); out.classification=cooldown.observe(POLICY_URL,account,scope,405,text);
                     out.refused=true; out.error="HTTP 405"; return out;

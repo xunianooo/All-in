@@ -10,7 +10,7 @@
 python <私密签名目录>/build-signed.py <All-in源码目录> --android-sdk <Android SDK目录> --offline
 ```
 
-要求 JDK 17、Python 3、Android SDK 37。脚本读取私密密码文件，仅将 MAGPIE_KEYSTORE / MAGPIE_KEYSTORE_PASS / MAGPIE_KEY_PASS / MAGPIE_KEY_ALIAS 传给本次 Gradle 子进程；不要在命令行、源码、记忆或日志粘贴这些值。正式构建不要传 `-PunsignedRelease` 或使用隔离调试包。
+要求 JDK 17、Python 3、Android SDK 37。脚本读取私密密码文件，仅将 ALLIN_KEYSTORE / ALLIN_KEYSTORE_PASS / ALLIN_KEY_PASS / ALLIN_KEY_ALIAS（默认 `gaeul`）传给本次 Gradle 子进程；不要在命令行、源码、记忆或日志粘贴这些值。正式构建不要传 `-PunsignedRelease` 或使用隔离调试包。
 
 正式包名：`com.gaeul.allin`。预期签名证书公开 SHA-256：`34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443`。
 

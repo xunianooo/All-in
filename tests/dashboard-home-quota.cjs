@@ -40,6 +40,7 @@ let appConfig={providers:[wb,trae,raccoon,loomy,codex]};
 const API_BASE='';
 const requests=[];
 let error='',active=0,peak=0,heldProvider='',release;
+let billingReplies=[];
 const providerBillingCache={}, billingRequests={}, billingPending=new Map(), billingCatalogPending=new Map();
 const notices=[], authCalls=[], authPaths=[], migrationNotices=[];
 function alert(text) { migrationNotices.push(text); }
@@ -90,7 +91,10 @@ async function fetch(url,opts) {
    if(provider===heldProvider)await new Promise(resolve=>release=resolve);
    else await new Promise(resolve=>setTimeout(resolve,8));
    if(provider===error)throw new Error('fixture unavailable');
-   return {ok:true,json:async()=>({ok:true,provider,accounts:data[provider]})};
+   const reply=billingReplies.length ? billingReplies.shift() : null;
+   if(typeof reply==='number')return {ok:false,status:reply};
+   if(reply?.busy)return {ok:false,status:409,headers:new Headers({'Retry-After':'1'})};
+   return {ok:true,json:async()=>({ok:true,provider,accounts:reply || data[provider]})};
  } finally {active--;}
 }
 `;
@@ -111,7 +115,7 @@ const assertions = String.raw`
  verify([...node('home-quota-list').children].every(row=>row.scrollWidth<=row.clientWidth),'account rows fit the narrow card');
  error='raccoon';
  const first=refreshHomeQuota(true); await refreshHomeQuota(true); await first;
- verify(requests.length===10&&!node('home-quota-refresh').disabled,'refresh double-click sends one batch');
+ verify(requests.length===11&&!node('home-quota-refresh').disabled,'double-click shares one batch with one retry for the failed provider');
  verify(node('home-quota-total').textContent==='7,759.47'&&node('home-quota-status').textContent.includes('上次结果'),'failed account keeps marked snapshot');
  verify(node('home-quota-details').open,'refresh keeps disclosure expanded');
  data.loomy=[account('l',money(1.25,[{name:'daily',remaining:2.25,unit:'credits'}]))];
@@ -132,6 +136,41 @@ const assertions = String.raw`
  verify(node('home-quota-total').textContent==='—'&&node('home-quota-list').textContent.includes('不限额'),'unlimited is not numeric zero');
  data['trae-cn']=[account('a',money(0))]; await refreshHomeQuota(true);
  verify(node('home-quota-total').textContent==='0','known zero remains numeric');
+ const quotaKey=JSON.stringify(['trae-cn','a']);
+ const transient=[{accountId:'a',errorKind:'unavailable',failureKind:'timeout'}];
+ let beforeRetry=requests.length;
+ billingReplies=[transient,[account('a',money(11))]];
+ await refreshHomeQuota(true);
+ verify(requests.length===beforeRetry+2 && node('home-quota-total').textContent==='11','one typed transient retry recovers quota');
+ verify(new URL(requests.at(-1).url,'http://fixture').searchParams.getAll('accountId').join(',')==='a','retry sends only the transient account ID');
+ beforeRetry=requests.length;
+ const savedObservation=homeQuotaCache.get(quotaKey).observed;
+ billingReplies=[401]; await refreshHomeQuota(true);
+ verify(requests.length===beforeRetry+1 && homeQuotaCache.get(quotaKey).observed===savedObservation
+   && homeQuotaCache.get(quotaKey).stale,'authorization failure preserves the last observation without retry');
+ beforeRetry=requests.length;
+ billingReplies=[429]; await refreshHomeQuota(true);
+ verify(requests.length===beforeRetry+1,'rate limit does not immediately retry');
+ beforeRetry=requests.length;
+ billingReplies=[[{accountId:'a',errorKind:'not_provided'}]]; await refreshHomeQuota(true);
+ verify(requests.length===beforeRetry+1,'permanent billing result does not retry');
+ beforeRetry=requests.length;
+ billingReplies=[503];
+ const navigation=refreshHomeQuota(true);
+ await new Promise(resolve=>setTimeout(resolve,25));
+ node('tab-overview').classList.remove('active');
+ await navigation;
+ verify(requests.length===beforeRetry+1,'leaving home during the retry delay cancels the retry');
+ node('tab-overview').classList.add('active');
+ billingReplies=[transient,[account('a',{...money(500),observedAt:savedObservation-1})]];
+ await refreshHomeQuota(true);
+ verify(node('home-quota-total').textContent==='11' && homeQuotaCache.get(quotaKey).observed===savedObservation,
+   'older retry result cannot overwrite a newer observation');
+ beforeRetry=requests.length;
+ billingReplies=[409]; await refreshHomeQuota(true);
+ verify(requests.length===beforeRetry+1,'config-change conflict is not a retryable busy response');
+ billingReplies=[{busy:true},[account('a',money(12))]]; await refreshHomeQuota(true);
+ verify(requests.length===beforeRetry+3 && node('home-quota-total').textContent==='12','explicit busy response gets one delayed retry');
  appConfig.providers=[]; await refreshHomeQuota();
  verify(node('home-quota-details').hidden&&node('home-quota-status').textContent==='暂无启用账号','empty state hides disclosure');
  verify(homeQuotaCredits('loomy',money(undefined,[{name:'daily',remaining:4,unit:'credits'}]))===null,'partial wallet excluded');
@@ -216,6 +255,54 @@ const assertions = String.raw`
  authCalls.length=0;
  await startCatPawRelogin('target/id');
  verify(nativeAccounts.length===1 && nativeAccounts[0]==='target/id' && authCalls.length===0,'native action passes only the pinned account to Android');
+ delete window.AllInNative;
+ // ZCode multi-bucket gift units & long non-credit quota must stack cleanly without squashing provider name or overflowing narrow cards.
+ const zcodeSingle={id:'zcode',name:'ZCode (智谱 GLM Coding)',accounts:[{id:'z1',name:'562626983@qq.com'}]};
+ const deepseekSingle={id:'deepseek',name:'DeepSeek',accounts:[{id:'d1',name:'DeepSeek用户'}]};
+ appConfig={providers:[zcodeSingle,wb,deepseekSingle]};
+ data.zcode=[account('z1',{kind:'allowance',scope:'account',unit:'gift_units',windows:[
+   {name:'glm-5.3-flash',scope:'model',unit:'gift_units',remaining:5000000},
+   {name:'glm-5.4',scope:'model',unit:'gift_units',remaining:3000000},
+   {name:'glm-4.7-turbo-preview',scope:'model',unit:'gift_units',remaining:1250000}
+ ]})];
+ data.workbuddy=[account('a',money(2223.41))];
+ data.deepseek=[{accountId:'d1',errorKind:'not_provided'}];
+ node('home-quota-details').open=true;
+ await refreshHomeQuota(true);
+ const singlesCard=node('home-quota-list').querySelector('.hq-singles');
+ const singleRows=[...singlesCard.querySelectorAll('.hq-single')];
+ const zRow=singleRows.find(r=>r.querySelector('.hq-single-p')?.textContent==='ZCode');
+ const dRow=singleRows.find(r=>r.querySelector('.hq-single-p')?.textContent==='DeepSeek');
+ const wRow=singleRows.find(r=>r.querySelector('.hq-single-p')?.textContent==='WorkBuddy');
+ verify(zRow && zRow.classList.contains('is-stacked'),'ZCode multi-bucket single row uses stacked layout');
+ verify(dRow && !dRow.classList.contains('is-stacked') && wRow && !wRow.classList.contains('is-stacked'),'short badge and credit single rows stay inline');
+ const zChips=[...zRow.querySelectorAll('.hq-chip')];
+ verify(zChips.length===3 && zRow.textContent.includes('5,000,000 赠送单位') && zRow.textContent.includes('3,000,000 赠送单位'),'ZCode gift windows render as formatted chips');
+ const cardRect=singlesCard.getBoundingClientRect();
+ const zTitleRect=zRow.querySelector('.hq-single-p').getBoundingClientRect();
+ const zMainRect=zRow.querySelector('.hq-single-main').getBoundingClientRect();
+ const zChipsRect=zRow.querySelector('.hq-chips').getBoundingClientRect();
+ verify(zTitleRect.height<28 && zTitleRect.width>=32,'ZCode provider label stays horizontal and is not squashed vertically');
+ verify(zChipsRect.top>=zMainRect.bottom-1,'ZCode chips sit below header without overlapping icon or title');
+ verify(singlesCard.scrollWidth<=singlesCard.clientWidth && singleRows.every(r=>r.scrollWidth<=r.clientWidth),'narrow card and all single rows have no horizontal overflow');
+ verify(zChips.every(c=>{const cr=c.getBoundingClientRect();return cr.left>=cardRect.left-1 && cr.right<=cardRect.right+1;}),'every ZCode chip fits inside the narrow card bounds');
+ // Multi-account ZCode group + long direct non-credit badge also stack without overflow.
+ appConfig={providers:[
+   {id:'zcode',name:'ZCode (智谱 GLM Coding)',accounts:[{id:'z1',name:'主账号@z.ai'},{id:'z2',name:'备用账号@bigmodel.cn'}]},
+   {id:'loomy',name:'Loomy',accounts:[{id:'l1',name:'wallet@demo'}]}
+ ]};
+ data.zcode=[
+   account('z1',{kind:'allowance',scope:'account',unit:'gift_units',windows:[{name:'glm-5.3-flash',unit:'gift_units',remaining:5000000},{name:'glm-5.4',unit:'gift_units',remaining:3000000}]}),
+   account('z2',{kind:'allowance',scope:'account',unit:'gift_units',remaining:9876543})
+ ];
+ data.loomy=[account('l1',{kind:'allowance',scope:'account',unit:'gift_units',remaining:12345678})];
+ await refreshHomeQuota(true);
+ const zGroup=node('home-quota-list').querySelector('.hq-group');
+ const zGroupRows=[...zGroup.querySelectorAll('.hq-row')];
+ verify(zGroupRows.length===2 && zGroupRows.every(r=>r.classList.contains('is-stacked')),'multi-account ZCode rows stack cleanly');
+ verify([...node('home-quota-list').children].every(card=>card.scrollWidth<=card.clientWidth),'multi-account ZCode group and long badge card do not overflow');
+ const loomyTitleRect=node('home-quota-list').querySelector('.hq-single .hq-single-p').getBoundingClientRect();
+ verify(loomyTitleRect.height<28 && loomyTitleRect.width>=32,'long non-window badge does not squash provider title');
  node('result').textContent='PASS '+checks;
 })().catch(e=>node('result').textContent='FAIL '+e.message);
 `;

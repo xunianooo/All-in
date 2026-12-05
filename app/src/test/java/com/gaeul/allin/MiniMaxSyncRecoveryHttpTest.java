@@ -37,6 +37,8 @@ public final class MiniMaxSyncRecoveryHttpTest {
     private static final List<String> catalogAuth = Collections.synchronizedList(new ArrayList<>());
     private static final List<String> refreshBodies = Collections.synchronizedList(new ArrayList<>());
     private static final AtomicInteger refreshOpens = new AtomicInteger();
+    private static final List<String> copilotSends = Collections.synchronizedList(new ArrayList<>());
+    private static volatile int copilotStatus = 200;
     private static volatile int failBeforeSends;
     private static volatile boolean loseRefreshResponse;
     private static volatile boolean rejectRefresh;
@@ -57,6 +59,7 @@ public final class MiniMaxSyncRecoveryHttpTest {
         URL.setURLStreamHandlerFactory(protocol -> !"https".equals(protocol) ? null : new URLStreamHandler() {
             @Override protected URLConnection openConnection(URL url) {
                 boolean refresh = (MiniMaxAuth.ACCOUNT + "/oauth2/token").equals(url.toString());
+                boolean copilot = CopilotAuth.COPILOT_TOKEN_URL.equals(url.toString());
                 boolean signedAccount = "agent.minimaxi.com".equals(url.getHost());
                 boolean userInfo = signedAccount && "/v1/api/user/info".equals(url.getPath());
                 boolean checkinStatus = signedAccount && "/minimax-cloud/api/v1/signin/status".equals(url.getPath());
@@ -64,7 +67,7 @@ public final class MiniMaxSyncRecoveryHttpTest {
                 if (userInfo) checkinUserInfoOpens.incrementAndGet();
                 if (checkinStatus) checkinStatusOpens.incrementAndGet();
                 if (checkinClaim) checkinClaimOpens.incrementAndGet();
-                check(refresh || userInfo || checkinStatus || (checkinClaim && checkinClaimAvailable)
+                check(refresh || copilot || userInfo || checkinStatus || (checkinClaim && checkinClaimAvailable)
                         || ("agent.minimax.cn".equals(url.getHost()) && "/mavis/api/v1/models".equals(url.getPath())),
                         "Unexpected HTTPS connection");
                 return new HttpURLConnection(url) {
@@ -77,6 +80,14 @@ public final class MiniMaxSyncRecoveryHttpTest {
                         };
                     }
                     @Override public int getResponseCode() throws IOException {
+                        if (copilot) {
+                            if (responseCode == -1) {
+                                check("GET".equals(getRequestMethod()), "Copilot uses the short-lived token exchange");
+                                copilotSends.add(getRequestProperty("Authorization"));
+                                responseCode = copilotStatus;
+                            }
+                            return responseCode;
+                        }
                         if (refresh) {
                             if (onRefreshResponse != null) onRefreshResponse.run();
                             if (loseRefreshResponse) throw new IOException("Synthetic response loss after refresh body");
@@ -103,11 +114,19 @@ public final class MiniMaxSyncRecoveryHttpTest {
                     }
                     @Override public InputStream getInputStream() {
                         String body = CATALOG;
-                        if (userInfo) {
+                        if (copilot) {
+                            body = new JSONObject().put("token", "copilot-new")
+                                    .put("expires_at", System.currentTimeMillis() / 1000L + 1800).toString();
+                        } else if (userInfo) {
                             body = "{\"data\":{\"userInfo\":{\"realUserID\":\"fixture-uid\"}}}";
                         } else if (checkinStatus) {
                             int status = checkinClaimAvailable ? 2 : 3;
-                            body = "{\"data\":{\"days\":[{\"is_today\":true,\"status\":" + status + ",\"points\":17}]}}";
+                            JSONArray days = new JSONArray().put(new JSONObject().put("day_no", 1)
+                                    .put("is_today", true).put("status", status).put("points", 17));
+                            for (int day = 2; day <= 7; day++) {
+                                days.put(new JSONObject().put("day_no", day).put("is_today", false).put("status", 1));
+                            }
+                            body = new JSONObject().put("data", new JSONObject().put("days", days)).toString();
                         } else if (checkinClaim) {
                             body = "{\"data\":{\"claim_result\":1,\"points\":17}}";
                         } else if (refresh) {
@@ -278,6 +297,8 @@ public final class MiniMaxSyncRecoveryHttpTest {
     private static Path scenario(Path dir, String name) throws IOException {
         catalogAuth.clear();
         refreshBodies.clear();
+        copilotSends.clear();
+        copilotStatus = 200;
         refreshOpens.set(0);
         failBeforeSends = 0;
         loseRefreshResponse = false;
@@ -619,6 +640,150 @@ public final class MiniMaxSyncRecoveryHttpTest {
         System.out.println("Catalog errors, concurrent A/B invalidation, persistence failure, cancellation and interruption never start fallback");
     }
 
+    private static JSONObject oauth(String id, long expires) {
+        return account(id, expires).put("type", "oauth");
+    }
+
+    private static void scheduledEligibilityAndBound(Path dir) throws Exception {
+        Path file = scenario(dir, "scheduled-eligibility");
+        long now = System.currentTimeMillis();
+        write(file, oauth("a", now - 2000), oauth("b", now + 30_000),
+                oauth("too-early", now + 8 * 60_000), oauth("disabled", now - 5000).put("enabled", false),
+                oauth("duplicate", now - 5000), oauth("dupe-disabled", now - 5000)
+                        .put("refresh", "refresh-duplicate").put("enabled", false));
+        JSONObject config = read(file);
+        config.getJSONArray("providers").put(new JSONObject().put("id", "github-copilot")
+                .put("accounts", new JSONArray().put(account("github", now + 4 * 60_000))
+                        .put(oauth("unknown-expiry", 0)).put(account("non-oauth", now - 5000).put("type", "key"))));
+        Files.writeString(file, config.toString(), StandardCharsets.UTF_8);
+        AtomicBoolean network = new AtomicBoolean();
+        AtomicLong elapsed = new AtomicLong();
+        try (TokenMaintenance maintenance = reopen(file).newTokenMaintenance(network::get, elapsed::get)) {
+            maintenance.sweep();
+            check(refreshBodies.isEmpty() && copilotSends.isEmpty(), "Unvalidated network defers all sends");
+            network.set(true);
+            maintenance.sweep();
+            check(refreshBodies.size() == 2 && refreshBodies.get(0).contains("refresh_token=refresh-a&")
+                    && refreshBodies.get(1).contains("refresh_token=refresh-b&") && copilotSends.isEmpty(),
+                    "The earliest two eligible credentials are sent in a single sweep");
+            maintenance.sweep();
+            check(copilotSends.isEmpty(), "A repeated signal cannot bypass sweep spacing");
+            elapsed.addAndGet(30_000L);
+            maintenance.sweep();
+            check(refreshBodies.size() == 2 && copilotSends.equals(Collections.singletonList("Bearer refresh-github"))
+                    && catalogAuth.isEmpty(), "Only the remaining eligible Copilot account gets an exchange (MiniMax sends="
+                            + refreshBodies.size() + ", Copilot sends=" + copilotSends.size() + ", catalog sends=" + catalogAuth.size() + ")");
+            JSONObject saved = read(file);
+            JSONObject github = saved.getJSONArray("providers").getJSONObject(1).getJSONArray("accounts").getJSONObject(0);
+            check("copilot-new".equals(github.getString("access")) && "refresh-github".equals(github.getString("refresh"))
+                    && github.getLong("expires") > now, "Copilot short-lived credential persisted with its original minting token");
+            check("refresh-b-new".equals(provider(saved).getJSONArray("accounts").getJSONObject(1).getString("refresh")),
+                    "MiniMax rotation persisted through the same journal and config path");
+        }
+    }
+
+    private static void scheduledBackoffAndPoison(Path dir) throws Exception {
+        Path file = scenario(dir, "scheduled-fence");
+        write(file, oauth("a", System.currentTimeMillis() - 2000L));
+        AtomicLong elapsed = new AtomicLong();
+        failBeforeSends = 1;
+        GatewayServer gateway = reopen(file);
+        try (TokenMaintenance maintenance = gateway.newTokenMaintenance(() -> true, elapsed::get)) {
+            maintenance.sweep();
+            check(refreshOpens.get() == 1 && refreshBodies.isEmpty(), "Proven pre-send failure transmits no body");
+            elapsed.set(119_999L);
+            maintenance.sweep();
+            check(refreshOpens.get() == 1, "Signals during backoff do not open a second connection");
+            elapsed.set(240_000L);
+            loseRefreshResponse = true;
+            maintenance.sweep();
+            check(refreshBodies.size() == 1, "A definitely unsent credential may be sent once after backoff");
+            elapsed.set(4_000_000L);
+            maintenance.sweep();
+            check(refreshBodies.size() == 1 && refreshOpens.get() == 2, "Lost response suppresses proactive replay");
+        }
+        elapsed.set(0L);
+        try (TokenMaintenance maintenance = reopen(file).newTokenMaintenance(() -> true, elapsed::get)) {
+            maintenance.sweep();
+            check(refreshBodies.size() == 1 && refreshOpens.get() == 2, "Durable journal blocks replay after reopening");
+        }
+    }
+
+    private static void scheduledCopilotReauth(Path dir) throws Exception {
+        Path file = scenario(dir, "scheduled-copilot-reauth");
+        JSONObject account = oauth("github", System.currentTimeMillis() - 2000L);
+        JSONObject config = new JSONObject().put("providers", new JSONArray()
+                .put(new JSONObject().put("id", "github-copilot").put("accounts", new JSONArray().put(account))));
+        Files.writeString(file, config.toString(), StandardCharsets.UTF_8);
+        GatewayServer gateway = reopen(file);
+        AtomicLong elapsed = new AtomicLong();
+        copilotStatus = 401;
+        try (TokenMaintenance maintenance = gateway.newTokenMaintenance(() -> true, elapsed::get)) {
+            maintenance.sweep();
+            elapsed.set(4_000_000L);
+            maintenance.sweep();
+            check(copilotSends.equals(Collections.singletonList("Bearer refresh-github")), "Rejected Copilot revision stays deferred");
+            account.put("refresh", "replacement-github");
+            save(gateway, config);
+            copilotStatus = 200;
+            elapsed.addAndGet(30_000L);
+            maintenance.sweep();
+            check(copilotSends.equals(Arrays.asList("Bearer refresh-github", "Bearer replacement-github")),
+                    "A new credential revision clears the Copilot deferral");
+        }
+    }
+
+    private static void scheduledDoesNotResurrect(Path dir) throws Exception {
+        Path file = scenario(dir, "scheduled-no-resurrection");
+        long due = System.currentTimeMillis() - 2000L;
+        write(file, oauth("a", due - 1000), oauth("b", due), oauth("c", due + 1000));
+        GatewayServer gateway = reopen(file);
+        JSONObject changed = read(file);
+        JSONArray accounts = provider(changed).getJSONArray("accounts");
+        accounts.getJSONObject(1).put("enabled", false);
+        accounts.remove(0);
+        onRefreshResponse = () -> save(gateway, changed);
+        AtomicLong elapsed = new AtomicLong();
+        TokenMaintenance maintenance = gateway.newTokenMaintenance(() -> true, elapsed::get);
+        maintenance.sweep();
+        maintenance.close();
+        elapsed.addAndGet(4_000_000L);
+        maintenance.sweep();
+        JSONArray remaining = provider(read(file)).getJSONArray("accounts");
+        check(refreshBodies.size() == 1 && refreshBodies.get(0).contains("refresh_token=refresh-a&")
+                && remaining.length() == 2 && !remaining.getJSONObject(0).getBoolean("enabled")
+                && "refresh-c".equals(remaining.getJSONObject(1).getString("refresh")),
+                "The deleted rotation stays fenced, the disabled account is skipped, and stop prevents a later C send");
+    }
+
+    private static void scheduledSharesPassiveLease(Path dir) throws Exception {
+        Path file = scenario(dir, "scheduled-passive-lease");
+        write(file, oauth("a", System.currentTimeMillis() - 2000L));
+        GatewayServer gateway = reopen(file);
+        CountDownLatch sent = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        onRefreshResponse = () -> {
+            sent.countDown();
+            try { check(release.await(5, TimeUnit.SECONDS), "Release the passive rotation"); }
+            catch (InterruptedException e) { throw new AssertionError(e); }
+        };
+        FutureTask<JSONObject> passive = new FutureTask<>(() -> sync(gateway, 200));
+        new Thread(passive, "fixture-passive-refresh").start();
+        CountDownLatch queued = new CountDownLatch(4);
+        try (TokenMaintenance maintenance = gateway.newTokenMaintenance(() -> { queued.countDown(); return true; }, () -> 0L)) {
+            FutureTask<Void> proactive = new FutureTask<>(() -> { maintenance.sweep(); return null; });
+            try {
+                check(sent.await(5, TimeUnit.SECONDS), "Passive refresh sent one body");
+                new Thread(proactive, "fixture-proactive-refresh").start();
+                check(queued.await(5, TimeUnit.SECONDS), "Proactive pass loaded the same account while the response was pending");
+            } finally { release.countDown(); }
+            checkCatalog(file, passive.get(5, TimeUnit.SECONDS));
+            proactive.get(5, TimeUnit.SECONDS);
+            check(refreshOpens.get() == 1 && refreshBodies.size() == 1,
+                    "Passive and proactive contenders share one exchange and one durable rotation");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         installHttpsFixture();
         Path dir = Files.createTempDirectory("minimax-sync-recovery-");
@@ -643,6 +808,11 @@ public final class MiniMaxSyncRecoveryHttpTest {
             rejectLateCheckinAfterReplacement(dir);
             rejectLateRotationAfterReplacement(dir, b);
             stopOnNonCredentialErrors(dir, b);
+            scheduledEligibilityAndBound(dir);
+            scheduledBackoffAndPoison(dir);
+            scheduledCopilotReauth(dir);
+            scheduledDoesNotResurrect(dir);
+            scheduledSharesPassiveLease(dir);
             System.out.println("MiniMaxSyncRecoveryHttpTest passed");
         } finally {
             try (Stream<Path> paths = Files.walk(dir)) {

@@ -120,9 +120,11 @@ public final class DoubaoWorkGatewayHttpTest {
                     return;
                 }
                 if (path.startsWith("/im/conversation/batch_del_user_conv")) {
-                    lastDeleteBody = body;
                     deleteCalls.incrementAndGet();
-                    deleteLatch.countDown();
+                    if (body.contains("770009")) {
+                        lastDeleteBody = body;
+                        deleteLatch.countDown();
+                    }
                     writeResp(out, 200, "application/json", "{\"code\":0,\"data\":{}}");
                     return;
                 }
@@ -149,7 +151,17 @@ public final class DoubaoWorkGatewayHttpTest {
                 if (path.startsWith("/chat/completion")) {
                     lastChatBody = body;
                     chatCalls.incrementAndGet();
+                    if ("first_event_rejected".equals(chatMode)) {
+                        writeResp(out, 200, "text/event-stream",
+                                "event: gateway-error\ndata: {\"code\":710020202,\"msg\":\"conversation rejected\"}\n\n");
+                        return;
+                    }
                     String m = chatMode;
+                    String localId = new JSONObject(body).getJSONObject("client_meta").getString("local_conversation_id");
+                    if ("broken_stream".equals(m)) {
+                        writeResp(out, 200, "text/event-stream", ack(localId, "770009"));
+                        return;
+                    }
                     if ("captcha".equals(m)) {
                         writeResp(out, 200, "text/event-stream", "event: gateway-error\ndata: {\"code\":710022004,\"msg\":\"captcha required\"}\n\n");
                         return;
@@ -160,7 +172,7 @@ public final class DoubaoWorkGatewayHttpTest {
                     }
                     if ("tool".equals(m)) {
                         String toolJson = "{\"content\":\"正在调用工具\",\"tool_calls\":[{\"name\":\"calc\",\"arguments\":{\"expr\":\"1+2\"}}]}";
-                        String sse = "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"900001\"}}\n\n"
+                        String sse = ack(localId, "900001")
                                 + "event: STREAM_CHUNK\ndata: {\"message_id\":\"m_tool\",\"patch_op\":[{\"patch_object\":1,\"patch_type\":2,\"patch_value\":{\"content_block\":[{\"block_id\":\"r1\",\"block_type\":10040,\"content\":{\"text_block\":{\"text\":\"需要计算\"}}}]}}]}\n\n"
                                 + "event: STREAM_CHUNK\ndata: " + new JSONObject().put("message_id", "m_tool").put("patch_op", new JSONArray()
                                         .put(new JSONObject().put("patch_object", 1).put("patch_type", 2).put("patch_value", new JSONObject()
@@ -170,7 +182,7 @@ public final class DoubaoWorkGatewayHttpTest {
                         writeResp(out, 200, "text/event-stream", sse);
                         return;
                     }
-                    String sse = "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"880001\"}}\n\n"
+                    String sse = ack(localId, "880001")
                             + "event: STREAM_CHUNK\ndata: {\"message_id\":\"m1\",\"patch_op\":[{\"patch_object\":1,\"patch_type\":2,\"patch_value\":{\"content_block\":[{\"block_id\":\"r1\",\"block_type\":10040,\"content\":{\"text_block\":{\"text\":\"心算一下\"}}}]}}]}\n\n"
                             + "event: STREAM_CHUNK\ndata: {\"message_id\":\"m1\",\"patch_op\":[{\"patch_object\":1,\"patch_type\":2,\"patch_value\":{\"content_block\":[{\"block_id\":\"t1\",\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"答案是\"}}}]}}]}\n\n"
                             + "event: CHUNK_DELTA\ndata: {\"text\":\" 2\"}\n\n"
@@ -181,6 +193,11 @@ public final class DoubaoWorkGatewayHttpTest {
                 }
                 writeResp(out, 404, "application/json", "{\"error\":\"not found\"}");
             } catch (Exception ignored) {}
+        }
+
+        private static String ack(String localId, String remoteId) {
+            return "event: SSE_ACK\ndata: " + new JSONObject().put("ack_client_meta", new JSONObject()
+                    .put("conversation_id", remoteId).put("local_conversation_id", localId)) + "\n\n";
         }
 
         private static void writeResp(OutputStream out, int code, String ct, String body) throws IOException {
@@ -280,8 +297,7 @@ public final class DoubaoWorkGatewayHttpTest {
                         "allowance remaining=1750 passed safeAllowance: " + billing.getString("_raw"));
                 check(mock.checkinWriteCalls.get() == 0, "NEVER calls checkin write endpoint!");
 
-                // 5. Non-streaming chat + temp conversation cleanup
-                mock.deleteLatch = new CountDownLatch(1);
+                // 5. Unscoped turns, no automatic repeat after a provider failure, and failed turn cleanup
                 JSONObject chat = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
                         .put("model", "doubao-work/deepseek-v4-1-flash")
                         .put("stream", false)
@@ -291,8 +307,50 @@ public final class DoubaoWorkGatewayHttpTest {
                 check("答案是 2".equals(msg.getString("content")), "chat content");
                 check("心算一下".equals(msg.getString("reasoning_content")), "chat reasoning");
                 check(chat.getJSONObject("_json").getJSONObject("usage").getInt("prompt_tokens") == 2500, "real context_window_usage");
-                check(mock.deleteLatch.await(3, TimeUnit.SECONDS), "temp conversation deleted asynchronously");
-                check(mock.lastDeleteBody.contains("880001") && mock.lastDeleteBody.contains("4171"), "delete payload matches cmd=4171");
+                check(mock.lastChatBody.contains("\"need_create_conversation\":true"), "turn 1 creates conversation");
+
+                // 5b. An unscoped follow-up sends complete history in a new conversation
+                JSONObject chat2 = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
+                        .put("model", "doubao-work/deepseek-v4-1-flash")
+                        .put("stream", false)
+                        .put("messages", new JSONArray()
+                                .put(new JSONObject().put("role", "user").put("content", "1+1=?"))
+                                .put(new JSONObject().put("role", "assistant").put("content", "答案是 2"))
+                                .put(new JSONObject().put("role", "user").put("content", "再加3"))).toString());
+                check(chat2.getInt("_status") == 200, "turn 2 chat 200");
+                check(mock.lastChatBody.contains("\"need_create_conversation\":true")
+                                && mock.lastChatBody.contains("\"last_message_index\":0")
+                                && mock.lastChatBody.contains("再加3") && mock.lastChatBody.contains("1+1=?"),
+                        "unscoped turn sends complete history");
+                check(chat2.getJSONObject("_json").getJSONObject("usage").getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 0,
+                        "fresh upstream conversation reports zero cached tokens");
+
+                // 5c. A first-event rejection is returned after a single upstream call.
+                mock.chatMode = "first_event_rejected";
+                int beforeRejection = mock.chatCalls.get();
+                JSONObject chat3 = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
+                        .put("model", "doubao-work/deepseek-v4-1-flash")
+                        .put("stream", false)
+                        .put("messages", new JSONArray()
+                                .put(new JSONObject().put("role", "user").put("content", "1+1=?"))
+                                .put(new JSONObject().put("role", "assistant").put("content", "答案是 2"))
+                                .put(new JSONObject().put("role", "user").put("content", "再加3"))
+                                .put(new JSONObject().put("role", "assistant").put("content", "答案是 2"))
+                                .put(new JSONObject().put("role", "user").put("content", "继续"))).toString());
+                check(chat3.getInt("_status") == 400 && mock.chatCalls.get() == beforeRejection + 1,
+                        "710020202 first-event rejection sends once");
+
+                // 5d. Failed/incomplete stream STILL deletes temp conversation asynchronously via cmd=4171
+                mock.deleteLatch = new CountDownLatch(1);
+                mock.chatMode = "broken_stream";
+                JSONObject broken = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
+                        .put("model", "doubao-work/deepseek-v4-1-flash")
+                        .put("stream", false)
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "break"))).toString());
+                check(broken.getInt("_status") == 502, "broken stream returns 502");
+                check(mock.deleteLatch.await(3, TimeUnit.SECONDS), "failed temp conversation deleted asynchronously");
+                check(mock.lastDeleteBody.contains("770009") && mock.lastDeleteBody.contains("4171"), "delete payload matches cmd=4171");
+                mock.chatMode = "normal";
 
                 // 6. Streaming chat
                 JSONObject streamResp = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
@@ -326,6 +384,15 @@ public final class DoubaoWorkGatewayHttpTest {
                                 .put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", imgData)))))).toString());
                 check(imgChat.getInt("_status") == 200 && mock.imageCommitCalls.get() == 1, "4-step image upload succeeded");
                 check(mock.lastChatBody.contains("\"block_type\":10052") && mock.lastChatBody.contains("tos-cn/img1.png"), "attachment block sent");
+
+                // 8b. Image-only message (no text) fills DEFAULT_IMAGE_PROMPT automatically
+                JSONObject imgOnlyChat = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
+                        .put("model", "doubao-work/deepseek-v4-1-flash")
+                        .put("stream", false)
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", new JSONArray()
+                                .put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", imgData)))))).toString());
+                check(imgOnlyChat.getInt("_status") == 200 && mock.lastChatBody.contains(DoubaoWorkProtocol.DEFAULT_IMAGE_PROMPT),
+                        "image-only HTTP chat auto-fills default image prompt");
 
                 // 9. Anthropic /v1/messages bridge
                 JSONObject anth = httpJson(port, "POST", "/v1/messages", new JSONObject()

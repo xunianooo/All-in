@@ -63,6 +63,78 @@ public class AntigravityAuth {
         return REQ_BASE.equals(chatBase) ? LOAD_BASE : REQ_BASE;
     }
 
+    /** 账号是否为明确付费档位（Pro / Ultra / g1-pro-* / g1-ultra-*）。 */
+    public static boolean isPaidAccount(JSONObject account) {
+        if (account == null) return false;
+        return isPaidTierValue(account.optString("paidTier", ""))
+                || isPaidTierValue(account.optString("plan", ""))
+                || isPaidTierValue(account.optString("tier", ""));
+    }
+
+    private static boolean isPaidTierValue(String raw) {
+        if (raw == null) return false;
+        String v = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (v.isEmpty()) return false;
+        if ("pro".equals(v) || "ultra".equals(v)) return true;
+        return v.endsWith("-tier") && (v.startsWith("g1-pro-") || v.startsWith("g1-ultra-"));
+    }
+
+    /** 账号是否明确记录为非付费基础档（不含未知/测试夹具空档位）。 */
+    public static boolean isExplicitFreeAccount(JSONObject account) {
+        if (account == null || isPaidAccount(account)) return false;
+        String tier = account.optString("tier", "").trim().toLowerCase(java.util.Locale.ROOT);
+        String plan = account.optString("plan", "").trim().toLowerCase(java.util.Locale.ROOT);
+        return "free-tier".equals(tier) || "legacy-tier".equals(tier)
+                || "free".equals(plan) || "free-tier".equals(plan) || "legacy-tier".equals(plan);
+    }
+
+    /** 按账号档位与网络探测现状解析转发端点顺序：明确免费号优先走 prod (LOAD_BASE) 避免 daily 401，网络不可达回落优先。 */
+    public static String[] forwardBasesForAccount(JSONObject account, String preferredBaseOverride) {
+        String override = officialBase(preferredBaseOverride);
+        if (override != null) {
+            return new String[]{override, REQ_BASE.equals(override) ? LOAD_BASE : REQ_BASE};
+        }
+        if (LOAD_BASE.equals(chatBase)) {
+            return new String[]{LOAD_BASE, REQ_BASE};
+        }
+        if (isExplicitFreeAccount(account)) {
+            return new String[]{LOAD_BASE, REQ_BASE};
+        }
+        return new String[]{chatBase, altBase()};
+    }
+
+    /** 无 reason/details 且无明确恢复时间/Retry-After 的 Antigravity 裸 429，单请求最多只冷却 1 个账号以防连坐。 */
+    public static boolean isBare429(int status, String retryAfterHeader, String body) {
+        if (status != 429) return false;
+        String safeRetry = ProviderRetryPolicy.safeRetryAfter(retryAfterHeader);
+        if (safeRetry != null && !safeRetry.isEmpty() && !"0".equals(safeRetry)) return false;
+        String text = body == null ? "" : body;
+
+        try {
+            JSONObject root = new JSONObject(text);
+            JSONObject err = root.optJSONObject("error");
+            if (hasRateLimitEvidence(root) || hasRateLimitEvidence(err)) return false;
+            JSONArray details = err == null ? null : err.optJSONArray("details");
+            for (int i = 0; details != null && i < details.length(); i++) {
+                JSONObject detail = details.optJSONObject(i);
+                if (hasRateLimitEvidence(detail)
+                        || (detail != null && hasRateLimitEvidence(detail.optJSONObject("metadata")))) return false;
+            }
+        } catch (Exception ignored) {
+        }
+        return true;
+    }
+
+    private static boolean hasRateLimitEvidence(JSONObject error) {
+        if (error == null) return false;
+        for (String key : new String[]{"reason", "quotaResetTimestamp", "quotaResetDelay", "retryDelay", "retry_after"}) {
+            Object value = error.opt(key);
+            if (value instanceof String && !((String) value).trim().isEmpty()) return true;
+            if (value instanceof Number && ((Number) value).doubleValue() > 0) return true;
+        }
+        return false;
+    }
+
     /** Only the two official origins from the fixed local plugin may receive credentials. */
     private static String officialBase(String base) {
         if (base == null) return null;
@@ -152,40 +224,57 @@ public class AntigravityAuth {
         Cancellation cancel;
 
         public String text() {
-            try {
-                return readAll(body);
-            } catch (Exception e) {
-                return "";
-            } finally { close(); }
+            try { return readText(); }
+            catch (Exception e) { return ""; }
         }
 
+        /** A failed body read carries no evidence for a new outbound attempt. */
+        String readText() throws Exception {
+            try { return readAll(body); }
+            finally { close(); }
+        }
+
+        Runnable abort;
+        private boolean closed;
+
         public void close() {
-            try { if (body != null) body.close(); } catch (Throwable ignored) {}
-            try { if (link != null) link.close(); } catch (Throwable ignored) {}
-            try { if (socket != null) socket.close(); } catch (Throwable ignored) {}
+            synchronized (this) {
+                if (closed) return;
+                closed = true;
+            }
+            if (abort != null && cancel != null) cancel.removeAbort(abort);
+            try { if (body != null) body.close(); } catch (Exception ignored) {}
+            if (abort != null) abort.run();
+            else {
+                try { if (link != null) link.close(); } catch (Exception ignored) {}
+                try { if (socket != null) socket.close(); } catch (Exception ignored) {}
+            }
             link = null;
         }
     }
 
-    private static String readLine(InputStream in) throws Exception {
+    private static final int MAX_HTTP_LINE = 8192;
+    private static final int MAX_HTTP_HEAD = 65536;
+    private static final java.util.regex.Pattern HTTP_STATUS =
+            java.util.regex.Pattern.compile("HTTP/1\\.[01] ([1-5][0-9]{2})(?: .*)?");
+
+    private static String readLine(InputStream in) throws java.io.IOException {
         StringBuilder sb = new StringBuilder();
         int c;
         while ((c = in.read()) != -1) {
             if (c == '\n') break;
-            if (c == '\r') continue;
+            if (c == '\r') {
+                if (in.read() != '\n') throw new java.io.IOException("invalid HTTP line ending");
+                break;
+            }
+            if (sb.length() >= MAX_HTTP_LINE) throw new java.io.IOException("HTTP line too large");
             sb.append((char) c);
         }
-        if (c == -1 && sb.length() == 0) return null;
-        return sb.toString();
-    }
-
-    /** Chunked 用的行读取：把 IOException 收敛掉，让 InputStream 契约好写 */
-    private static String readLineQuiet(InputStream in) {
-        try {
-            return readLine(in);
-        } catch (Exception e) {
-            return null;
+        if (c == -1) {
+            if (sb.length() == 0) return null;
+            throw new java.io.EOFException("incomplete HTTP line");
         }
+        return sb.toString();
     }
 
     /**
@@ -207,38 +296,22 @@ public class AntigravityAuth {
 
         private boolean nextChunk() throws java.io.IOException {
             if (done) return false;
-            if (started) {
-                // 上一个 chunk 数据后面还有一个 CRLF
-                readLineQuiet(in);
-            }
+            if (started && !"".equals(readLine(in))) throw new java.io.IOException("missing chunk delimiter");
             started = true;
-            String line = readLineQuiet(in);
-            if (line == null) {
-                done = true;
-                return false;
-            }
+            String line = readLine(in);
+            if (line == null) throw new java.io.EOFException("missing final HTTP chunk");
             int semi = line.indexOf(';');
             if (semi >= 0) line = line.substring(0, semi);
             line = line.trim();
-            if (line.isEmpty()) {
-                // 有些服务端在结尾多给一个空行
-                line = readLineQuiet(in);
-                if (line == null) {
-                    done = true;
-                    return false;
-                }
-                semi = line.indexOf(';');
-                if (semi >= 0) line = line.substring(0, semi);
-                line = line.trim();
-            }
+
             long size;
             try {
                 size = Long.parseLong(line, 16);
-            } catch (Exception e) {
-                done = true;
-                return false;
+            } catch (NumberFormatException e) {
+                throw new java.io.IOException("invalid HTTP chunk size", e);
             }
-            if (size <= 0) {
+            if (size < 0) throw new java.io.IOException("invalid HTTP chunk size");
+            if (size == 0) {
                 done = true;
                 return false;
             }
@@ -261,10 +334,7 @@ public class AntigravityAuth {
             }
             int want = (int) Math.min(len, remaining);
             int n = in.read(b, off, want);
-            if (n < 0) {
-                done = true;
-                return -1;
-            }
+            if (n < 0) throw new java.io.EOFException("truncated HTTP chunk");
             remaining -= n;
             return n;
         }
@@ -273,6 +343,48 @@ public class AntigravityAuth {
         public void close() throws java.io.IOException {
             in.close();
         }
+    }
+
+    private static final class FixedLengthBody extends java.io.FilterInputStream {
+        private long remaining;
+
+        FixedLengthBody(InputStream upstream, long length) {
+            super(upstream);
+            remaining = length;
+        }
+
+        @Override public int read() throws java.io.IOException {
+            if (remaining == 0) return -1;
+            int value = in.read();
+            if (value < 0) throw new java.io.EOFException("truncated HTTP body");
+            remaining--;
+            return value;
+        }
+
+        @Override public int read(byte[] bytes, int offset, int length) throws java.io.IOException {
+            if (bytes == null) throw new NullPointerException();
+            if (offset < 0 || length < 0 || offset > bytes.length - length) throw new IndexOutOfBoundsException();
+            if (length == 0) return 0;
+            if (remaining == 0) return -1;
+            int count = in.read(bytes, offset, (int) Math.min(length, remaining));
+            if (count < 0) throw new java.io.EOFException("truncated HTTP body");
+            remaining -= count;
+            return count;
+        }
+
+        @Override public int available() throws java.io.IOException {
+            return (int) Math.min(remaining, in.available());
+        }
+
+        @Override public long skip(long count) throws java.io.IOException {
+            long skipped = in.skip(Math.min(count, remaining));
+            remaining -= skipped;
+            return skipped;
+        }
+
+        @Override public boolean markSupported() { return false; }
+        @Override public void mark(int readLimit) { }
+        @Override public void reset() throws java.io.IOException { throw new java.io.IOException("mark unsupported"); }
     }
 
     // ------------------------------------------------------------ 出站结果分类
@@ -384,6 +496,7 @@ public class AntigravityAuth {
         boolean isCancelled();
         /** 取消发生时用来打断阻塞中的读写；允许重复注册，允许立即执行。 */
         void onAbort(Runnable hook);
+        default void removeAbort(Runnable hook) { }
 
         Cancellation NONE = new Cancellation() {
             @Override public boolean isCancelled() { return false; }
@@ -397,6 +510,7 @@ public class AntigravityAuth {
         return new Cancellation() {
             @Override public boolean isCancelled() { return context.isCancelled(); }
             @Override public void onAbort(Runnable hook) { context.onClose(hook); }
+            @Override public void removeAbort(Runnable hook) { context.removeCleanup(hook); }
         };
     }
 
@@ -590,16 +704,19 @@ public class AntigravityAuth {
         trace.total = (long) headBytes.length + bodyBytes.length;
 
         Link link = null;
+        Runnable abort = null;
         try {
             if (cancel.isCancelled()) throw new java.io.IOException("request cancelled before connect");
             link = transport.open(urlStr, host, port, connectMs, readMs);
             if (link == null) throw new java.io.IOException("transport returned no connection");
             final Link opened = link;
-            cancel.onAbort(new Runnable() {
-                @Override public void run() {
-                    try { opened.close(); } catch (Throwable ignored) { }
+            java.util.concurrent.atomic.AtomicBoolean linkClosed = new java.util.concurrent.atomic.AtomicBoolean();
+            abort = () -> {
+                if (linkClosed.compareAndSet(false, true)) {
+                    try { opened.close(); } catch (Exception ignored) { }
                 }
-            });
+            };
+            cancel.onAbort(abort);
             OutputStream os = link.out();
             if (os == null) throw new java.io.IOException("transport returned no output stream");
             if (cancel.isCancelled()) throw new java.io.IOException("request cancelled before write");
@@ -612,53 +729,70 @@ public class AntigravityAuth {
             InputStream in = link.in();
             if (in == null) throw new java.io.IOException("transport returned no input stream");
             // 还没读到状态行之前都算 WRITTEN：请求已经整段写出去，结果未知。
-            String line = readLine(in);
-            if (line == null) throw new java.io.IOException("connection closed before the status line");
             Resp r = new Resp();
             r.base = urlStr;
-            r.statusLine = line;
-            String[] parts = line.split(" ");
-            if (parts.length >= 2) {
-                try {
-                    r.status = Integer.parseInt(parts[1]);
-                } catch (Exception ignored) {
+            int headerBytes = 0;
+            do {
+                if (cancel.isCancelled()) throw new java.io.IOException("request cancelled while reading status");
+                String line = readLine(in);
+                if (line == null) throw new java.io.EOFException("connection closed before the status line");
+                java.util.regex.Matcher status = HTTP_STATUS.matcher(line);
+                if (!status.matches()) throw new java.io.IOException("invalid HTTP status line");
+                r.status = Integer.parseInt(status.group(1));
+                if (r.status == 101) throw new java.io.IOException("unexpected HTTP protocol upgrade");
+                trace.stage = SendStage.READING_STATUS;
+                r.statusLine = line;
+                r.headers.clear();
+                headerBytes += line.length() + 2;
+                while (true) {
+                    if (cancel.isCancelled()) throw new java.io.IOException("request cancelled while reading headers");
+                    line = readLine(in);
+                    if (line == null) throw new java.io.EOFException("incomplete HTTP headers");
+                    headerBytes += line.length() + 2;
+                    if (headerBytes > MAX_HTTP_HEAD) throw new java.io.IOException("HTTP headers too large");
+                    if (line.isEmpty()) break;
+                    int c = line.indexOf(':');
+                    if (c <= 0) throw new java.io.IOException("invalid HTTP header");
+                    String name = line.substring(0, c).trim().toLowerCase(java.util.Locale.ROOT);
+                    String value = line.substring(c + 1).trim();
+                    String previous = r.headers.put(name, value);
+                    if ("content-length".equals(name) && previous != null && !previous.equals(value)) {
+                        throw new java.io.IOException("conflicting HTTP body lengths");
+                    }
                 }
-            }
-            if (r.status == 0) throw new java.io.IOException("unreadable status line: " + line);
-            trace.stage = SendStage.READING_STATUS;
-            while ((line = readLine(in)) != null) {
-                if (line.isEmpty()) break;
-                if (cancel.isCancelled()) throw new java.io.IOException("request cancelled while reading headers");
-                int c = line.indexOf(':');
-                if (c > 0) {
-                    r.headers.put(line.substring(0, c).trim().toLowerCase(java.util.Locale.ROOT),
-                            line.substring(c + 1).trim());
-                }
-            }
+            } while (r.status < 200);
             String te = r.headers.get("transfer-encoding");
             boolean chunked = te != null && te.toLowerCase(java.util.Locale.ROOT).contains("chunked");
             String ce = r.headers.get("content-encoding");
             boolean gzip = ce != null && ce.toLowerCase(java.util.Locale.ROOT).contains("gzip");
 
             InputStream decoded = in;
-            if (chunked) decoded = new Chunked(decoded);
-            if (gzip) {
-                try {
-                    decoded = new java.util.zip.GZIPInputStream(decoded);
-                } catch (Throwable ignored) {
-                }
-            }
             trace.stage = SendStage.READING_BODY;
+            if ("HEAD".equals(method) || r.status == 204 || r.status == 304) {
+                decoded = new FixedLengthBody(in, 0);
+            } else {
+                String length = r.headers.get("content-length");
+                if (chunked) decoded = new Chunked(in);
+                else if (length != null) {
+                    if (!length.matches("[0-9]{1,19}")) throw new java.io.IOException("invalid HTTP body length");
+                    decoded = new FixedLengthBody(in, Long.parseLong(length));
+                }
+                if (gzip) decoded = new java.util.zip.GZIPInputStream(decoded);
+            }
             r.stage = SendStage.READING_BODY;
             r.body = cancel == Cancellation.NONE ? decoded : new CancelBody(decoded, cancel, trace);
             r.link = link;
             r.cancel = cancel;
+            r.abort = abort;
             if (link instanceof SocketLink) r.socket = ((SocketLink) link).socket;
             link = null; // 关闭责任交给 Resp
             return r;
         } catch (Exception e) {
-            if (link != null) {
-                try { link.close(); } catch (Throwable ignored) { }
+            if (abort != null) {
+                cancel.removeAbort(abort);
+                abort.run();
+            } else if (link != null) {
+                try { link.close(); } catch (Exception ignored) { }
             }
             throw trace.failure(e, cancel.isCancelled());
         }

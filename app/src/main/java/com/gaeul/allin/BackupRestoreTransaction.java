@@ -28,6 +28,7 @@ final class BackupRestoreTransaction {
         void restart() throws Exception;
     }
     interface Fault { void at(String stage) throws Exception; }
+    interface ProtectionMerge { void merge() throws Exception; }
     private final File config, snapshot;
     private final Engine engine;
     private final Fault fault;
@@ -35,6 +36,9 @@ final class BackupRestoreTransaction {
         this.config = config; this.snapshot = snapshot; this.engine = engine; this.fault = fault;
     }
     void apply(byte[] expectedHash, byte[] replacement, byte[] rollbackCiphertext) throws Exception {
+        apply(expectedHash, replacement, rollbackCiphertext, null);
+    }
+    void apply(byte[] expectedHash, byte[] replacement, byte[] rollbackCiphertext, ProtectionMerge protectionMerge) throws Exception {
         byte[] original = null, disk = null;
         boolean retired = false, replaced = false;
         // Set when the rollback could not write the previous configuration back, so the staged
@@ -62,6 +66,11 @@ final class BackupRestoreTransaction {
             }
             fault.at("snapshot");
             EncryptedConfigBackup.checkInterrupted();
+            if (protectionMerge != null) {
+                protectionMerge.merge();
+                fault.at("protectionMerged");
+                EncryptedConfigBackup.checkInterrupted();
+            }
             BackupFiles.atomicWrite(config, replacement); replaced = true;
             fault.at("replaced");
             EncryptedConfigBackup.checkInterrupted();

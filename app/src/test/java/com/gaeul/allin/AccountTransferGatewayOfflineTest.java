@@ -78,6 +78,39 @@ public final class AccountTransferGatewayOfflineTest {
             check(refreshCalls.get()==0,"actual forced MiniMax lease refresh makes zero transport calls after migration");
             Files.writeString(root.resolve(AccountTransferProtection.FILE),"corrupt\n");rejected(()->AccountTransferProtection.read(root.resolve(AccountTransferProtection.FILE).toFile()));
             AccountTransferCodec.Document bad=AccountTransferCodec.parse("[{\"token\":\"fixture\",\"transferRefreshFences\":{\"invalid\":\"spent\"}}]".getBytes(StandardCharsets.UTF_8),"raccoon");check(!bad.entries.get(0).valid(),"malformed protection cannot be imported");
+
+            // P1: Offline directory fence reading must include per-provider compartments (s/u tags) and match online GatewayServer export.
+            Path compDir=Files.createDirectory(root.resolve("compartments"));
+            String wbRefresh="fixture-wb-refresh-comp", wbDigest=AccountTransferProtection.digest("workbuddy",wbRefresh);
+            String rcRefresh="fixture-rc-refresh-comp", rcDigest=AccountTransferProtection.digest("raccoon",rcRefresh);
+            JSONObject compCfg=AccountTransferCodecOfflineTest.config();
+            AccountTransferCodecOfflineTest.provider(compCfg,"workbuddy").getJSONArray("accounts")
+                    .put(new JSONObject().put("id","wb1").put("name","WB").put("type","oauth").put("token","wb-acc").put("access","wb-acc").put("refresh",wbRefresh).put("enabled",true));
+            AccountTransferCodecOfflineTest.provider(compCfg,"raccoon").getJSONArray("accounts")
+                    .put(new JSONObject().put("id","rc1").put("name","RC").put("token","rc-acc").put("access","rc-acc").put("refresh",rcRefresh).put("enabled",true));
+            Files.writeString(compDir.resolve(AccountTransferProtection.FILE),"u workbuddy "+wbDigest+"\n",StandardCharsets.US_ASCII);
+            Files.writeString(compDir.resolve("refresh-uncertain.workbuddy.fence"),"s workbuddy "+wbDigest+"\n",StandardCharsets.US_ASCII);
+            Files.writeString(compDir.resolve("refresh-uncertain.raccoon.fence"),"u raccoon "+rcDigest+"\n",StandardCharsets.US_ASCII);
+            Map<String,String> offlineRecords=AccountTransferProtection.readAllFromDirectory(compDir.toFile());
+            check("spent".equals(offlineRecords.get(wbDigest))&&"unknown".equals(offlineRecords.get(rcDigest)),
+                    "offline directory scan reads compartment files, normalizes s/u tags, and lets spent override unknown");
+            GatewayServer onlineComp=server(new JSONObject(compCfg.toString()),compDir);
+            try {
+                Set<Integer> both=new LinkedHashSet<>(Arrays.asList(0,1));
+                byte[] onlineSnap=onlineComp.accountTransferSnapshot();
+                byte[] onlineOut=onlineComp.exportAccountTransfer(AccountTransferCodec.digest(onlineSnap),both,AccountTransferMergeOfflineTest.NOW);
+                byte[] offlineOut=AccountTransferCodec.export(AccountTransferProtection.decorate(compCfg,offlineRecords),both,AccountTransferMergeOfflineTest.NOW);
+                AccountTransferCodec.Document onDoc=AccountTransferCodec.parse(onlineOut,""), offDoc=AccountTransferCodec.parse(offlineOut,"");
+                check(onDoc.entries.size()==2&&offDoc.entries.size()==2,"both online and offline exports include 2 accounts");
+                for(int idx=0;idx<2;idx++){
+                    JSONObject onF=onDoc.entries.get(idx).value.optJSONObject(AccountTransferProtection.FIELD);
+                    JSONObject offF=offDoc.entries.get(idx).value.optJSONObject(AccountTransferProtection.FIELD);
+                    check(onF!=null&&offF!=null&&onF.similar(offF),"online and offline exports carry identical compartment fences for entry "+idx);
+                }
+                // Corrupt compartment file must fail closed on offline directory scan too.
+                Files.writeString(compDir.resolve("refresh-uncertain.cline.fence"),"corrupt-compartment-line\n",StandardCharsets.US_ASCII);
+                rejected(()->AccountTransferProtection.readAllFromDirectory(compDir.toFile()));
+            } finally { onlineComp.stop(); }
         } finally {
             GatewayServer.setConfigWriteHookForTests(null);GatewayServer.setPostCommitHookForTests(null);
             if(server!=null)server.stop();if(second!=null)second.stop();if(miniServer!=null)miniServer.stop();

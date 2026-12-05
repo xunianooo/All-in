@@ -20,7 +20,7 @@ public final class CheckinStatusRegressionTest {
         try(CheckinCenter c=new CheckinCenter(unused,(p,a)->{CheckinEvidence.prepare();CheckinEvidence.query();throw new SocketTimeoutException("query");})){JSONObject f=c.runOne("workbuddy","c",true);check(f.getString("outcome").equals("failed")&&!f.getBoolean("claimPossible"),"explicit pre-claim failure can be retried safely");}
         AtomicInteger statusCalls=new AtomicInteger();
         RaccoonAccountService raccoon=new RaccoonAccountService((method,path,desktop)->{
-            statusCalls.incrementAndGet();check("GET".equals(method)&&path.startsWith("/api/web/points/v1/bills?")&&!desktop,"status read never requests a grant");
+            statusCalls.incrementAndGet();check("GET".equals(method)&&(path.startsWith("/api/web/points/v2/bills?")||path.startsWith("/api/web/points/v1/bills?"))&&!desktop,"status read never requests a grant");
             return new JSONObject().put("data",new JSONObject().put("items",new JSONArray()));
         });
         JSONObject noRecord=raccoon.checkinStatus(System.currentTimeMillis());

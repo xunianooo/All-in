@@ -72,6 +72,17 @@ public final class AccountTransferCodecOfflineTest {
         check(zs.value.getString("device").equals("fixture-device-id")&&!zs.value.toString().contains("fixture-zcode-paid-key"),"session retains device without hidden unselected paid key");
         check(zk.value.getString("key").equals("fixture-zcode-paid-key")&&!zk.value.toString().contains("fixture-zcode-session"),"paid key export does not drag in a session");
         check(!parse("{\"token\":\"ambiguous-value\"}","zcode").entries.get(0).valid(),"never guess whether ambiguous ZCode material is paid or gift");
+        JSONObject pat=new JSONObject().put("pat",true).put("patOrigin","https://bigmodel.cn")
+                .put("patOrg","fixture-org").put("patProject","fixture-project").put("patApiKeyId","fixture-key-id")
+                .put("bizToken","fixture-biz").put("jwt","fixture-session").put("device","fixture-device")
+                .put("token","fixture-short-lived-pat");
+        AccountTransferCodec.Entry importedPat=parse(pat.toString(),"zcode").entries.get(0);
+        check(importedPat.valid()&&importedPat.value.getString("token").isEmpty()
+                &&"bigmodel".equals(importedPat.value.optString("site")),"PAT imports use official site and discard transient bearer");
+        JSONObject wrongSite=new JSONObject(pat.toString()).put("site","zai");
+        check(!parse(wrongSite.toString(),"zcode").entries.get(0).valid(),"PAT and inference site must agree");
+        JSONObject incomplete=new JSONObject(pat.toString()); incomplete.remove("patProject");
+        check(!parse(incomplete.toString(),"zcode").entries.get(0).valid(),"incomplete PAT cannot fall back to JWT or a cached bearer");
         JSONObject ga=new JSONObject().put("type","oauth").put("access","fixture-google-access").put("refresh","fixture-google-refresh|project-original").put("accountId","fixture@example.invalid");
         AccountTransferCodec.Entry ge=parse(new JSONObject().put("antigravity",ga).toString(),"workbuddy").entries.get(0);
         check(ge.valid()&&ge.value.getString("refresh").equals("fixture-google-refresh"),"Google refresh not sent with project suffix");

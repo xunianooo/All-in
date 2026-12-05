@@ -795,9 +795,48 @@ public class MainActivity extends Activity {
         }
 
         /**
-         * 导出用量 CSV：在原生侧把 /api/usage/csv 取回来写到应用外部目录。
-         * WebView 里 window.open / a[download] 在 http://127.0.0.1 上不可靠，
-         * 所以落盘 + 回传路径，由前端提示用户。
+         * 通过 Android SAF 系统文件选择器导出治理页 CSV（支持时间范围、调用流水/失败诊断/用量汇总、供应商筛选）。
+         * 写入完成后通过 window.__onUsageCsvExportResult(json) 回调前端。
+         */
+        @android.webkit.JavascriptInterface
+        public boolean openUsageCsvExport(String range, String day, String scope, String group, String provider) {
+            if (!bridgeAllowed() || bridgeDestroyed) return false;
+            final UsageLedger.CsvQuery query;
+            try {
+                query = UsageLedger.CsvQuery.of(range, 7, day, scope, group, provider);
+            } catch (IllegalArgumentException bad) {
+                notifyCsvExportResult(new com.gaeul.allin.json.JSONObject()
+                        .put("ok", false).put("error", "导出参数无效：" + bad.getMessage()));
+                return false;
+            }
+            synchronized (csvExportLock) {
+                if (csvExportBusy) return false;
+                csvExportBusy = true;
+                pendingCsvQuery = query;
+            }
+            final String title = UsageLedger.suggestedCsvFileName(query);
+            runOnUiThread(() -> {
+                if (bridgeDestroyed || isFinishing() || isDestroyed()) {
+                    synchronized (csvExportLock) { csvExportBusy = false; pendingCsvQuery = null; }
+                    return;
+                }
+                try {
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("text/csv");
+                    intent.putExtra(Intent.EXTRA_TITLE, title);
+                    startActivityForResult(intent, REQ_EXPORT_CSV);
+                } catch (Throwable e) {
+                    synchronized (csvExportLock) { csvExportBusy = false; pendingCsvQuery = null; }
+                    notifyCsvExportResult(new com.gaeul.allin.json.JSONObject()
+                            .put("ok", false).put("error", "无法打开系统文件选择器"));
+                }
+            });
+            return true;
+        }
+
+        /**
+         * 导出用量 CSV（旧接口兼容保留）：在原生侧把 /api/usage/csv 取回来写到应用外部目录。
          */
         @android.webkit.JavascriptInterface
         public String exportUsageCsv(String days) {
@@ -1148,6 +1187,7 @@ public class MainActivity extends Activity {
             if (!GatewayService.isForegroundStarted() || !GatewayService.lastStartError().isEmpty()) {
                 startGatewayService();
             } else {
+                GatewayService.signalTokenMaintenanceOnResume();
                 GatewayService.requestHealthCheck(this, "resume");
                 GatewayService.refreshKeepAlive(this);
             }
@@ -1323,9 +1363,85 @@ public class MainActivity extends Activity {
     }
 
     private static final int REQ_CATPAW_RELOGIN = 1002;
+    private static final int REQ_EXPORT_CSV = 29201;
+    private final Object csvExportLock = new Object();
+    private boolean csvExportBusy;
+    private UsageLedger.CsvQuery pendingCsvQuery;
+
+    private void notifyCsvExportResult(com.gaeul.allin.json.JSONObject payload) {
+        WebView view = webView;
+        if (view == null || bridgeDestroyed || payload == null) return;
+        String quoted = com.gaeul.allin.json.JSONObject.quote(payload.toString());
+        runOnUiThread(() -> {
+            WebView active = webView;
+            if (active == null || bridgeDestroyed) return;
+            active.evaluateJavascript(
+                    "window.__onUsageCsvExportResult&&window.__onUsageCsvExportResult(JSON.parse(" + quoted + "))", null);
+        });
+    }
+
+    private String resolveDocumentDisplayName(android.net.Uri uri, String fallback) {
+        if (uri == null) return fallback;
+        android.database.Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(uri,
+                    new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(0);
+                if (name != null && !name.trim().isEmpty()) return name.trim();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) try { cursor.close(); } catch (Throwable ignored) { }
+        }
+        return fallback;
+    }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_EXPORT_CSV) {
+            final UsageLedger.CsvQuery query;
+            synchronized (csvExportLock) {
+                query = pendingCsvQuery;
+                pendingCsvQuery = null;
+            }
+            final android.net.Uri uri = (resultCode == RESULT_OK && data != null) ? data.getData() : null;
+            if (uri == null || query == null) {
+                synchronized (csvExportLock) { csvExportBusy = false; }
+                notifyCsvExportResult(new com.gaeul.allin.json.JSONObject().put("ok", false).put("cancelled", true));
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    UsageLedger.ensureInitialized(getApplicationContext().getFilesDir());
+                    UsageLedger.CsvResult res = UsageLedger.exportCsv(query);
+                    byte[] bytes = res.content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                        if (out == null) throw new java.io.IOException("无法打开目标文件写入流");
+                        out.write(bytes);
+                        out.flush();
+                    }
+                    String savedName = resolveDocumentDisplayName(uri, res.suggestedFileName);
+                    com.gaeul.allin.json.JSONObject okPayload = new com.gaeul.allin.json.JSONObject();
+                    okPayload.put("ok", true);
+                    okPayload.put("rows", res.rows);
+                    okPayload.put("size", bytes.length);
+                    okPayload.put("truncated", res.truncated);
+                    okPayload.put("name", savedName);
+                    notifyCsvExportResult(okPayload);
+                } catch (Throwable e) {
+                    String errMsg = (e.getMessage() == null || e.getMessage().isEmpty())
+                            ? e.getClass().getSimpleName() : e.getMessage();
+                    com.gaeul.allin.json.JSONObject errPayload = new com.gaeul.allin.json.JSONObject();
+                    errPayload.put("ok", false);
+                    errPayload.put("error", errMsg);
+                    notifyCsvExportResult(errPayload);
+                } finally {
+                    synchronized (csvExportLock) { csvExportBusy = false; }
+                }
+            }, "allin-csv-export").start();
+            return;
+        }
         if (requestCode == REQ_CATPAW_RELOGIN) {
             WebView view = webView;
             String result = resultCode == RESULT_OK && data != null ? data.getStringExtra("catPawReloginResult") : null;
@@ -1348,6 +1464,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         bridgeDestroyed = true;
+        synchronized (csvExportLock) { csvExportBusy = false; pendingCsvQuery = null; }
         GatewayService.clearStateListener(gatewayStateListener);
         panelRefreshHandler.removeCallbacksAndMessages(null);
         bridgeStreams.close();

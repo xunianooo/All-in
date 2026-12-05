@@ -102,7 +102,7 @@ public class CopilotAuth {
 
     /** Read only: the GitHub OAuth token is required, never the inference token.
      * Returns a sanitized allowance, or null when it cannot be read. */
-    public static JSONObject fetchAllowance(String githubToken) {
+    static JSONObject fetchAllowance(String githubToken) throws Exception {
         if (githubToken == null || githubToken.trim().isEmpty()) return null;
         HttpURLConnection conn = null;
         try {
@@ -117,7 +117,8 @@ public class CopilotAuth {
             conn.setRequestProperty("Editor-Version", "vscode/1.140.0");
             conn.setRequestProperty("Editor-Plugin-Version", "copilot-chat/0.68.0");
             conn.setRequestProperty("Copilot-Integration-Id", "vscode-chat");
-            if (conn.getResponseCode() != 200) return null;
+            int status = conn.getResponseCode();
+            if (status != 200) throw new TypedAuthException(status, status == 401);
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             try (InputStream in = conn.getInputStream()) {
                 byte[] buffer = new byte[4096]; int n;
@@ -127,8 +128,7 @@ public class CopilotAuth {
                 }
             }
             return ProviderAllowance.fromCopilot(new JSONObject(out.toString("UTF-8")));
-        } catch (Exception ignored) { return null; }
-        finally { if (conn != null) conn.disconnect(); }
+        } finally { if (conn != null) conn.disconnect(); }
     }
 
     private static HttpURLConnection open(String urlStr) throws Exception {

@@ -9,7 +9,8 @@ MagPocket-*.apk
 
 # Runtime usage ledgers are never source artifacts
 /app/ledger-*.jsonl
-
+/app/usage/
+**/ledger-*.jsonl
 /ledger-*.jsonl
 
 # Local account-bearing handoff, credentials, backups and generated installers

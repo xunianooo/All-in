@@ -129,6 +129,7 @@ final class WorkBuddyLogin {
             conn.setInstanceFollowRedirects(false);conn.setRequestMethod(method);
             conn.setConnectTimeout(10000);conn.setReadTimeout(15000);
             conn.setRequestProperty("Accept","application/json");conn.setRequestProperty("Accept-Encoding","identity");
+            conn.setRequestProperty("User-Agent",WorkBuddyAuth.USER_AGENT);
             for(Map.Entry<String,String> header:headers.entrySet()) {
                 if(!safe(header.getValue()))throw new IOException("Invalid WorkBuddy account header");
                 conn.setRequestProperty(header.getKey(),header.getValue());

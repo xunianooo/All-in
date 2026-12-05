@@ -159,6 +159,15 @@ final class GatewayAccessCatalog {
             }
             return "cline".equals(protocol) && usableKey(p,model);
         }
+        if ("zcode".equals(id)) {
+            boolean scoped = p.optBoolean("accessAccountCatalogScoped", false) || hasAccountCatalog(accounts);
+            for (int i = 0; accounts != null && i < accounts.length(); i++) {
+                JSONObject a = accounts.optJSONObject(i);
+                if (!enabled(a) || !supportsAccountModel(a, model, scoped)) continue;
+                if (ZCodeAuth.hasPatLocation(a)) return true;
+            }
+            return usableKey(p, model);
+        }
         return usableKey(p,model);
     }
     static JSONObject codexImage(JSONObject config, long now, boolean enforceExposure) {

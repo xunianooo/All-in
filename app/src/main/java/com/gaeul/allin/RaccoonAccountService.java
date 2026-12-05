@@ -114,11 +114,37 @@ public final class RaccoonAccountService {
         throw first;
     }
     static final int BILL_PAGE_SIZE=20, BILL_MAX_PAGES=5;
+    static final int BILL_V2_LIMIT=100, BILL_V2_MAX_PAGES=5;
+    private static final Pattern BILL_V2_CURSOR=Pattern.compile("^[A-Za-z0-9._:/+=-]{1,256}$");
+    private static final String BILL_V2_PREFIX="/api/web/points/v2/bills?type=income&paging.limit="+BILL_V2_LIMIT;
     static String billsPath(int offset) {
         if(offset<0||offset>=BILL_PAGE_SIZE*BILL_MAX_PAGES||offset%BILL_PAGE_SIZE!=0)throw new IllegalArgumentException("Invalid bill page");
         return "/api/web/points/v1/bills?paging.limit=20&paging.offset="+offset;
     }
+    static String billsV2Path(String cursor) {
+        if(cursor==null||cursor.isEmpty())return BILL_V2_PREFIX;
+        if(!BILL_V2_CURSOR.matcher(cursor).matches())throw new IllegalArgumentException("Invalid bill cursor");
+        try {
+            return BILL_V2_PREFIX+"&cursor="+java.net.URLEncoder.encode(cursor,"UTF-8");
+        } catch(java.io.UnsupportedEncodingException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+    static boolean billsV2PathAllowed(String path) {
+        if(BILL_V2_PREFIX.equals(path))return true;
+        String withCursor=BILL_V2_PREFIX+"&cursor=";
+        if(path==null||!path.startsWith(withCursor))return false;
+        String encoded=path.substring(withCursor.length());
+        if(encoded.isEmpty()||encoded.length()>3*256)return false;
+        try {
+            String decoded=java.net.URLDecoder.decode(encoded,"UTF-8");
+            return BILL_V2_CURSOR.matcher(decoded).matches() && path.equals(billsV2Path(decoded));
+        } catch(Exception invalid) {
+            return false;
+        }
+    }
     static boolean billsPathAllowed(String path) {
+        if(billsV2PathAllowed(path))return true;
         for(int i=0;i<BILL_MAX_PAGES;i++)if(billsPath(i*BILL_PAGE_SIZE).equals(path))return true;
         return false;
     }
@@ -151,7 +177,26 @@ public final class RaccoonAccountService {
             }return total;
         }
     }
-    private Bills readBills()throws IOException {
+    private Bills readBillsV2()throws IOException {
+        Bills result=new Bills();long deadline=System.nanoTime()+15000000000L;
+        Set<String> cursors=new HashSet<>();String cursor="";
+        for(int page=0;page<BILL_V2_MAX_PAGES;page++){
+            if(Thread.currentThread().isInterrupted()||System.nanoTime()>deadline)break;
+            CheckinEvidence.query();JSONObject data=get("GET",billsV2Path(cursor),false);
+            JSONArray entries=data.optJSONArray("items");
+            if(entries==null||entries.length()>BILL_V2_LIMIT)throw new Failure("Raccoon bills malformed",false);
+            result.pages++;result.rows+=entries.length();boolean malformed=false;
+            for(int i=0;i<entries.length();i++){JSONObject item=entries.optJSONObject(i);if(item==null){malformed=true;continue;}if(billTime(item.optString("created_at"))==null||item.optString("biz_type").isEmpty())malformed=true;Long number=integerPoints(item.opt("points"));if("daily_grant".equals(item.optString("biz_type"))&&(number==null||number<=0))malformed=true;result.items.putIfAbsent(key(item),item);}
+            Object rawNext=data.opt("next_cursor");
+            if(rawNext==null||rawNext==JSONObject.NULL){JSONObject paging=data.optJSONObject("paging");if(paging!=null)rawNext=paging.opt("next_cursor");}
+            if(rawNext!=null&&rawNext!=JSONObject.NULL&&!(rawNext instanceof String)&&!(rawNext instanceof Number))break;
+            String nextCursor=(rawNext==null||rawNext==JSONObject.NULL)?"":String.valueOf(rawNext);
+            if(nextCursor.isEmpty()){result.complete=!malformed;break;}
+            if(malformed||!BILL_V2_CURSOR.matcher(nextCursor).matches()||!cursors.add(nextCursor))break;
+            cursor=nextCursor;
+        }return result;
+    }
+    private Bills readBillsV1()throws IOException {
         Bills result=new Bills();long deadline=System.nanoTime()+15000000000L;
         for(int page=0;page<BILL_MAX_PAGES;page++){
             if(Thread.currentThread().isInterrupted()||System.nanoTime()>deadline)break;
@@ -162,6 +207,27 @@ public final class RaccoonAccountService {
             if(entries.length()<BILL_PAGE_SIZE){result.complete=!malformed;break;}
             if(malformed||result.items.size()==before)break;
         }return result;
+    }
+    private Bills readBills()throws IOException {
+        IOException first;
+        try {
+            return readBillsV2();
+        } catch(Failure e) {
+            if(e.expired)throw e;
+            first=e;
+        } catch(IOException e) {
+            first=e;
+        }
+        if(Thread.currentThread().isInterrupted())throw first;
+        CheckinEvidence.reply(0, "");
+        try {
+            return readBillsV1();
+        } catch(Failure e) {
+            if(e.expired)throw e;
+            throw first;
+        } catch(IOException ignored) {
+            throw first;
+        }
     }
     private static JSONObject billResult(Bills bills,long now)throws IOException {
         long points=bills.today(now,null);

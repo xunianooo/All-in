@@ -68,7 +68,7 @@ final class BackupActivityController {
         LinearLayout fields = new LinearLayout(activity); fields.setOrientation(LinearLayout.VERTICAL); fields.addView(first);
         if ("export".equals(action)) fields.addView(second);
         dialog = new AlertDialog.Builder(activity).setTitle("export".equals(action) ? "设置备份密码" : "输入备份密码")
-                .setMessage("备份包含账号、令牌和密钥；不含用量账本、隐私脱敏密钥或会话映射。请妥善保存密码。")
+                .setMessage("备份包含账号、令牌、密钥及当前账号命中的刷新防重放保护状态；不含用量账本、隐私脱敏密钥或会话映射。请妥善保存密码。")
                 .setView(fields).setNegativeButton("取消", (d,w) -> { first.setText(""); second.setText(""); finish(); })
                 .setPositiveButton("继续", (d,w) -> {
                     char[] p = chars(first), p2 = chars(second); first.setText(""); second.setText("");
@@ -91,19 +91,22 @@ final class BackupActivityController {
         catch (Exception damaged) { return false; }
     }
     private void perform(String action, Uri uri, char[] password) {
-        byte[] config = null, encrypted = null;
+        byte[] config = null, protection = null, encrypted = null;
         char[] snapshotPassword = null;
         BackupCoordinator.Preview preview = null;
         try {
             if ("export".equals(action)) {
                 config = backend.readConfig();
-                // The v1 envelope only wraps valid configurations, so a damaged file cannot be
+                // The envelope only wraps valid configurations, so a damaged file cannot be
                 // exported; say why instead of failing with the generic message.
                 if (!readableConfig(config)) {
                     post(() -> { finish(); message("当前配置文件已损坏，无法生成加密备份。可以从已有备份恢复，或先修复配置后再导出。"); });
                     return;
                 }
-                encrypted = EncryptedConfigBackup.encrypt(config, password);
+                protection = backend.readProtectionForBackup(config);
+                encrypted = protection != null
+                        ? EncryptedConfigBackup.encryptV2(config, protection, password)
+                        : EncryptedConfigBackup.encrypt(config, password);
                 if (destroyed || Thread.currentThread().isInterrupted()) throw new InterruptedException();
                 try (OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
                     if (out == null) throw new IOException(); out.write(encrypted); out.flush();
@@ -129,7 +132,7 @@ final class BackupActivityController {
                 postOrDispose(ready, pass, fromSnapshot);
             }
         } catch (Exception e) { post(() -> { finish(); message("操作未完成。请检查文件、密码或网关状态后重试。"); }); }
-        finally { EncryptedConfigBackup.clear(password); EncryptedConfigBackup.clear(snapshotPassword); EncryptedConfigBackup.clear(config); EncryptedConfigBackup.clear(encrypted); if (preview != null) preview.close(); }
+        finally { EncryptedConfigBackup.clear(password); EncryptedConfigBackup.clear(snapshotPassword); EncryptedConfigBackup.clear(config); EncryptedConfigBackup.clear(protection); EncryptedConfigBackup.clear(encrypted); if (preview != null) preview.close(); }
     }
     private void postOrDispose(final BackupCoordinator.Preview preview, final char[] password, final boolean fromSnapshot) {
         synchronized (ownership) {
@@ -144,7 +147,20 @@ final class BackupActivityController {
             // restore it still holds an older one, so say so instead of offering it silently.
             final boolean stale = fromSnapshot
                     && new File(activity.getFilesDir(), BackupRestoreTransaction.STALE_MARKER).isFile();
+            final boolean hasProtection = preview.protectionIncluded;
+            final int protectedCount = preview.protectedEntries;
+            final String modeLabel = BackupProtectionState.MODE_SAME_DEVICE.equals(preview.restoreMode)
+                    ? "同机恢复（保留并合并本机防重放保护）"
+                    : BackupProtectionState.MODE_CROSS_DEVICE.equals(preview.restoreMode)
+                    ? "换机 / 清数据恢复（合入备份保护摘要；若旧机导出后继续续期，失效账号请重新登录）"
+                    : "旧版 v1 备份（不含保护状态；一次性刷新凭据将要求官方重新授权以防重放）";
+            String protectionNote = hasProtection
+                    ? "已包含（" + protectedCount + " 条摘要，恢复时与本机保护取并集保留；重新授权仅签发新凭据，绝不清除历史防重放记录）"
+                    : "未包含（本机历史防重放记录将保留，旧版备份中的一次性刷新凭据将拒绝自动续期，请重新登录授权）";
             String text = "供应商：" + s.optInt("providers") + "\n账号：" + s.optInt("accounts") + "\n密钥：" + s.optInt("keys")
+                    + "\n备份格式：v" + preview.backupVersion
+                    + "\n恢复路径：" + modeLabel
+                    + "\n刷新保护：" + protectionNote
                     + "\n服务配置：" + (damaged ? "无法比较（当前配置已损坏）" : s.optBoolean("serverChanged") ? "与当前不同" : "相同")
                     + "\n\n恢复会替换全部配置并停止当前请求。包含账号令牌与密钥；不恢复用量账本、隐私脱敏密钥及会话映射。"
                     + (fromSnapshot ? "\n本次使用此前保存的回退快照；恢复成功后该快照会被本次恢复前的状态覆盖。" : "")
