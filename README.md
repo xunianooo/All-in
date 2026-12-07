@@ -12,49 +12,45 @@
 
 <table width="100%">
   <tr>
-    <td align="center" valign="top" colspan="2" width="33%">
+    <td align="center" valign="top" width="33%">
       <strong>网关总览</strong><br>
-      <img src="docs/images/screenshot-home.jpg" width="232" alt="查看网关状态、请求统计和账号额度"><br>
-      <sub>查看网关状态、请求统计和账号额度</sub>
+      <img src="docs/images/screenshot-home.jpg" width="232" alt="网关运行状态、请求统计和额度总览">
     </td>
-    <td align="center" valign="top" colspan="2" width="33%">
-      <strong>客户端接入</strong><br>
-      <img src="docs/images/screenshot-ingress.jpg" width="232" alt="复制本机或局域网地址与网关口令"><br>
-      <sub>复制本机或局域网地址与网关口令</sub>
+    <td align="center" valign="top" width="33%">
+      <strong>账号额度</strong><br>
+      <img src="docs/images/screenshot-account-quota.jpg" width="232" alt="按账号显示供应商积分和 Codex 窗口配额">
     </td>
-    <td align="center" valign="top" colspan="2" width="33%">
-      <strong>供应商管理</strong><br>
-      <img src="docs/images/screenshot-providers.jpg" width="232" alt="管理账号、模型目录和启停状态"><br>
-      <sub>管理账号、模型目录和启停状态</sub>
+    <td align="center" valign="top" width="33%">
+      <strong>系统权限与限制实测</strong><br>
+      <img src="docs/images/screenshot-system-permissions.jpg" width="232" alt="通知权限、电池优化、后台运行和后台流量实测结果">
     </td>
   </tr>
   <tr>
-    <td align="center" valign="top" colspan="2" width="33%">
+    <td align="center" valign="top" width="33%">
+      <strong>可接入模型</strong><br>
+      <img src="docs/images/screenshot-model-catalog.jpg" width="232" alt="按供应商筛选可接入模型并复制模型 ID">
+    </td>
+    <td align="center" valign="top" width="33%">
+      <strong>模型连通性测试</strong><br>
+      <img src="docs/images/screenshot-model-probe.jpg" width="232" alt="流式探测显示首字耗时、帧率和总耗时">
+    </td>
+    <td align="center" valign="top" width="33%">
       <strong>模型路由</strong><br>
-      <img src="docs/images/screenshot-routing.jpg" width="232" alt="配置虚拟模型组与故障切换"><br>
-      <sub>配置虚拟模型组与故障切换</sub>
-    </td>
-    <td align="center" valign="top" colspan="2" width="33%">
-      <strong>用量与治理</strong><br>
-      <img src="docs/images/screenshot-governance.jpg" width="232" alt="查看 Token、请求明细和用量热力图"><br>
-      <sub>查看 Token、请求明细和用量热力图</sub>
-    </td>
-    <td align="center" valign="top" colspan="2" width="33%">
-      <strong>隐私保护</strong><br>
-      <img src="docs/images/screenshot-privacy.jpg" width="232" alt="管理脱敏规则和自定义正则"><br>
-      <sub>管理脱敏规则和自定义正则</sub>
+      <img src="docs/images/screenshot-routing.jpg" width="232" alt="配置模型路由组和顺序主备策略">
     </td>
   </tr>
   <tr>
-    <td align="center" valign="top" colspan="3" width="50%">
-      <strong>每日签到</strong><br>
-      <img src="docs/images/screenshot-checkin.jpg" width="232" alt="查看签到状态和处理结果"><br>
-      <sub>查看签到状态和处理结果</sub>
+    <td align="center" valign="top" width="33%">
+      <strong>用量与治理</strong><br>
+      <img src="docs/images/screenshot-governance.jpg" width="232" alt="查看 Token、请求次数、缓存命中率和每日趋势">
     </td>
-    <td align="center" valign="top" colspan="3" width="50%">
-      <strong>WorkBuddy 成长任务</strong><br>
-      <img src="docs/images/screenshot-workbuddy-tasks.jpg" width="232" alt="查看任务进度、预计可领奖励和短对话开关"><br>
-      <sub>查看任务进度、预计可领奖励和短对话开关</sub>
+    <td align="center" valign="top" width="33%">
+      <strong>用量热力图</strong><br>
+      <img src="docs/images/screenshot-usage-heatmap.jpg" width="232" alt="按天查看最近 53 周的 Token 或请求用量">
+    </td>
+    <td align="center" valign="top" width="33%">
+      <strong>隐私保护</strong><br>
+      <img src="docs/images/screenshot-privacy.jpg" width="232" alt="查看脱敏状态并管理密钥、邮箱和手机号等识别规则">
     </td>
   </tr>
 </table>
