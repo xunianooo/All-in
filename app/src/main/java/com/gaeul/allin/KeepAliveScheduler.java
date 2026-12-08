@@ -14,6 +14,8 @@ import com.gaeul.allin.json.JSONObject;
 public class KeepAliveScheduler {
     public static final long INTERVAL_MS = 15L * 60L * 1000L;
     private static final int REQ_CODE = 3425;
+    private static final int QUICK_REQ_CODE = 3426;
+    private static final long QUICK_COOLDOWN_MS = 10_000L;
     private static SharedPreferences prefs(Context c) { return c.getSharedPreferences("magpie_keepalive", Context.MODE_PRIVATE); }
     private static PendingIntent pending(Context c) {
         Intent i = new Intent(c, KeepAliveReceiver.class).setAction(KeepAliveReceiver.ACTION_TICK)
@@ -22,24 +24,95 @@ public class KeepAliveScheduler {
         if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
         return PendingIntent.getBroadcast(c, REQ_CODE, i, flags);
     }
+    private static PendingIntent quickPending(Context c) {
+        Intent i = new Intent(c, KeepAliveReceiver.class).setAction(KeepAliveReceiver.ACTION_TICK)
+                .putExtra(KeepAliveReceiver.EXTRA_ALARM, false);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(c, QUICK_REQ_CODE, i, flags);
+    }
+    public static boolean canScheduleExactAlarms(Context c) {
+        if (Build.VERSION.SDK_INT < 31) return true;
+        if (c == null) return false;
+        try {
+            AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return false;
+            java.lang.reflect.Method canExact = AlarmManager.class.getMethod("canScheduleExactAlarms");
+            return Boolean.TRUE.equals(canExact.invoke(am));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
     static boolean pendingRequestFresh(String mode,long scheduled,long target,long now,long wallAge) {
-        return "inexactOneShot".equals(mode) && scheduled>0 && now>=scheduled && target>scheduled && wallAge>=0
+        boolean knownMode = "inexactOneShot".equals(mode) || "exactAllowIdle".equals(mode);
+        return knownMode && scheduled>0 && now>=scheduled && target>scheduled && wallAge>=0
                 && Math.abs(wallAge-(now-scheduled))<60000L
                 // Allow normal inexact/Doze delay, but never trust cancelled alarm metadata forever.
                 && (now<=target || now-target<=2L*INTERVAL_MS);
     }
+    static boolean shouldUpgradePendingMode(String currentMode, boolean exactAllowed) {
+        return exactAllowed && "inexactOneShot".equals(currentMode);
+    }
+    static boolean shouldDowngradePendingMode(String currentMode, boolean exactAllowed) {
+        return !exactAllowed && "exactAllowIdle".equals(currentMode);
+    }
     public static synchronized boolean schedule(Context c) {
         if (c == null) return false;
         if (!GatewayService.isGatewayEnabled(c)) { cancel(c); return false; }
+        KeepAliveJobService.schedule(c);
         SharedPreferences p = prefs(c);
         long now = SystemClock.elapsedRealtime();
         long scheduled = p.getLong("scheduledElapsed", 0);
         long target = p.getLong("nextElapsed", 0);
         long scheduledWall = p.getLong("scheduledAt", 0);
         long wallAge = System.currentTimeMillis() - scheduledWall;
+        String mode = p.getString("mode", "");
+        boolean exactAllowed = canScheduleExactAlarms(c);
         // A reboot changes elapsed time; wall/elapsed mismatch also catches fast reboots.
-        if (pendingRequestFresh(p.getString("mode", ""),scheduled,target,now,wallAge)) return true;
+        // 若精确闹钟权限新近放行或被收回，跳过旧模式缓存并立即切换。
+        if (!shouldUpgradePendingMode(mode, exactAllowed)
+                && !shouldDowngradePendingMode(mode, exactAllowed)
+                && pendingRequestFresh(mode, scheduled, target, now, wallAge)) return true;
         return request(c, now);
+    }
+    /** 精确闹钟权限变更或系统校时/跨时区时，强制按最新状态重排闹钟与 Job（不触发前台服务启动）。 */
+    public static synchronized boolean rescheduleOnSystemChange(Context c) {
+        if (c == null) return false;
+        if (!GatewayService.isGatewayEnabled(c)) { cancel(c); return false; }
+        KeepAliveJobService.schedule(c);
+        return request(c, SystemClock.elapsedRealtime());
+    }
+    /** 划卡退后台后的短延迟防抖自检（避免 15 分钟断档，同时防死循环）。 */
+    public static synchronized boolean scheduleQuickCheck(Context c, long delayMs) {
+        if (c == null || !GatewayService.isGatewayEnabled(c)) return false;
+        long clamped = Math.max(1500L, Math.min(15000L, delayMs));
+        SharedPreferences p = prefs(c);
+        long nowWall = System.currentTimeMillis();
+        long lastQuick = p.getLong("lastQuickScheduledAt", 0L);
+        if (lastQuick > 0L && nowWall >= lastQuick && (nowWall - lastQuick) < QUICK_COOLDOWN_MS) return true;
+        try {
+            AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return false;
+            long trigger = SystemClock.elapsedRealtime() + clamped;
+            boolean exactSet = false;
+            if (canScheduleExactAlarms(c) && Build.VERSION.SDK_INT >= 23) {
+                try {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, quickPending(c));
+                    exactSet = true;
+                } catch (Throwable ignored) { }
+            }
+            if (!exactSet) {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, quickPending(c));
+                } else {
+                    am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, quickPending(c));
+                }
+            }
+            p.edit().putLong("lastQuickScheduledAt", nowWall).apply();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
     static synchronized void rearmAfterDelivery(Context c) {
         if (!GatewayService.isGatewayEnabled(c)) { cancel(c); return; }
@@ -51,14 +124,10 @@ public class KeepAliveScheduler {
             if (am == null) { recordOutcome(c, "scheduleFailed", "AlarmManagerUnavailable"); return false; }
             long target = now + INTERVAL_MS;
             boolean usedExact = false;
-            if (Build.VERSION.SDK_INT >= 31) {
+            if (Build.VERSION.SDK_INT >= 23 && canScheduleExactAlarms(c)) {
                 try {
-                    java.lang.reflect.Method canExact = AlarmManager.class.getMethod("canScheduleExactAlarms");
-                    Object allowed = canExact.invoke(am);
-                    if (Boolean.TRUE.equals(allowed)) {
-                        am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pending(c));
-                        usedExact = true;
-                    }
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, target, pending(c));
+                    usedExact = true;
                 } catch (Throwable ignored) { }
             }
             if (!usedExact) {
@@ -78,9 +147,13 @@ public class KeepAliveScheduler {
     }
     public static synchronized void cancel(Context c) {
         if (c == null) return;
+        KeepAliveJobService.cancel(c);
         try {
             AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
-            if (am != null) am.cancel(pending(c));
+            if (am != null) {
+                am.cancel(pending(c));
+                am.cancel(quickPending(c));
+            }
         } catch (Throwable ignored) { }
         prefs(c).edit().remove("scheduledAt").remove("scheduledElapsed").remove("nextElapsed")
                 .remove("nextRequestedAt").remove("mode").apply();
@@ -121,16 +194,36 @@ public class KeepAliveScheduler {
         } catch (Throwable ignored) { }
     }
 
+    static final long START_RESTRICTED_DEDUPE_MS = 60_000L;
+
+    /**
+     * Pure dedupe decision for start-restricted events.
+     * Uses monotonic elapsedRealtime across the same boot (immune to wall-clock rollback/jumps),
+     * falling back to persisted wall-clock timestamp only after a reboot or legacy upgrade.
+     */
+    static boolean shouldDedupeStartRestricted(long nowWallMs, long persistedLastWallMs,
+                                               long nowElapsedMs, long persistedLastElapsedMs) {
+        if (nowElapsedMs >= 0L && persistedLastElapsedMs >= 0L && nowElapsedMs >= persistedLastElapsedMs) {
+            return (nowElapsedMs - persistedLastElapsedMs) < START_RESTRICTED_DEDUPE_MS;
+        }
+        return persistedLastWallMs > 0L
+                && nowWallMs >= persistedLastWallMs
+                && (nowWallMs - persistedLastWallMs) < START_RESTRICTED_DEDUPE_MS;
+    }
+
     static synchronized void recordStartRestricted(Context c) {
         if (c == null) return;
         try {
             SharedPreferences p = prefs(c);
             long now = System.currentTimeMillis();
             long lastAt = p.getLong("startRestrictedLastAt", 0L);
-            if (lastAt > 0L && (now - lastAt) < 60_000L) return;
+            long nowElapsed = SystemClock.elapsedRealtime();
+            long lastElapsed = p.getLong("startRestrictedLastElapsed", -1L);
+            if (shouldDedupeStartRestricted(now, lastAt, nowElapsed, lastElapsed)) return;
             p.edit()
                     .putInt("startRestrictedCount", p.getInt("startRestrictedCount", 0) + 1)
                     .putLong("startRestrictedLastAt", now)
+                    .putLong("startRestrictedLastElapsed", nowElapsed)
                     .apply();
         } catch (Throwable ignored) { }
     }
@@ -188,6 +281,8 @@ public class KeepAliveScheduler {
             o.put("lastOutcome", p.getString("lastOutcome", ""));
             o.put("lastOutcomeAt", p.getLong("lastOutcomeAt", 0));
             o.put("lastErrorType", p.getString("lastErrorType", ""));
+            o.put("exactAlarmAllowed", canScheduleExactAlarms(c));
+            o.put("jobScheduled", KeepAliveJobService.isScheduled(c));
             o.put("serviceRunning", GatewayService.isRunning());
         } catch (Throwable ignored) { }
         return o;

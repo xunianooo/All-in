@@ -170,6 +170,33 @@ final class GatewayAccessCatalog {
         }
         return usableKey(p,model);
     }
+    /**
+     * 判定 ZCode 供应商是否持有显式付费 Coding Plan 凭证：
+     * 1) 存在任意启用且非空 plan 的账号；
+     * 2) 或池内完全不存在启用的 jwt 会话账号时，存在静态 keys 或纯 PAT 账号。
+     * 当存在无 plan 的 jwt 会话账号（无论 jwt 是否过期）且无显式 plan 账号时，严守 paid-only 隔离红线。
+     */
+    static boolean zcodeHasExplicitPaidCredentials(JSONObject p) {
+        if (p == null || !enabled(p)) return false;
+        JSONArray accounts = p.optJSONArray("accounts");
+        boolean hasAnyJwt = false;
+        boolean hasPat = false;
+        for (int i = 0; accounts != null && i < accounts.length(); i++) {
+            JSONObject a = accounts.optJSONObject(i);
+            if (!enabled(a) || !AccountGenerations.enabled(a)) continue;
+            if (!a.optString("plan", "").trim().isEmpty()) return true;
+            if (present(a, "jwt")) hasAnyJwt = true;
+            if (ZCodeAuth.hasPatLocation(a)) hasPat = true;
+        }
+        if (hasAnyJwt) return false;
+        if (hasPat) return true;
+        JSONArray keys = p.optJSONArray("keys");
+        for (int i = 0; keys != null && i < keys.length(); i++) {
+            if (!keys.optString(i, "").trim().isEmpty()) return true;
+        }
+        return false;
+    }
+
     static JSONObject codexImage(JSONObject config, long now, boolean enforceExposure) {
         if (enforceExposure && !MiniMaxMediaInput.modelExposed(config.optJSONObject("exposed"), CodexImages.REF)) return null;
         JSONArray providers = config.optJSONArray("providers");
@@ -233,14 +260,25 @@ final class GatewayAccessCatalog {
             }
             Set<String> gifts=new HashSet<>(); boolean giftOnly=false;
             if ("zcode".equals(id)) {
-                JSONObject session=null;
-                for(int j=0; as!=null && j<as.length(); j++) { JSONObject a=as.optJSONObject(j); if(enabled(a) && present(a,"jwt")) { session=a; break; } }
-                if(session!=null) {
-                    JSONObject summary=gift==null?null:gift.get(session.optString("jwt"),session.optString("device",""));
-                    gifts.addAll(ZCodeGift.allowedModels(summary)); candidates.addAll(gifts);
-                    giftOnly=session.optString("plan","").isEmpty();
-                    if(giftOnly && summary==null) unknown++;
+                boolean hasExplicitPaid = zcodeHasExplicitPaidCredentials(p);
+                boolean hasAnyJwtAccount = false;
+                boolean sawUnconfirmedGift = false;
+                for (int j = 0; as != null && j < as.length(); j++) {
+                    JSONObject a = as.optJSONObject(j);
+                    if (!enabled(a) || !AccountGenerations.enabled(a) || !present(a, "jwt")) continue;
+                    hasAnyJwtAccount = true;
+                    String jwtStr = a.optString("jwt", "");
+                    if (ZCodeAuth.isJwtExpired(jwtStr, now)) continue;
+                    JSONObject summary = gift == null ? null : gift.get(jwtStr, a.optString("device", ""));
+                    if (summary == null) {
+                        sawUnconfirmedGift = true;
+                    } else {
+                        gifts.addAll(ZCodeGift.allowedModels(summary));
+                    }
                 }
+                candidates.addAll(gifts);
+                giftOnly = !hasExplicitPaid && hasAnyJwtAccount;
+                if (giftOnly && sawUnconfirmedGift) unknown++;
             }
             QoderModelIdentity identities=QoderModelIdentity.of(p);
             for (String m:candidates) {

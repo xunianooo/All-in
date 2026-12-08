@@ -23,6 +23,7 @@ final class QoderCheckin {
     }
 
     private static String token(JSONObject account) {
+        if (account == null) return "";
         String device = account.optString("deviceToken", "").trim();
         if (!device.isEmpty()) return device;
         if (account.optBoolean("deviceChat", false) || "pat".equals(account.optString("authSource"))) {
@@ -95,7 +96,8 @@ final class QoderCheckin {
         if (campaigns == null && data != null) campaigns = data.optJSONArray("campaigns");
         if (campaigns == null) throw new IOException("Missing campaign list");
         long next = Long.MAX_VALUE;
-        JSONObject current = null;
+        java.util.List<JSONObject> claimables = new java.util.ArrayList<>();
+        java.util.List<JSONObject> claimeds = new java.util.ArrayList<>();
         for (int i = 0; i < campaigns.length(); i++) {
             JSONObject item = campaigns.optJSONObject(i);
             if (item == null) throw new IOException("Malformed campaign");
@@ -108,14 +110,16 @@ final class QoderCheckin {
             if (now >= end) continue;
             String claimStatus = item.optString("claimStatus", "");
             if (!"CLAIMED".equals(claimStatus) && !"CLAIMABLE".equals(claimStatus)) continue;
-            if (current != null) throw new IOException("Ambiguous campaign window");
             boolean claimed = "CLAIMED".equals(claimStatus);
-            current = state(claimed ? "done" : "claimable", claimed ? "本轮活动已领取" : "本轮活动可领取")
+            JSONObject entry = state(claimed ? "done" : "claimable", claimed ? "本轮活动已领取" : "本轮活动可领取")
                     .put("campaignId", id).put("campaignStart", start).put("campaignEnd", end)
                     .put("verified", claimed).put("claimPossible", !claimed);
-            if (claimed) setCredit(current, item);
+            if (claimed) { setCredit(entry, item); claimeds.add(entry); }
+            else claimables.add(entry);
         }
-        if (current != null) return current;
+        if (claimables.size() == 1) return claimables.get(0);
+        if (claimables.size() > 1) throw new IOException("Ambiguous campaign window");
+        if (!claimeds.isEmpty()) return claimeds.get(0);
         JSONObject answer = state("not_offered", "官方奖励活动列表当前未提供可领取的每日奖励，不能据此判断签到功能不存在")
                 .put("reasonCode", "no_reward_campaign");
         if (next != Long.MAX_VALUE) answer.put("nextAt", next);

@@ -7,7 +7,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Bounded ordinary responses; never used to aggregate a successful inference SSE stream. */
 final class BoundedResponse {
-    static final int MAX_BYTES=8*1024*1024;
+    static final int MAX_BYTES=16*1024*1024;
     private BoundedResponse(){}
     static String utf8(byte[] bytes)throws IOException {
         try{return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
@@ -21,10 +21,13 @@ final class BoundedResponse {
             byte[] buffer=new byte[8192];
             while(true) {
                 check(deadline);
-                int want=Math.min(buffer.length,maxBytes-out.size()+1);
-                // Do not ask a filtering stream to fill a whole buffer while a peer trickles bytes.
-                // Its socket read timeout still bounds a completely idle individual read.
-                want=Math.min(want,Math.max(1,in.available()));
+                int want=(int)Math.min((long)buffer.length,(long)maxBytes-out.size()+1L);
+                // InflaterInputStream/GZIPInputStream.available() always returns 1 until EOF;
+                // clamping to available() would degrade multi-MB gzip responses into 1-byte reads.
+                if (!(in instanceof java.util.zip.InflaterInputStream)) {
+                    int avail=in.available();
+                    if (avail>0) want=Math.min(want,avail);
+                }
                 int n=in.read(buffer,0,want);
                 check(deadline);if(n<0)break;if(n==0)continue;
                 if(n>maxBytes-out.size())throw new IOException("response body too large");

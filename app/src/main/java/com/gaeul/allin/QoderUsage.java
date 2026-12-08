@@ -12,11 +12,11 @@ import com.gaeul.allin.json.JSONObject;
  * (opencode-qoder-auth 0.2.64, index.mjs:2525-2545): the account pages' usage, asked with the
  * device token rather than the job token the chat runs on.
  *
- * <p>Android has no such read today — GatewayServer's {@code fetchBillingAllowance} answers other
- * providers and QoderAuth reads the catalog only — which is why {@link QoderCredits} has nothing to
- * count in the gateway. This class is that read, and nothing else: it decodes, it does not decide.
- * What the envelope means ("spent" or not) belongs to {@link QoderCredits}, and what a spent
- * account means for one model belongs to {@link QoderRefusal}.
+ * <p>This class is the pure transport read wired into {@code GatewayServer.fetchBillingAllowance}:
+ * it decodes the envelope and does not decide routing. What the envelope means ("spent" or not)
+ * belongs to {@link QoderCredits}, allowance formatting (including aside dedicated packages) belongs
+ * to {@link ProviderAllowance}, and what a spent account means for one model belongs to
+ * {@link QoderRefusal}.
  *
  * <p><b>One address, and only that one.</b> The request is exactly {@link #url()}: scheme, host and
  * path come from constants below, redirects are never followed, and no other host is ever opened.

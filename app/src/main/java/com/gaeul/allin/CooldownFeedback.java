@@ -9,7 +9,20 @@ import java.util.function.LongConsumer;
 final class CooldownFeedback {
     static final long DEFAULT_MS = 60000L, MAX_MS = 21600000L;
     private CooldownFeedback() { }
+    private static boolean startsWithJsonObject(String body) {
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (c > ' ') return c == '{';
+        }
+        return false;
+    }
+
     static boolean limited(int status, String body) {
+        if (body == null || body.isEmpty()) return status == 429;
+        if (status != 429) {
+            if (!startsWithJsonObject(body)) return false;
+            if (body.indexOf("\\u00") < 0 && (body.indexOf("error") < 0 || body.indexOf("rate_limit") < 0)) return false;
+        }
         try {
             JSONObject root = new JSONObject(body), error = root.optJSONObject("error");
             if (error == null) return status == 429;
@@ -44,7 +57,7 @@ final class CooldownFeedback {
     }
     /** Rewrite explicit SSE rate errors before protocol projection; ordinary frames stay intact. */
     static final class Stream extends InputStream {
-        private static final int MAX_FRAME = 1024 * 1024;
+        private static final int MAX_FRAME = 8 * 1024 * 1024;
         private final BufferedReader source;
         private final String provider, retry;
         private final LongConsumer observe;
@@ -78,7 +91,7 @@ final class CooldownFeedback {
                 if (line == null) ended = true;
                 if (frame.length() == 0) return false;
                 String text = data.toString();
-                if (limited(0, text)) {
+                if (data.length() > 0 && limited(0, text)) {
                     String hint = retry;
                     try {
                         JSONObject e = new JSONObject(text).optJSONObject("error");

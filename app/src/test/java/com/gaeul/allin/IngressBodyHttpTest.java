@@ -36,7 +36,7 @@ public final class IngressBodyHttpTest {
             x=request(p,req("",""),false);check(x.contains("200 Fixture")&&x.contains("OK:0:"),"no body no EOF "+x);
             x=request(p,req("Content-Length: 8\r\n","{}"),true);check(x.contains("400 Fixture")&&x.contains("INCOMPLETE:2"),"short "+x);
             x=request(p,req("Content-Length: 8\r\n","{}"),false);check(x.contains("408 Fixture"),"timeout "+x);
-            x=request(p,req("Transfer-Encoding: chunked\r\n","2\r\n{}\r\n0\r\n\r\n"),false);check(x.contains("501 Fixture"),"chunked rejected "+x);
+            x=request(p,req("Transfer-Encoding: chunked\r\n","2\r\n{}\r\n0\r\n\r\n"),false);check(x.contains("200 Fixture")&&x.contains("OK:2:{}"),"chunked accepted "+x);
             x=request(p,req("Transfer-Encoding: chunked\r\nContent-Length: 2\r\n","{}"),false);check(x.contains("400 Fixture"),"CL+TE "+x);
             x=request(p,req("Content-Length: 9\r\n",""),false);check(x.contains("413 Fixture"),"large no read "+x);
             x=request(p,req("Content-Length: 7\r\nContent-Length: 2\r\n","{}"),false);check(x.contains("200 Fixture")&&x.contains("OK:2:{}"),"raw duplicate limitation changed "+x);

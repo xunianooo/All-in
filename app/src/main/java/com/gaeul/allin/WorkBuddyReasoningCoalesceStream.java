@@ -23,7 +23,7 @@ import java.util.function.LongSupplier;
 final class WorkBuddyReasoningCoalesceStream extends InputStream {
     static final int MERGE_CHARS = 8192;
     static final long DEFAULT_FLUSH_MS = 300L;
-    private static final int MAX_EVENT_CHARS = 1024 * 1024;
+    private static final int MAX_EVENT_CHARS = 8 * 1024 * 1024;
 
     private final BufferedReader in;
     private final int mergeChars;

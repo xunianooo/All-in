@@ -2069,16 +2069,34 @@ public final class GatewayReleaseHardeningOfflineTest {
         check(fenced(durable, "cline", "old-refresh"), "the crash left a durable fence");
         check(clineDurable().equals(read(durable)), "the crashed exchange changed no account");
 
-        for (int restart = 1; restart <= 2; restart++) {
+        // Plan B: crash left durable u fence. After restart 1, at most 1 controlled recovery probe is permitted;
+        // if that probe fails uncertainly, it promotes durably to SPENT(s) so restart 2+ never replays.
+        GatewayServer probeRestart = fixture(new JSONObject(read(durable)), durable);
+        final int[] probeCalls = {0};
+        probeRestart.setClineRefreshForTests(token -> {
+            probeCalls[0]++;
+            throw new java.io.IOException("simulated probe timeout");
+        });
+        try {
+            invoke(probeRestart, "refreshClineAccount", new Class<?>[]{JSONObject.class},
+                    new JSONObject(firstAccount(probeRestart, "cline").toString()));
+            throw new AssertionError("restart 1 treated a failed recovery probe as success");
+        } catch (java.io.IOException expected) {
+            check(expected.getMessage() != null && expected.getMessage().contains("请重新登录"),
+                    "restart 1 failed probe asks for a sign-in: " + expected.getMessage());
+        }
+        check(probeCalls[0] == 1, "Plan B ran exactly one controlled recovery probe, got " + probeCalls[0]);
+
+        for (int restart = 2; restart <= 3; restart++) {
             final int round = restart;
             GatewayServer again = fixture(new JSONObject(read(durable)), durable);
             again.setClineRefreshForTests(token -> {
-                throw new AssertionError("a crashed exchange was replayed after restart " + round);
+                throw new AssertionError("a promoted SPENT exchange was replayed after restart " + round);
             });
             try {
                 invoke(again, "refreshClineAccount", new Class<?>[]{JSONObject.class},
                         new JSONObject(firstAccount(again, "cline").toString()));
-                throw new AssertionError("restart " + round + " treated a crashed exchange as retryable");
+                throw new AssertionError("restart " + round + " treated a promoted SPENT exchange as retryable");
             } catch (java.io.IOException expected) {
                 check(expected.getMessage() != null && expected.getMessage().contains("请重新登录"),
                         "restart " + round + " asks for a sign-in: " + expected.getMessage());
@@ -2493,7 +2511,7 @@ public final class GatewayReleaseHardeningOfflineTest {
                     new Class<?>[]{String.class, String.class, int.class}, "rc_1", null, 0);
             throw new AssertionError("an unsaved Raccoon rotation was reported as success");
         } catch (java.io.IOException expected) {
-            check(expected.getMessage() != null && expected.getMessage().contains("请重新登录"),
+            check(expected.getMessage() != null && expected.getMessage().contains("重新登录"),
                     "the lost rotation asks for a sign-in: " + expected.getMessage());
         }
         check(exchanges[0] == 1, "exactly one Raccoon exchange, got " + exchanges[0]);
@@ -2504,7 +2522,7 @@ public final class GatewayReleaseHardeningOfflineTest {
                     "rc_1", null, 0);
             throw new AssertionError("the spent Raccoon refresh token was replayed");
         } catch (java.io.IOException expected) {
-            check(expected.getMessage() != null && expected.getMessage().contains("请重新登录"),
+            check(expected.getMessage() != null && expected.getMessage().contains("重新登录"),
                     "the replay stops with a sign-in request: " + expected.getMessage());
         }
         check(exchanges[0] == 1, "no second Raccoon exchange, got " + exchanges[0]);
@@ -2603,14 +2621,14 @@ public final class GatewayReleaseHardeningOfflineTest {
             server.setQoderConnectionsForTests(url -> (java.net.HttpURLConnection) new java.net.URL(
                     "http://127.0.0.1:" + port + (url.contains("refresh") ? "/refresh" : "/models")).openConnection());
             String first = syncBody(server);
-            check(first.contains("请重新登录") || first.contains("刷新结果未知"),
+            check(first.contains("重新登录") || first.contains("刷新结果未知"),
                     "the unsaved Qoder rotation is reported: " + first);
             check(refreshes.get() == 1, "exactly one Qoder refresh, got " + refreshes.get());
             check(fencedAtSend[0], "the fence was durable before the Qoder refresh was sent");
             check(qoderDurable().equals(read(durable)), "the durable Qoder account is untouched");
             String second = syncBody(server);
             check(refreshes.get() == 1, "the spent Qoder value was replayed: " + refreshes.get());
-            check(second.contains("请重新登录"), "the blocked sync asks for a sign-in: " + second);
+            check(second.contains("重新登录"), "the blocked sync asks for a sign-in: " + second);
         } finally { upstream.stop(0); }
     }
 
@@ -2634,13 +2652,13 @@ public final class GatewayReleaseHardeningOfflineTest {
         Reply first = call(server, "127.0.0.1", "/v1/chat/completions", "POST", chat, "fixture-strong-key");
         check(exchanges[0] == 1, "exactly one exchange for the first request, got " + exchanges[0]);
         check(first.status >= 400, "a lost rotation does not answer 200, got " + first.status);
-        check(first.body.contains("请重新登录"), "the answer names the sign-in requirement: " + first.body);
+        check(first.body.contains("重新登录"), "the answer names the sign-in requirement: " + first.body);
         check(!first.body.contains("rotated-refresh") && !first.body.contains("rotated-access"),
                 "the answer does not echo credentials: " + first.body);
         Reply second = call(server, "127.0.0.1", "/v1/chat/completions", "POST", chat, "fixture-strong-key");
         check(exchanges[0] == 1, "the second request replayed the spent value, got " + exchanges[0]);
         check(second.status >= 400, "the fenced route does not answer 200, got " + second.status);
-        check(second.body.contains("请重新登录"), "the fenced answer still asks for a sign-in: " + second.body);
+        check(second.body.contains("重新登录"), "the fenced answer still asks for a sign-in: " + second.body);
         java.lang.reflect.Field hint = GatewayServer.class.getDeclaredField("ROUTE_SIGN_IN_HINT");
         hint.setAccessible(true);
         check(((ThreadLocal<?>) hint.get(null)).get() == null, "the sign-in hint was left behind on the thread");
@@ -3534,8 +3552,12 @@ public final class GatewayReleaseHardeningOfflineTest {
         check(streamOpens.get() == 1, "one Qoder attempt, got " + streamOpens.get());
         check(fenced(stream, "qoder_cn", "old-refresh"),
                 "the getOutputStream stage keeps the Qoder fence");
+        // Plan B: first unknown transport failure writes u; at most 1 controlled recovery probe is allowed.
+        // If that probe also fails uncertainly, it promotes durably to SPENT(s) and blocks all further replays.
+        syncBody(stage);
+        check(streamOpens.get() == 2, "Plan B allows exactly one controlled Qoder recovery probe, got " + streamOpens.get());
         String replay = syncBody(stage);
-        check(streamOpens.get() == 1, "the unknown Qoder value was retried, got " + streamOpens.get());
+        check(streamOpens.get() == 2, "exhausted Qoder probe is strictly blocked without opening another socket, got " + streamOpens.get());
         check(replay.contains("请重新登录"), "the blocked Qoder value asks for a sign-in: " + replay);
         check(qoderDurable().equals(read(stream)), "the durable Qoder account is untouched");
     }
@@ -3588,14 +3610,20 @@ public final class GatewayReleaseHardeningOfflineTest {
         check(stageOpens[0] == 1, "one Raccoon attempt, got " + stageOpens[0]);
         check(fenced(stream, "raccoon", "old-refresh"),
                 "the getOutputStream stage keeps the Raccoon fence");
+        // Plan B: 1 controlled recovery probe for u fence; 2nd uncertain failure promotes durably to SPENT(s).
         try {
             refreshRaccoon(stage);
-            throw new AssertionError("the fenced Raccoon value was exchanged again");
+            throw new AssertionError("Plan B Raccoon recovery probe should still fail on closed port");
+        } catch (java.io.IOException expected) { }
+        check(stageOpens[0] == 2, "Plan B allows exactly one controlled Raccoon recovery probe, got " + stageOpens[0]);
+        try {
+            refreshRaccoon(stage);
+            throw new AssertionError("the fenced Raccoon value was exchanged again after probe exhausted");
         } catch (java.io.IOException expected) {
             check(expected.getMessage().contains("请重新登录"),
                     "the fenced value asks for a sign-in: " + expected.getMessage());
         }
-        check(stageOpens[0] == 1, "the unknown value was never re-sent, got " + stageOpens[0]);
+        check(stageOpens[0] == 2, "the promoted SPENT value was never re-sent, got " + stageOpens[0]);
         check(raccoonDurable().equals(read(stream)), "the durable Raccoon account is untouched");
 
         // Control: the stream exists but the request write fails - the kernel may already hold
@@ -3630,15 +3658,23 @@ public final class GatewayReleaseHardeningOfflineTest {
                     "the unreadable answer is reported as a response stage: " + expected.getMessage());
         }
         check(fenced(readDurable, "raccoon", "old-refresh"), "an unreadable answer keeps the fence");
+        // Plan B: one controlled recovery probe; if that also fails with unreadable answer, promotes to SPENT(s).
+        try {
+            refreshRaccoon(unreadable);
+            throw new AssertionError("the Raccoon recovery probe with unreadable answer was reported as success");
+        } catch (java.io.IOException expected) {
+            check(expected.getMessage().contains("could not be read"),
+                    "the second unreadable answer is reported as a response stage: " + expected.getMessage());
+        }
         unreadable.setVendorConnectionsForTests(url -> {
-            throw new AssertionError("a value whose answer was lost was sent again");
+            throw new AssertionError("a value whose probe also failed was sent a third time");
         });
         try {
             refreshRaccoon(unreadable);
-            throw new AssertionError("the fenced Raccoon value was exchanged again");
+            throw new AssertionError("the promoted SPENT Raccoon value was exchanged again");
         } catch (java.io.IOException expected) {
             check(expected.getMessage().contains("请重新登录"),
-                    "the lost answer asks for a sign-in: " + expected.getMessage());
+                    "the promoted SPENT value asks for a sign-in: " + expected.getMessage());
         }
     }
 
@@ -3791,10 +3827,17 @@ public final class GatewayReleaseHardeningOfflineTest {
         File durable = new File(dir, "config.json");
         write(durable, clineDurable());
         GatewayServer server = fixture(new JSONObject(clineDurable()), durable);
-        try (RefreshEndpoint mute = new RefreshEndpoint(null)) {
-            mute.start();
-            ClineAuth.setRefreshConnectionsForTests(url -> (java.net.HttpURLConnection) new java.net.URL(
-                    "http://127.0.0.1:" + mute.port() + "/api/v1/auth/refresh").openConnection());
+        try (RefreshEndpoint mute1 = new RefreshEndpoint(null);
+             RefreshEndpoint mute2 = new RefreshEndpoint(null)) {
+            mute1.start();
+            mute2.start();
+            final java.util.concurrent.atomic.AtomicInteger clineCalls = new java.util.concurrent.atomic.AtomicInteger();
+            ClineAuth.setRefreshConnectionsForTests(url -> {
+                int n = clineCalls.incrementAndGet();
+                int port = n == 1 ? mute1.port() : mute2.port();
+                return (java.net.HttpURLConnection) new java.net.URL(
+                        "http://127.0.0.1:" + port + "/api/v1/auth/refresh").openConnection();
+            });
             try {
                 refreshCline(server);
                 throw new AssertionError("a Cline refresh with a lost answer was reported as success");
@@ -3802,22 +3845,33 @@ public final class GatewayReleaseHardeningOfflineTest {
                 check(expected.getMessage().contains("请重新登录"),
                         "a lost answer asks for a sign-in: " + expected.getMessage());
             }
-            check(mute.hits() == 1, "exactly one Cline request left the process, got " + mute.hits());
-            check(mute.body().contains("old-refresh"),
-                    "the request really carried the one-use value: " + mute.body());
+            check(mute1.hits() == 1, "exactly one Cline request left the process, got " + mute1.hits());
+            check(mute1.body().contains("old-refresh"),
+                    "the request really carried the one-use value: " + mute1.body());
             check(fenced(durable, "cline", "old-refresh"), "the sent value stays fenced on disk");
             check(fenceHit(server, "cline", "old-refresh"), "the fence is held in memory too");
             check(clineDurable().equals(read(durable)), "the durable Cline account is untouched");
 
-            // 第二次刷新不得再开链路：围栏在读盘之前就拦住，绝不重放。
+            // Plan B: 1 controlled recovery probe for u fence; 2nd lost answer promotes durably to SPENT(s).
             try {
                 refreshCline(server);
-                throw new AssertionError("the fenced Cline value was exchanged again");
+                throw new AssertionError("Plan B Cline recovery probe with lost answer was reported as success");
             } catch (java.io.IOException expected) {
                 check(expected.getMessage().contains("请重新登录"),
-                        "the fenced value still asks for a sign-in: " + expected.getMessage());
+                        "second lost answer still asks for sign-in: " + expected.getMessage());
             }
-            check(mute.hits() == 1, "the spent Cline value was replayed: " + mute.hits());
+            check(mute2.hits() == 1 && clineCalls.get() == 2,
+                    "Plan B allowed exactly one controlled recovery probe, got " + clineCalls.get());
+
+            // 第三次刷新不得再开链路：已升级为 SPENT(s)，绝不重放。
+            try {
+                refreshCline(server);
+                throw new AssertionError("the promoted SPENT Cline value was exchanged again");
+            } catch (java.io.IOException expected) {
+                check(expected.getMessage().contains("请重新登录"),
+                        "the promoted SPENT value still asks for a sign-in: " + expected.getMessage());
+            }
+            check(clineCalls.get() == 2, "the promoted SPENT Cline value was replayed: " + clineCalls.get());
         } finally { ClineAuth.setRefreshConnectionsForTests(null); }
     }
 

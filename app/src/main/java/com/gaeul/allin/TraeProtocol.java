@@ -17,9 +17,9 @@ import java.util.regex.*;
  * are buffered and emitted only after all calls validate at terminal. */
 public final class TraeProtocol {
     private TraeProtocol() {}
-    // Each SSE payload is limited to 1 MiB, accumulated response to 8 MiB,
-    // buffered reasoning/tool JSON to 1 MiB each; image request data is independent.
-    private static final int LIMIT=1024*1024, MAX_CALLS=128;
+    // Each SSE payload is limited to 4 MiB, accumulated response to 16 MiB,
+    // buffered reasoning/tool JSON to 4 MiB each; image request data is independent.
+    private static final int LIMIT=4*1024*1024, TOTAL_STREAM_LIMIT=16*1024*1024, MAX_CALLS=128;
     /** What a model without image input is told about an image it was sent, as the plugin says it. */
     static final String IMAGE_PLACEHOLDER = "[an image, which this model can't see]";
     // Trae emits these progress/telemetry events alongside an answer; several carry bare strings.
@@ -413,7 +413,7 @@ public final class TraeProtocol {
             if("stop".equals(result)&&!unmappedFinish&&outputLimit>0&&output>0&&(output==outputLimit||(output-reasoning)>=outputLimit))return "length";
             return result;
         }
-        public List<JSONObject> accept(String event,String data) throws Exception {if(terminal||ended)throw bad("event after terminal");if(data==null)data="";size+=data.length();if(data.length()>LIMIT||size>8*LIMIT)throw bad("stream buffer limit");String e=(event==null?"":event).replaceAll("([a-z0-9])([A-Z])","$1_$2").replaceAll("[^A-Za-z0-9]+","_").toLowerCase(Locale.ROOT).replaceAll("^_+|_+$","");if(data.equals("[DONE]")){List<JSONObject> result=complete();terminal=true;return result;}// Progress notices carry a bare string, not an object; they carry no answer.
+        public List<JSONObject> accept(String event,String data) throws Exception {if(terminal||ended)throw bad("event after terminal");if(data==null)data="";size+=data.length();if(data.length()>LIMIT||size>TOTAL_STREAM_LIMIT)throw bad("stream buffer limit");String e=(event==null?"":event).replaceAll("([a-z0-9])([A-Z])","$1_$2").replaceAll("[^A-Za-z0-9]+","_").toLowerCase(Locale.ROOT).replaceAll("^_+|_+$","");if(data.equals("[DONE]")){List<JSONObject> result=complete();terminal=true;return result;}// Progress notices carry a bare string, not an object; they carry no answer.
         boolean auxiliary=AUXILIARY_EVENTS.contains(e);
         if(auxiliary && !data.trim().startsWith("{"))return Collections.emptyList();
         JSONObject d=data.trim().isEmpty()?new JSONObject():strictObject(data);if(e.equals("error")||d.has("error")||(d.optJSONObject("ResponseMetadata")!=null && d.optJSONObject("ResponseMetadata").has("Error"))||(d.optInt("code",0)!=0&&(d.has("message")||d.has("msg")||(d.optInt("code",0)==1005&&d.has("extra")))&&!d.has("response")&&!d.has("content")))throw upstreamError(d);if(e.equals("token_usage")){putUsage(d.optJSONObject("usage")!=null?d.optJSONObject("usage"):d);return Collections.emptyList();}if(e.equals("done")||e.equals("response_done")||e.equals("stream_done")||e.equals("stream_finish")){putUsage(d.optJSONObject("usage"));finish(d);List<JSONObject> result=complete();terminal=true;return result;}if(e.equals("extra_info"))return Collections.emptyList();if(!Arrays.asList("","output","message","delta","content","text","answer","chunk","output_delta","message_delta").contains(e)){if(hasSemantic(d)||!AUXILIARY_EVENTS.contains(e))throw bad("unsupported semantic event: "+e);return Collections.emptyList();}List<JSONObject> out=new ArrayList<>();JSONObject delta=d.optJSONObject("delta");if(delta==null)delta=new JSONObject();String r=firstNonempty(d.opt("reasoning_content"),d.opt("reasoning"));boolean deltaReasoning=r.isEmpty();if(deltaReasoning)r=firstNonempty(delta.opt("reasoning_content"),delta.opt("reasoning"));if(!r.isEmpty()){String add=r;if(!deltaReasoning){ // Top-level Trae reasoning can be cumulative; retain the upstream heuristic.

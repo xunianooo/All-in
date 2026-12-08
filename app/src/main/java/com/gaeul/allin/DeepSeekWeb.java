@@ -257,10 +257,10 @@ public final class DeepSeekWeb {
     }
     public static void readSse(InputStream in,StreamState state) throws IOException {
         BufferedReader r=new BufferedReader(new InputStreamReader(in,StandardCharsets.UTF_8));String line,event="";StringBuilder data=new StringBuilder();
-        while((line=r.readLine())!=null){if(line.length()>1048576)throw new IOException("DeepSeek SSE line too large");
+        while((line=r.readLine())!=null){if(line.length()>4194304)throw new IOException("DeepSeek SSE line too large");
             if(line.isEmpty()){state.event(event,data.toString());if(state.closed)return;event="";data.setLength(0);}
             else if(line.startsWith("event:"))event=line.substring(6).trim();
-            else if(line.startsWith("data:")){if(data.length()>0)data.append('\n');String v=line.substring(5);if(v.startsWith(" "))v=v.substring(1);data.append(v);if(data.length()>1048576)throw new IOException("DeepSeek SSE event too large");}}
+            else if(line.startsWith("data:")){if(data.length()>0)data.append('\n');String v=line.substring(5);if(v.startsWith(" "))v=v.substring(1);data.append(v);if(data.length()>4194304)throw new IOException("DeepSeek SSE event too large");}}
         if(data.length()>0||!event.isEmpty())state.event(event,data.toString());
     }
     public static final class TurnResult {public final String sessionId;public final StreamState stream;TurnResult(String id,StreamState stream){this.sessionId=id;this.stream=stream;}}

@@ -58,6 +58,57 @@ public final class GatewayAccessBoundaryOfflineTest {
             }
             check(code(call(s,ip,"/legacy/responses","POST","{}",management()))==404,"unknown alias never dispatched");
         }
+        String adminSecret = GatewayManagementCredential.get();
+        String collided = new JSONObject().put("authKey", adminSecret).toString();
+        for (String path : new String[]{"/api/server-key", "/api/setup/complete"}) {
+            check(code(call(s, "127.0.0.1", path, "POST", collided, management())) == 400,
+                    "management credentials cannot be configured as inference keys");
+        }
+        config.getJSONObject("server").put("authKey", adminSecret);
+        JSONObject keyView = new JSONObject(body(call(s, "127.0.0.1", "/api/server-key", "GET", "", management())));
+        check(keyView.getString("authKey").isEmpty() && keyView.getBoolean("authKeyConflict"),
+                "a historical collision is not returned as an inference key");
+        JSONObject eta = new JSONObject(body(call(s, "127.0.0.1", "/api/eta/import", "GET", "", management())));
+        check(eta.getString("apiKey").isEmpty() && eta.getBoolean("migrationRequired")
+                        && "management_credential_conflict".equals(eta.optString("authKeyBlockedReason"))
+                        && !eta.toString().contains(adminSecret),
+                "ETA import cannot distribute the management credential as an inference key");
+        check(code(call(s, "192.0.2.2", "/api/config", "GET", "", management())) == 403,
+                "collision quarantines LAN management");
+        JSONObject rejectedConfig = new JSONObject().put("providers", new JSONArray())
+                .put("server", new JSONObject().put("authKey", adminSecret));
+        check(code(call(s, "127.0.0.1", "/api/config", "POST", rejectedConfig.toString(), management())) == 400,
+                "full config route explicitly rejects a colliding requested key");
+        JSONObject repaired = new JSONObject().put("authKey", "fixture-inference");
+        check(code(call(s, "127.0.0.1", "/api/server-key", "POST", repaired.toString(), management())) == 200,
+                "the local app can set an independent inference key");
+        check(code(call(s, "192.0.2.2", "/api/config", "GET", "", management())) == 403,
+                "changing inference alone does not reopen LAN management");
+        Map<String,String> oldManagement = management();
+        GatewayManagementCredential.init(null);
+        TestPrivacyScope.initialize();
+        check(GatewayManagementCredential.quarantined(), "quarantine survives a credential reload");
+        check(s.rotateQuarantinedManagementCredential(), "explicit local rotation is durable");
+        check(!GatewayManagementCredential.matches(adminSecret)
+                && code(call(s, "127.0.0.1", "/api/config", "GET", "", oldManagement)) == 403,
+                "old credential immediately loses authority");
+        check(code(call(s, "192.0.2.2", "/api/config", "GET", "", management())) == 200,
+                "new management credential reopens LAN management");
+
+        Map<String,String> adminHeader = management();
+        Map<String,String> adminBearer = Map.of("host", "127.0.0.1:3425",
+                "authorization", "Bearer " + GatewayManagementCredential.get());
+        for (Map<String,String> credentials : List.of(adminHeader, adminBearer)) {
+            check(code(call(s,"127.0.0.1","/api/config","GET","",credentials))==200,
+                    "each supported management credential reaches management");
+            check(code(call(s,"127.0.0.1","/v1/models","GET","",credentials))==401,
+                    "management credential must not list inference models");
+            for (String path : new String[]{"/v1/chat/completions","/v1/messages",
+                    "/v1/responses","/responses","/backend-api/codex/responses"}) {
+                check(code(call(s,"127.0.0.1",path,"POST","{}",credentials))==401,
+                        "management credential must not authorize inference: "+path);
+            }
+        }
         Map<String,String> infer=new HashMap<>(Map.of("host","127.0.0.1:3425","authorization","Bearer fixture-inference"));
         check(code(call(s,"127.0.0.1","/v1/models","GET","",infer))==200,"inference still lists models");
         check(code(call(s,"127.0.0.1","/api/config","GET","",infer))==401,"inference key cannot manage");

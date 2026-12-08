@@ -38,11 +38,23 @@ final class TokenMaintenance implements AutoCloseable {
     static final class AttemptFailure extends Exception {
         final FailureLayers.Kind failure;
         final boolean retryable, blocked;
+        final long minBackoffMs;
+        final long revisionOverride;
 
         AttemptFailure(FailureLayers.Kind failure, boolean retryable, boolean blocked) {
+            this(failure, retryable, blocked, 0L, 0L);
+        }
+
+        AttemptFailure(FailureLayers.Kind failure, boolean retryable, boolean blocked, long minBackoffMs) {
+            this(failure, retryable, blocked, minBackoffMs, 0L);
+        }
+
+        AttemptFailure(FailureLayers.Kind failure, boolean retryable, boolean blocked, long minBackoffMs, long revisionOverride) {
             this.failure = failure;
             this.retryable = retryable;
             this.blocked = blocked;
+            this.minBackoffMs = Math.max(0L, minBackoffMs);
+            this.revisionOverride = Math.max(0L, revisionOverride);
         }
     }
 
@@ -163,8 +175,11 @@ final class TokenMaintenance implements AutoCloseable {
                         observed == null ? FailureLayers.transport(failure) : observed.failure);
                 int failures = previous == null ? 1 : Math.min(6, previous.failures + 1);
                 long backoff = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS << (failures - 1));
+                if (observed != null && observed.minBackoffMs > backoff) backoff = observed.minBackoffMs;
                 retryAt = observed != null && !observed.retryable ? Long.MAX_VALUE : elapsed.getAsLong() + backoff;
-                retries.put(key, new Retry(candidate.revision, retryAt, failures));
+                long retryRevision = (observed != null && observed.revisionOverride > 0L)
+                        ? observed.revisionOverride : candidate.revision;
+                retries.put(key, new Retry(retryRevision, retryAt, failures));
             }
             nextWake = Math.min(nextWake, retryAt);
         }

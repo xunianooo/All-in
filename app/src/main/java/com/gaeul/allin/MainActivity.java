@@ -37,6 +37,8 @@ public class MainActivity extends Activity {
     private BridgeRequestRegistry bridgeRegistry;
     private volatile long bridgePageGeneration;
     private volatile boolean bridgeDestroyed;
+    private static final long PANEL_RENDERER_RETRY_INTERVAL_MS = 15_000L;
+    private static long lastPanelRendererRecovery = -PANEL_RENDERER_RETRY_INTERVAL_MS;
     private synchronized BridgeRequestRegistry bridgeRegistry() {
         if (bridgeRegistry == null) bridgeRegistry = new BridgeRequestRegistry();
         return bridgeRegistry;
@@ -185,70 +187,81 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onJsAlert(WebView view, String url, String message, final JsResult result) {
-                new android.app.AlertDialog.Builder(MainActivity.this)
+                if (isFinishing() || isDestroyed()) { result.cancel(); return true; }
+                dismissActiveJsDialog();
+                android.app.AlertDialog d = new android.app.AlertDialog.Builder(MainActivity.this)
                     .setTitle("All In 提示")
                     .setMessage(message)
                     .setPositiveButton("确定", new android.content.DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(android.content.DialogInterface dialog, int which) {
+                            clearActiveJsDialog(result);
                             result.confirm();
                         }
                     })
                     .setCancelable(false)
-                    .create()
-                    .show();
+                    .create();
+                showActiveJsDialog(d, result);
                 return true;
             }
 
             @Override
             public boolean onJsConfirm(WebView view, String url, String message, final JsResult result) {
-                new android.app.AlertDialog.Builder(MainActivity.this)
+                if (isFinishing() || isDestroyed()) { result.cancel(); return true; }
+                dismissActiveJsDialog();
+                android.app.AlertDialog d = new android.app.AlertDialog.Builder(MainActivity.this)
                     .setTitle("All In 确认")
                     .setMessage(message)
                     .setPositiveButton("确定", new android.content.DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(android.content.DialogInterface dialog, int which) {
+                            clearActiveJsDialog(result);
                             result.confirm();
                         }
                     })
                     .setNegativeButton("取消", new android.content.DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(android.content.DialogInterface dialog, int which) {
+                            clearActiveJsDialog(result);
                             result.cancel();
                         }
                     })
                     .setCancelable(false)
-                    .create()
-                    .show();
+                    .create();
+                showActiveJsDialog(d, result);
                 return true;
             }
 
             @Override
             public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, final JsPromptResult result) {
+                if (isFinishing() || isDestroyed()) { result.cancel(); return true; }
+                dismissActiveJsDialog();
                 final android.widget.EditText input = new android.widget.EditText(MainActivity.this);
                 if (defaultValue != null) input.setText(defaultValue);
                 input.setSingleLine(false);
                 input.setMaxLines(4);
 
-                new android.app.AlertDialog.Builder(MainActivity.this)
+                android.app.AlertDialog d = new android.app.AlertDialog.Builder(MainActivity.this)
                     .setTitle("All In 录入")
                     .setMessage(message)
                     .setView(input)
                     .setPositiveButton("确定", new android.content.DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(android.content.DialogInterface dialog, int which) {
+                            clearActiveJsDialog(result);
                             result.confirm(input.getText().toString());
                         }
                     })
                     .setNegativeButton("取消", new android.content.DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(android.content.DialogInterface dialog, int which) {
+                            clearActiveJsDialog(result);
                             result.cancel();
                         }
                     })
                     .setCancelable(false)
-                    .create()
-                    .show();
+                    .create();
+                showActiveJsDialog(d, result);
                 return true;
             }
         });
@@ -261,6 +274,13 @@ public class MainActivity extends Activity {
         }
 
         webView.setWebViewClient(new WebViewClient() {
+            @android.annotation.TargetApi(26)
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                recoverPanelRenderer(view);
+                return true;
+            }
+
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
@@ -597,7 +617,7 @@ public class MainActivity extends Activity {
                     || "powersave".equals(target) || "battery".equals(target)
                     || "notifications".equals(target) || "channel".equals(target)
                     || "datasaver".equals(target) || "accessibility".equals(target)
-                    || "app".equals(target))) return false;
+                    || "exact_alarm".equals(target) || "app".equals(target))) return false;
             runOnUiThread(() -> {
                 if (!bridgeAllowed() || isFinishing()) return;
                 if ("notifications".equals(target) && requestNotificationPermission()) return;
@@ -627,7 +647,9 @@ public class MainActivity extends Activity {
                     || AccountTransferCodec.canonicalProvider(providerId).isEmpty())return false;
             runOnUiThread(()-> {
                 if(!bridgeAllowed()||isFinishing()||isDestroyed())return;
+                if(isCsvExportBusy()){Toast.makeText(MainActivity.this,"已有 CSV 导出进行中，请先完成或取消",Toast.LENGTH_SHORT).show();return;}
                 if(backupController!=null&&backupController.busy()){Toast.makeText(MainActivity.this,"已有备份操作进行中，请先完成或取消",Toast.LENGTH_SHORT).show();return;}
+                if(accountTransferController!=null&&accountTransferController.busy()){Toast.makeText(MainActivity.this,"已有账号文件操作进行中，请先完成或取消",Toast.LENGTH_SHORT).show();return;}
                 accountTransfer().open(action,providerId);
             });
             return true;
@@ -637,8 +659,10 @@ public class MainActivity extends Activity {
         public boolean openEncryptedBackup(final String action) {
             if (!bridgeAllowed() || !("export".equals(action) || "import".equals(action) || "rollback".equals(action))) return false;
             runOnUiThread(() -> {
-                if (!bridgeAllowed() || isFinishing()) return;
+                if (!bridgeAllowed() || isFinishing() || isDestroyed()) return;
+                if(isCsvExportBusy()){Toast.makeText(MainActivity.this,"已有 CSV 导出进行中，请先完成或取消",Toast.LENGTH_SHORT).show();return;}
                 if(accountTransferController!=null&&accountTransferController.busy()){Toast.makeText(MainActivity.this,"已有账号文件操作进行中，请先完成或取消",Toast.LENGTH_SHORT).show();return;}
+                if(backupController!=null&&backupController.busy()){Toast.makeText(MainActivity.this,"已有备份操作进行中，请先完成或取消",Toast.LENGTH_SHORT).show();return;}
                 if (backupController == null) backupController = new BackupActivityController(MainActivity.this, GatewayService.backupBackend(MainActivity.this));
                 backupController.open(action);
             });
@@ -677,13 +701,44 @@ public class MainActivity extends Activity {
         @android.webkit.JavascriptInterface
         public boolean copyManagementPanelLink() {
             if (!bridgeAllowed()) return false;
-            String key=GatewayManagementCredential.get();
-            String ip=GatewayServer.getLocalIpAddress();
-            if (key.isEmpty() || ip==null || ip.isEmpty() || "127.0.0.1".equals(ip)) return false;
-            return copyTextInternal("http://"+ip+":"+GatewayPort.current(MainActivity.this)+"/#manage="+key, true);
+            int port = GatewayService.lanManagementPort();
+            if (port == 0) return false;
+            String key = GatewayManagementCredential.get();
+            String ip = GatewayServer.getLocalIpAddress();
+            if (key.isEmpty() || ip == null || ip.isEmpty() || "127.0.0.1".equals(ip)) return false;
+            return copyTextInternal("http://" + ip + ":" + port + "/#manage=" + key, true);
         }
 
         /** 把文本放进剪贴板（面板「一键导入 ETA」用；WebView 里 navigator.clipboard 不稳） */
+        @android.webkit.JavascriptInterface
+        public boolean confirmManagementCredentialRotation() {
+            if (!bridgeAllowed() || !GatewayManagementCredential.quarantined()) return false;
+            runOnUiThread(() -> {
+                if (!bridgeAllowed() || isFinishing() || !GatewayManagementCredential.quarantined()) return;
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle("轮换管理凭据")
+                        .setMessage("请先保存新的独立推理口令。确认后，之前复制的网页管理链接会立即失效。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("确认轮换", (dialog, which) -> new Thread(() -> {
+                            String message;
+                            try {
+                                message = GatewayService.rotateQuarantinedManagementCredential()
+                                        ? "管理凭据已轮换，旧链接已失效。"
+                                        : "新凭据已生效，持久化未确认。局域网管理仍暂停。";
+                            } catch (java.io.IOException failure) {
+                                message = "未完成轮换。请先确认已保存新的独立推理口令。";
+                            }
+                            String result = message;
+                            runOnUiThread(() -> {
+                                android.widget.Toast.makeText(MainActivity.this, result, android.widget.Toast.LENGTH_LONG).show();
+                                if (bridgeAllowed()) evalJs(webView, "loadStats()");
+                            });
+                        }, "allin-management-rotation").start())
+                        .show();
+            });
+            return true;
+        }
+
         @android.webkit.JavascriptInterface
         public boolean copyText(String text) {
             return copyTextInternal(text, false);
@@ -810,14 +865,24 @@ public class MainActivity extends Activity {
                 return false;
             }
             synchronized (csvExportLock) {
-                if (csvExportBusy) return false;
+                if (csvExportBusy) {
+                    runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) Toast.makeText(MainActivity.this, "已有 CSV 导出进行中，请先完成或取消", Toast.LENGTH_SHORT).show(); });
+                    return false;
+                }
                 csvExportBusy = true;
                 pendingCsvQuery = query;
             }
             final String title = UsageLedger.suggestedCsvFileName(query);
             runOnUiThread(() -> {
-                if (bridgeDestroyed || isFinishing() || isDestroyed()) {
+                if (!bridgeAllowed() || bridgeDestroyed || isFinishing() || isDestroyed()) {
                     synchronized (csvExportLock) { csvExportBusy = false; pendingCsvQuery = null; }
+                    return;
+                }
+                if ((accountTransferController != null && accountTransferController.busy())
+                        || (backupController != null && backupController.busy())) {
+                    synchronized (csvExportLock) { csvExportBusy = false; pendingCsvQuery = null; }
+                    Toast.makeText(MainActivity.this, "已有其他文件操作进行中，请先完成或取消", Toast.LENGTH_SHORT).show();
+                    notifyCsvExportResult(new com.gaeul.allin.json.JSONObject().put("ok", false).put("cancelled", true));
                     return;
                 }
                 try {
@@ -1163,9 +1228,22 @@ public class MainActivity extends Activity {
             Toast.makeText(this,
                     granted ? "通知权限已授予，网关可常驻" : "通知权限被拒绝，请在系统设置中手动开启",
                     Toast.LENGTH_SHORT).show();
-            if (webView != null) {
+            if (webView != null && bridgeAllowed() && !isFinishing() && !isDestroyed()) {
                 webView.loadUrl("javascript:if(typeof loadPermissions==='function'){loadPermissions();}");
             }
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN && webView != null) {
+            final WebView view = webView;
+            runOnUiThread(() -> {
+                if (!bridgeDestroyed && view == webView) {
+                    try { view.clearCache(false); } catch (Throwable ignored) { }
+                }
+            });
         }
     }
 
@@ -1180,6 +1258,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (accountTransferController != null) accountTransferController.onActivityResumed();
         if (webView != null) {
             try { webView.onResume(); } catch (Throwable ignored) {}
         }
@@ -1234,6 +1313,7 @@ public class MainActivity extends Activity {
         try {
             SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             sp.edit().putBoolean(PREF_GATEWAY_ENABLED, enabled).apply();
+            RootKeepAlive.syncDesiredState(this, enabled);
         } catch (Throwable ignored) {}
     }
 
@@ -1264,6 +1344,7 @@ public class MainActivity extends Activity {
 
     public boolean stopGatewayService() {
         try {
+            KeepAliveScheduler.cancel(this);
             Intent serviceIntent = new Intent(this, GatewayService.class);
             stopService(serviceIntent);
             Log.i("Magpie", "Gateway service stop requested");
@@ -1272,6 +1353,36 @@ public class MainActivity extends Activity {
             Log.e("Magpie", "Stop service error: " + e.getMessage());
             return false;
         }
+    }
+
+    private android.app.AlertDialog activeJsDialog;
+    private JsResult activeJsResult;
+
+    private void showActiveJsDialog(android.app.AlertDialog dialog, JsResult result) {
+        activeJsDialog = dialog;
+        activeJsResult = result;
+        try {
+            dialog.show();
+        } catch (RuntimeException failed) {
+            clearActiveJsDialog(result);
+            try { result.cancel(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private void clearActiveJsDialog(JsResult result) {
+        if (activeJsResult == result) {
+            activeJsResult = null;
+            activeJsDialog = null;
+        }
+    }
+
+    private void dismissActiveJsDialog() {
+        android.app.AlertDialog d = activeJsDialog;
+        JsResult r = activeJsResult;
+        activeJsDialog = null;
+        activeJsResult = null;
+        if (d != null) try { d.dismiss(); } catch (Throwable ignored) { }
+        if (r != null) try { r.cancel(); } catch (Throwable ignored) { }
     }
 
     // 把真实运行状态推送给前端（启动过渡期不误推 false，避免冷启动瞬间显示“网关已关闭”）
@@ -1363,10 +1474,14 @@ public class MainActivity extends Activity {
     }
 
     private static final int REQ_CATPAW_RELOGIN = 1002;
-    private static final int REQ_EXPORT_CSV = 29201;
+    private static final int REQ_EXPORT_CSV = 29301;
     private final Object csvExportLock = new Object();
     private boolean csvExportBusy;
     private UsageLedger.CsvQuery pendingCsvQuery;
+
+    private boolean isCsvExportBusy() {
+        synchronized (csvExportLock) { return csvExportBusy; }
+    }
 
     private void notifyCsvExportResult(com.gaeul.allin.json.JSONObject payload) {
         WebView view = webView;
@@ -1374,9 +1489,11 @@ public class MainActivity extends Activity {
         String quoted = com.gaeul.allin.json.JSONObject.quote(payload.toString());
         runOnUiThread(() -> {
             WebView active = webView;
-            if (active == null || bridgeDestroyed) return;
-            active.evaluateJavascript(
-                    "window.__onUsageCsvExportResult&&window.__onUsageCsvExportResult(JSON.parse(" + quoted + "))", null);
+            if (active == null || bridgeDestroyed || !bridgeAllowed() || isFinishing() || isDestroyed()) return;
+            try {
+                active.evaluateJavascript(
+                        "window.__onUsageCsvExportResult&&window.__onUsageCsvExportResult(JSON.parse(" + quoted + "))", null);
+            } catch (Throwable ignored) { }
         });
     }
 
@@ -1408,38 +1525,51 @@ public class MainActivity extends Activity {
             final android.net.Uri uri = (resultCode == RESULT_OK && data != null) ? data.getData() : null;
             if (uri == null || query == null) {
                 synchronized (csvExportLock) { csvExportBusy = false; }
+                if (uri != null && query == null && !isFinishing() && !isDestroyed()) {
+                    Toast.makeText(this, "CSV 导出因页面重建中断，请删除本次生成的空文件后重试", Toast.LENGTH_LONG).show();
+                }
                 notifyCsvExportResult(new com.gaeul.allin.json.JSONObject().put("ok", false).put("cancelled", true));
                 return;
             }
-            new Thread(() -> {
-                try {
-                    UsageLedger.ensureInitialized(getApplicationContext().getFilesDir());
-                    UsageLedger.CsvResult res = UsageLedger.exportCsv(query);
-                    byte[] bytes = res.content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                    try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
-                        if (out == null) throw new java.io.IOException("无法打开目标文件写入流");
-                        out.write(bytes);
-                        out.flush();
+            if (!"content".equals(uri.getScheme())) {
+                synchronized (csvExportLock) { csvExportBusy = false; }
+                notifyCsvExportResult(new com.gaeul.allin.json.JSONObject().put("ok", false).put("error", "请选择系统文件管理器提供的文档"));
+                return;
+            }
+            try {
+                new Thread(() -> {
+                    try {
+                        UsageLedger.ensureInitialized(getApplicationContext().getFilesDir());
+                        UsageLedger.CsvResult res = UsageLedger.exportCsv(query);
+                        byte[] bytes = res.content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                            if (out == null) throw new java.io.IOException("无法打开目标文件写入流");
+                            out.write(bytes);
+                            out.flush();
+                        }
+                        String savedName = resolveDocumentDisplayName(uri, res.suggestedFileName);
+                        com.gaeul.allin.json.JSONObject okPayload = new com.gaeul.allin.json.JSONObject();
+                        okPayload.put("ok", true);
+                        okPayload.put("rows", res.rows);
+                        okPayload.put("size", bytes.length);
+                        okPayload.put("truncated", res.truncated);
+                        okPayload.put("name", savedName);
+                        notifyCsvExportResult(okPayload);
+                    } catch (Throwable e) {
+                        String errMsg = (e.getMessage() == null || e.getMessage().isEmpty())
+                                ? e.getClass().getSimpleName() : e.getMessage();
+                        com.gaeul.allin.json.JSONObject errPayload = new com.gaeul.allin.json.JSONObject();
+                        errPayload.put("ok", false);
+                        errPayload.put("error", errMsg);
+                        notifyCsvExportResult(errPayload);
+                    } finally {
+                        synchronized (csvExportLock) { csvExportBusy = false; }
                     }
-                    String savedName = resolveDocumentDisplayName(uri, res.suggestedFileName);
-                    com.gaeul.allin.json.JSONObject okPayload = new com.gaeul.allin.json.JSONObject();
-                    okPayload.put("ok", true);
-                    okPayload.put("rows", res.rows);
-                    okPayload.put("size", bytes.length);
-                    okPayload.put("truncated", res.truncated);
-                    okPayload.put("name", savedName);
-                    notifyCsvExportResult(okPayload);
-                } catch (Throwable e) {
-                    String errMsg = (e.getMessage() == null || e.getMessage().isEmpty())
-                            ? e.getClass().getSimpleName() : e.getMessage();
-                    com.gaeul.allin.json.JSONObject errPayload = new com.gaeul.allin.json.JSONObject();
-                    errPayload.put("ok", false);
-                    errPayload.put("error", errMsg);
-                    notifyCsvExportResult(errPayload);
-                } finally {
-                    synchronized (csvExportLock) { csvExportBusy = false; }
-                }
-            }, "allin-csv-export").start();
+                }, "allin-csv-export").start();
+            } catch (Throwable spawnFailed) {
+                synchronized (csvExportLock) { csvExportBusy = false; }
+                notifyCsvExportResult(new com.gaeul.allin.json.JSONObject().put("ok", false).put("error", "无法启动 CSV 导出线程"));
+            }
             return;
         }
         if (requestCode == REQ_CATPAW_RELOGIN) {
@@ -1458,12 +1588,52 @@ public class MainActivity extends Activity {
         }
         if (accountTransferController != null && accountTransferController.onActivityResult(requestCode, resultCode, data)) return;
         if (backupController != null && backupController.onActivityResult(requestCode, resultCode, data)) return;
+        if (backupController == null && requestCode == BackupActivityController.EXPORT
+                && resultCode == RESULT_OK && data != null && data.getData() != null && !isFinishing() && !isDestroyed()) {
+            Toast.makeText(this, "加密备份因页面重建中断，请删除本次生成的空文件后重试", Toast.LENGTH_LONG).show();
+            return;
+        }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    private void recoverPanelRenderer(WebView view) {
+        if (view != webView) return;
+        synchronized (this) {
+            bridgeDestroyed = true;
+            currentPageUrl = "";
+            webView = null;
+            bridgeStreams.cancelAll();
+            cancelBridgeCalls();
+        }
+        panelRefreshHandler.removeCallbacksAndMessages(null);
+        dismissActiveJsDialog();
+        view.removeJavascriptInterface("AllInNative");
+        if (view.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) view.getParent()).removeView(view);
+        }
+        view.destroy();
+        if (isFinishing() || isDestroyed()) return;
+
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastPanelRendererRecovery >= PANEL_RENDERER_RETRY_INTERVAL_MS) {
+            lastPanelRendererRecovery = now;
+            recreate();
+        } else {
+            android.widget.Button retry = new android.widget.Button(this);
+            retry.setText("控制台渲染已中断，点击重试");
+            retry.setOnClickListener(ignored -> recreate());
+            FrameLayout fallback = new FrameLayout(this);
+            fallback.addView(retry, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.CENTER));
+            setContentView(fallback);
+        }
     }
 
     @Override
     protected void onDestroy() {
         bridgeDestroyed = true;
+        dismissActiveJsDialog();
         synchronized (csvExportLock) { csvExportBusy = false; pendingCsvQuery = null; }
         GatewayService.clearStateListener(gatewayStateListener);
         panelRefreshHandler.removeCallbacksAndMessages(null);

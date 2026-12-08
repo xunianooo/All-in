@@ -107,6 +107,9 @@ public final class RaccoonRefreshService {
         try {
             response = transport.postJson(REFRESH_PATH,
                     new JSONObject().put("refresh_token", old.refresh));
+        } catch (GatewayServer.RefreshBlocked blocked) {
+            // Preserve local fence block verbatim so callers distinguish fence blocks from transport errors.
+            throw blocked;
         } catch (RaccoonRefreshSend.Failure declared) {
             // Declared stage evidence travels unchanged: the caller must be able to release its
             // one-use reservation for a provably unsent request and to keep it for everything else.

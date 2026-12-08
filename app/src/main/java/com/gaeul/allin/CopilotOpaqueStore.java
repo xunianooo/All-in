@@ -32,7 +32,7 @@ final class CopilotOpaqueStore {
     private static final int MAX_SCOPE_CHARS = 512;
     private static final int MAX_CALL_ID_CHARS = 1024;
     private static final int MAX_STREAM_CHOICES = 8;
-    private static final int MAX_CALLS_PER_CHOICE = 32;
+    private static final int MAX_CALLS_PER_CHOICE = 128;
 
     private static final class OpaqueRecord {
         String seal;

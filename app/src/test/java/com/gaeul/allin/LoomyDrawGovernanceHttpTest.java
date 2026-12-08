@@ -83,7 +83,11 @@ public final class LoomyDrawGovernanceHttpTest {
                      upstream, false)) {
             VendorPolicyGatewayHttpTest.Result result = send(gateway, draw("loomy/draw-1"));
             check(result.status == 200, "masked draw answers: " + result.status + " " + result.body);
-            String sent = upstream.requests.get(0).body.toString();
+            VendorPolicyGatewayHttpTest.Request upReq = upstream.requests.get(0);
+            check("image_generate".equals(upReq.headers.get("x-loomy-request-purpose"))
+                    && LoomyAuth.deviceId(account("loomy-session")).equals(upReq.headers.get("x-loomy-device-id")),
+                    "loomy draw carries matching X-Loomy-Device-ID and purpose: " + upReq.headers);
+            String sent = upReq.body.toString();
             check(!sent.contains(EMAIL), "the prompt's address never leaves masked: " + sent);
             check(sent.contains("{{MASK_"), "a placeholder stands in for it: " + sent);
             check(sent.contains("in a red hat"), "the rest of the prompt is sent verbatim: " + sent);

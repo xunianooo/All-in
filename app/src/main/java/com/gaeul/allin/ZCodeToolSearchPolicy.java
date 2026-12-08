@@ -80,9 +80,9 @@ public final class ZCodeToolSearchPolicy {
         } catch (JSONException e) { throw new IllegalArgumentException("Invalid JSON response", e); }
     }
 
-    /** Supports CRLF, LF and CR event separators; rejects events over 1 MiB. */
+    /** Supports CRLF, LF and CR event separators; rejects events over 8 MiB. */
     private static final class EventStream extends InputStream {
-        private static final int LIMIT = 1024 * 1024;
+        private static final int LIMIT = 8 * 1024 * 1024;
         private final java.io.PushbackInputStream in;
         private byte[] ready = new byte[0];
         private int pos;
@@ -113,9 +113,9 @@ public final class ZCodeToolSearchPolicy {
                 int b = in.read();
                 if (b < 0) { eof = true; break; }
                 bytes.write(b);
-                if (bytes.size() > LIMIT) throw fail("SSE event exceeds 1 MiB");
+                if (bytes.size() > LIMIT) throw fail("SSE event exceeds 8 MiB");
                 if (boundary(b)) {
-                    if (b == '\r') { int next = in.read(); if (next == '\n') { bytes.write(next); if (bytes.size() > LIMIT) throw fail("SSE event exceeds 1 MiB"); } else if (next >= 0) in.unread(next); pendingCR = false; }
+                    if (b == '\r') { int next = in.read(); if (next == '\n') { bytes.write(next); if (bytes.size() > LIMIT) throw fail("SSE event exceeds 8 MiB"); } else if (next >= 0) in.unread(next); pendingCR = false; }
                     break;
                 }
             }

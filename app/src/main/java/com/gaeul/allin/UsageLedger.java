@@ -129,6 +129,11 @@ public class UsageLedger {
         transient int compatUsageSends, compatCurrentMask, compatCompleteMask = 31;
         transient long compatBaseCacheInput;
         transient boolean compatCacheUnknown, compatCacheEstimated, compatReasoningEstimated;
+        transient String customAnthropicCacheKey;
+        transient long customAnthropicPromptEstimate;
+        transient boolean customAnthropicCacheAdjusted;
+        transient int customAnthropicRawIn = -1;
+        transient CustomMessagesCacheAccounting customAnthropicCacheAccounting;
         void beginCompatUsageSend() {
             if (compatUsageSends > 0) compatCompleteMask &= compatCurrentMask;
             compatUsageSends++;
@@ -165,6 +170,7 @@ public class UsageLedger {
         // New rows: known, estimated or unknown. Empty source is treated as unknown.
         public String usageSource = "", cacheSource = "", reasoningSource = "";
         public boolean inputKnown, outputKnown;
+        public transient boolean upstreamUsageEstimated;
         // Protocol-normalized cache hit denominator; -1 means unavailable.
         public long cacheInputTokens = -1;
         public String settledCredits = "";

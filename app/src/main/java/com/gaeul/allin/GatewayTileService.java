@@ -37,6 +37,7 @@ public class GatewayTileService extends TileService {
             boolean next = !enabled;
             SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             sp.edit().putBoolean(PREF_GATEWAY_ENABLED, next).apply();
+            RootKeepAlive.syncDesiredState(app, next);
             if (next) {
                 GatewayService.clearStartErrors();
                 GatewayService.markStartRequested();

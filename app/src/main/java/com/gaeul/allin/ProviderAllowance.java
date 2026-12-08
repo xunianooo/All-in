@@ -139,7 +139,7 @@ public final class ProviderAllowance {
                 if (i==0 && cap>0 && reset!=null) w.put("resetAt",reset);
                 out.getJSONArray("windows").put(w); sum += left; totalSum+=cap; known++;
             }
-            if (known == 0 || !Double.isFinite(sum) || !Double.isFinite(totalSum)) return null;
+            if (!Double.isFinite(sum) || !Double.isFinite(totalSum)) return null;
             if(known>1 && totalSum>0) {
                 JSONArray pools=out.getJSONArray("windows"), windows=new JSONArray();
                 JSONObject all=new JSONObject().put("name","Total credits").put("unit","credits").put("remaining",sum).put("total",totalSum).put("remainingPercent",100*sum/totalSum);
@@ -148,8 +148,141 @@ public final class ProviderAllowance {
                 for(int i=0;i<pools.length();i++)windows.put(pools.getJSONObject(i).put("aside",true));
                 out.put("windows",windows);
             }
-            return out.put("remaining", sum);
+            int dedicatedCount = 0;
+            Object dedRaw = usage.has("dedicatedResourcePackages")
+                    ? usage.opt("dedicatedResourcePackages")
+                    : usage.opt("dedicated_resource_packages");
+            if (dedRaw instanceof JSONArray) {
+                JSONArray dedicated = (JSONArray) dedRaw;
+                JSONArray windows = out.getJSONArray("windows");
+                for (int i = 0; i < dedicated.length() && windows.length() < 20; i++) {
+                    JSONObject b = dedicated.optJSONObject(i);
+                    if (b == null) continue;
+                    if (b.has("unit") && !b.isNull("unit") && !"credits".equals(b.optString("unit"))) continue;
+                    Object capRaw = b.opt("total");
+                    if (!(capRaw instanceof Number)) capRaw = b.opt("cap");
+                    if (!(capRaw instanceof Number)) continue;
+                    double cap = ((Number) capRaw).doubleValue();
+                    if (!Double.isFinite(cap) || cap < 0) continue;
+                    double left = 0;
+                    if (cap > 0) {
+                        Object usedRaw = b.opt("used"), leftRaw = b.opt("remaining");
+                        if (usedRaw instanceof Number) left = cap - ((Number) usedRaw).doubleValue();
+                        else if (leftRaw instanceof Number) left = ((Number) leftRaw).doubleValue();
+                        else continue;
+                        if (!Double.isFinite(left)) continue;
+                        left = Math.max(0, Math.min(cap, left));
+                    }
+                    Object expRaw = b.has("expiresAt") ? b.opt("expiresAt") : b.opt("expires_at");
+                    long lapses = AccountRoutingPolicy.time(expRaw);
+                    if (lapses <= 0) {
+                        String iso = UpstreamCatalog.reset(expRaw);
+                        if (iso != null) lapses = AccountRoutingPolicy.time(iso);
+                    }
+                    if (lapses > 0L && lapses <= at) continue;
+                    String baseName = qoderPackageTitle(b);
+                    if (baseName.isEmpty()) baseName = sanitizeQoderWindowTitle(b.optString("name", ""));
+                    if (baseName.isEmpty()) baseName = "Dedicated credits";
+                    String uniqueName = baseName;
+                    int suffix = 1;
+                    while (qoderWindowNameExists(windows, uniqueName)) {
+                        suffix++;
+                        String tail = " " + suffix;
+                        String head = baseName.length() + tail.length() > 48
+                                ? baseName.substring(0, Math.max(1, 48 - tail.length())).trim()
+                                : baseName;
+                        uniqueName = head + tail;
+                    }
+                    JSONObject dw = new JSONObject()
+                            .put("name", uniqueName)
+                            .put("unit", "credits")
+                            .put("remaining", left)
+                            .put("total", cap)
+                            .put("aside", true)
+                            .put("dedicated", true);
+                    if (cap > 0) dw.put("remainingPercent", 100 * left / cap);
+                    if (lapses > 0 && left > 0) {
+                        dw.put("runsOutAt", lapses).put("runsOut", left);
+                    }
+                    windows.put(dw);
+                    dedicatedCount++;
+                }
+            }
+            if (known == 0 && dedicatedCount == 0) return null;
+            return known > 0 ? out.put("remaining", sum) : out;
         } catch (Exception bad) { return null; }
+    }
+
+    private static boolean qoderWindowNameExists(JSONArray windows, String name) {
+        for (int i = 0; i < windows.length(); i++) {
+            JSONObject w = windows.optJSONObject(i);
+            if (w != null && name.equals(w.optString("name", ""))) return true;
+        }
+        return false;
+    }
+
+    static boolean isSafeQoderWindowChar(char c) {
+        return Character.isLetterOrDigit(c) || c == ' ' || c == '_' || c == '-' || c == '.'
+                || c == '(' || c == ')' || c == '/' || c == '+' || c == '&' || c == ':'
+                || c == '%' || c == '#' || c == '（' || c == '）' || c == '、' || c == '，'
+                || c == '·' || c == '：' || (c >= 0x4E00 && c <= 0x9FFF);
+    }
+
+    private static String sanitizeQoderWindowTitle(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        boolean prevSpace = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            char next = isSafeQoderWindowChar(c) ? c : ' ';
+            if (next == ' ') {
+                if (!prevSpace && sb.length() > 0) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(next);
+                prevSpace = false;
+            }
+        }
+        String out = sb.toString().trim();
+        if (out.length() > 48) {
+            out = out.substring(0, 48).trim();
+        }
+        return out.toLowerCase(java.util.Locale.ROOT).contains("secret") ? "" : out;
+    }
+
+    private static String qoderPackageTitle(JSONObject b) {
+        Object labelsRaw = b.has("displayLabels") ? b.opt("displayLabels") : b.opt("display_labels");
+        if (!(labelsRaw instanceof JSONArray)) return "";
+        JSONArray labels = (JSONArray) labelsRaw;
+        JSONObject titleLabel = null;
+        for (int i = 0; i < labels.length(); i++) {
+            JSONObject item = labels.optJSONObject(i);
+            if (item != null && "title".equalsIgnoreCase(item.optString("dimension", "").trim())) {
+                titleLabel = item;
+                break;
+            }
+        }
+        if (titleLabel == null) return "";
+        Object i18nRaw = titleLabel.has("valueI18n") ? titleLabel.opt("valueI18n") : titleLabel.opt("value_i18n");
+        if (!(i18nRaw instanceof JSONObject)) return "";
+        JSONObject i18n = (JSONObject) i18nRaw;
+        String enUs = "", enAny = "", firstAny = "";
+        for (java.util.Iterator<String> it = i18n.keys(); it.hasNext(); ) {
+            String k = it.next();
+            Object v = i18n.opt(k);
+            if (!(v instanceof String)) continue;
+            String val = sanitizeQoderWindowTitle((String) v);
+            if (val.isEmpty()) continue;
+            String norm = k.trim().replace('_', '-').toLowerCase(java.util.Locale.ROOT);
+            if (firstAny.isEmpty()) firstAny = val;
+            if ("en-us".equals(norm) && enUs.isEmpty()) enUs = val;
+            else if (("en".equals(norm) || norm.startsWith("en-")) && enAny.isEmpty()) enAny = val;
+        }
+        if (!enUs.isEmpty()) return enUs;
+        if (!enAny.isEmpty()) return enAny;
+        return firstAny;
     }
 
     private static Double miniPercent(Object value) {

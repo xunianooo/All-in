@@ -959,7 +959,7 @@ public class QoderAuth {
         }
     }
 
-    private static final int MAX_SSE_EVENT_CHARS = 1024 * 1024;
+    private static final int MAX_SSE_EVENT_CHARS = 4 * 1024 * 1024;
     private static String readSseLine(BufferedReader reader, RequestContext context) throws java.io.IOException {
         StringBuilder line = new StringBuilder();
         int ch;

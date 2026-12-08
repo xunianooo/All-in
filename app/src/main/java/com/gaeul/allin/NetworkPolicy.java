@@ -101,25 +101,71 @@ public final class NetworkPolicy {
                 List<Proxy> proxies = selector.select(uri);
                 if (proxies == null || proxies.isEmpty() || proxies.get(0) == null) throw new IOException("proxy selection failed");
                 Proxy p=proxies.get(0);
-                if (p.type() != Proxy.Type.DIRECT && p.type() != Proxy.Type.HTTP) throw new IOException("unsupported system proxy type");
+                if (p.type() != Proxy.Type.DIRECT && p.type() != Proxy.Type.HTTP && p.type() != Proxy.Type.SOCKS) throw new IOException("unsupported system proxy type");
                 return p;
             } catch (URISyntaxException | IllegalArgumentException e) { throw new IOException("proxy selection failed", e); }
         }
         /** Address-family diagnostics are valid only when this target selects DIRECT. */
         public boolean isDirectFor(String target, int port) throws IOException { return select(validHost(target),port).type() == Proxy.Type.DIRECT; }
+        public interface SocketObserver { void onSocket(Socket socket); }
         public Socket connectTunnel(String target, int targetPort, int connectMs, int readMs) throws IOException {
+            return connectTunnel(target, targetPort, connectMs, readMs, null);
+        }
+        public Socket connectTunnel(String target, int targetPort, int connectMs, int readMs, SocketObserver observer) throws IOException {
             target=validHost(target);
             if (targetPort < 1 || targetPort > 65535 || connectMs <= 0 || readMs <= 0) throw new IllegalArgumentException("invalid connection parameters");
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("connect cancelled");
             long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(connectMs);
             Proxy proxy=select(target,targetPort);
-            Socket s=new Socket(Proxy.NO_PROXY);
-            try {
-                if (proxy.type() == Proxy.Type.DIRECT) s.connect(new InetSocketAddress(BoundedDns.resolve(target,deadline)[0],targetPort),BoundedDns.remainingMillis(deadline));
-                else {
-                    if (!(proxy.address() instanceof InetSocketAddress)) throw new IOException("invalid proxy address");
-                    InetSocketAddress a=(InetSocketAddress)proxy.address();
-                    s.connect(new InetSocketAddress(BoundedDns.resolve(a.getHostString(),deadline)[0],a.getPort()),BoundedDns.remainingMillis(deadline));
+            if (proxy.type() == Proxy.Type.SOCKS) {
+                Socket s = new Socket(proxy);
+                if (observer != null) observer.onSocket(s);
+                try {
+                    int rem = BoundedDns.remainingMillis(deadline);
+                    s.setSoTimeout(rem);
+                    s.connect(InetSocketAddress.createUnresolved(target, targetPort), rem);
+                    s.setSoTimeout(readMs);
+                    return s;
+                } catch (IOException | RuntimeException e) {
+                    try { s.close(); } catch (IOException ignored) {}
+                    throw e;
                 }
+            }
+            String connectHost;
+            int connectPort;
+            if (proxy.type() == Proxy.Type.DIRECT) {
+                connectHost = target;
+                connectPort = targetPort;
+            } else {
+                if (!(proxy.address() instanceof InetSocketAddress)) throw new IOException("invalid proxy address");
+                InetSocketAddress a = (InetSocketAddress) proxy.address();
+                connectHost = a.getHostString();
+                connectPort = a.getPort();
+            }
+            InetAddress[] addrs = BoundedDns.resolve(connectHost, deadline);
+            int maxTries = Math.min(addrs.length, 4);
+            Socket s = null;
+            IOException lastConnectErr = null;
+            for (int i = 0; i < maxTries; i++) {
+                if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("connect cancelled");
+                int remaining = BoundedDns.remainingMillis(deadline);
+                int slice = (i + 1 < maxTries) ? Math.max(1000, remaining / (maxTries - i)) : remaining;
+                Socket attempt = new Socket(Proxy.NO_PROXY);
+                if (observer != null) observer.onSocket(attempt);
+                try {
+                    attempt.connect(new InetSocketAddress(addrs[i], connectPort), Math.min(remaining, slice));
+                    s = attempt;
+                    break;
+                } catch (IOException io) {
+                    lastConnectErr = io;
+                    try { attempt.close(); } catch (IOException ignored) {}
+                } catch (RuntimeException rt) {
+                    try { attempt.close(); } catch (IOException ignored) {}
+                    throw rt;
+                }
+            }
+            if (s == null) throw lastConnectErr != null ? lastConnectErr : new IOException("Unable to connect to " + connectHost);
+            try {
                 s.setSoTimeout(readMs);
                 if (proxy.type() == Proxy.Type.HTTP) {
                     String authority=(target.indexOf(':')>=0 ? "["+target+"]" : target)+":"+targetPort;
@@ -127,13 +173,15 @@ public final class NetworkPolicy {
                     out.write(("CONNECT "+authority+" HTTP/1.1\r\nHost: "+authority+"\r\n\r\n").getBytes(StandardCharsets.US_ASCII)); out.flush();
                     InputStream in=s.getInputStream();
                     byte[] header=new byte[32768]; int n=0, b;
-                    // A proxy cannot extend this budget indefinitely by sending one byte at a time.
-                    long proxyDeadline=System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(readMs);
+                    // Bound proxy CONNECT by both the connectMs deadline and readMs so neither can hang past the tighter budget.
+                    long proxyDeadline = Math.min(deadline, System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(readMs));
+                    long maxStepMs = Math.min((long) connectMs, (long) readMs);
                     while (n<header.length) {
+                        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("proxy CONNECT cancelled");
                         long remaining=proxyDeadline-System.nanoTime();
                         if (remaining <= 0) throw new SocketTimeoutException("proxy header deadline exceeded");
                         long millis=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remaining);
-                        s.setSoTimeout((int)Math.max(1, Math.min((long)readMs, millis + 1)));
+                        s.setSoTimeout((int)Math.max(1, Math.min(maxStepMs, millis + 1)));
                         b=in.read();
                         if (b == -1) break;
                         header[n++]=(byte)b;

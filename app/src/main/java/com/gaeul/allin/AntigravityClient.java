@@ -153,11 +153,43 @@ public class AntigravityClient {
                 contents = arr;
             }
         }
+        // 对用户轮次应用 2 条 Codex GPT-5 语义改写，并过滤多 part 中的纯空 text 块（防 Claude 报 Field required）
+        for (int i = 0; i < contents.length(); i++) {
+            JSONObject turn = contents.optJSONObject(i);
+            if (turn == null) continue;
+            JSONArray turnParts = turn.optJSONArray("parts");
+            if (turnParts == null) continue;
+            boolean isModelTurn = "model".equals(turn.optString("role", ""));
+            if (cloakEnabled && !isModelTurn) {
+                for (int j = 0; j < turnParts.length(); j++) {
+                    JSONObject p = turnParts.optJSONObject(j);
+                    if (p == null || p.optBoolean("thought", false)) continue;
+                    Object rawText = p.opt("text");
+                    if (rawText instanceof String) {
+                        String textVal = (String) rawText;
+                        if (!textVal.isEmpty()) p.put("text", AntigravityAuth.cloakUser(textVal));
+                    }
+                }
+            }
+            if (turnParts.length() > 1) {
+                JSONArray cleaned = new JSONArray();
+                for (int j = 0; j < turnParts.length(); j++) {
+                    JSONObject p = turnParts.optJSONObject(j);
+                    if (p != null && p.length() == 1 && p.has("text") && "".equals(p.optString("text", ""))) {
+                        continue;
+                    }
+                    cleaned.put(turnParts.opt(j));
+                }
+                if (cleaned.length() > 0 && cleaned.length() != turnParts.length()) {
+                    turn.put("parts", cleaned);
+                }
+            }
+        }
         req.put("contents", contents);
 
         String sysText = system.toString();
-        if (cloakEnabled && !sysText.isEmpty()) sysText = AntigravityAuth.cloak(sysText);
-        if (!sysText.isEmpty()) {
+        if (cloakEnabled && !sysText.isEmpty()) sysText = AntigravityAuth.outgoingSystem(sysText);
+        if (!sysText.trim().isEmpty()) {
             JSONObject si = new JSONObject();
             si.put("role", "user");
             JSONArray parts = new JSONArray();

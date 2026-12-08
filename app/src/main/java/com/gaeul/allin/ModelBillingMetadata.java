@@ -37,6 +37,7 @@ public final class ModelBillingMetadata {
         if(raw==null || provider==null) return out;
         String p=provider.toLowerCase(Locale.ROOT); Double rate=null, original=null;
         String source=null; JSONObject schedule=null;
+        boolean suppressFree=false;
         switch(p) {
         case "qoder": {
             Object price=first(raw,"price_factor","priceFactor");
@@ -81,7 +82,35 @@ public final class ModelBillingMetadata {
             }
             break;
         }
-        case "workbuddy": case "workbuddy-ai": rate=match(raw.opt("credits"),WORK);source="credits";break;
+        case "workbuddy": case "workbuddy-ai": {
+            JSONObject wbPromo=raw.opt("workbuddyPromotion") instanceof JSONObject?raw.optJSONObject("workbuddyPromotion"):null;
+            if(wbPromo!=null) {
+                String mode=wbPromo.optString("mode","");
+                if("daily".equals(mode)) {
+                    suppressFree=true;
+                    boolean nightZero=wbPromo.optBoolean("nightZero",false);
+                    Double base=number(wbPromo.opt("base"),true);
+                    if(base==null) base=match(raw.opt("credits"),WORK);
+                    if(base!=null && !(base==0d && nightZero)) { rate=base; source="credits"; }
+                    else { rate=null; }
+                } else if("discount".equals(mode)) {
+                    Double promoRate=number(wbPromo.opt("rate"),true);
+                    Double base=number(wbPromo.opt("base"),true);
+                    if(base==null) base=match(raw.opt("credits"),WORK);
+                    if(promoRate!=null) {
+                        rate=promoRate; source="modelPromotions.discount";
+                        if(base!=null && base>promoRate) original=base;
+                    } else {
+                        rate=match(raw.opt("credits"),WORK); source="credits";
+                    }
+                } else {
+                    rate=match(raw.opt("credits"),WORK); source="credits";
+                }
+            } else {
+                rate=match(raw.opt("credits"),WORK); source="credits";
+            }
+            break;
+        }
         case "raccoon": {
             Double base=number(raw.opt("billing_multiplier"),true), eff=number(raw.opt("billing_effective_multiplier"),true);
             rate=eff!=null?eff:base;source=eff!=null?"billing_effective_multiplier":"billing_multiplier";
@@ -110,7 +139,7 @@ public final class ModelBillingMetadata {
         if (!(observed instanceof Number) || !Double.isFinite(((Number)observed).doubleValue()) || ((Number)observed).doubleValue()<=0) observed=raw.opt("catalogObservedAt");
         if (!(observed instanceof Number) || !Double.isFinite(((Number)observed).doubleValue()) || ((Number)observed).doubleValue()<=0) observed=null;
         // Normalized fields are owned by this adapter, not inherited from an unrelated source.
-        out.remove("billing"); out.remove("billingSchedule"); out.remove("multiplier"); out.remove("free");
+        out.remove("billing"); out.remove("billingSchedule"); out.remove("multiplier"); out.remove("free"); out.remove("rateWas");
         if(schedule!=null)out.put("billingSchedule",new JSONObject().put("source","display_contact_config.activity_discount").put("activity",schedule));
         if(rate!=null && Double.isFinite(rate)) {
             JSONObject billing=new JSONObject().put("kind","multiplier").put("value",rate).put("source",source).put("scope","model");
@@ -118,7 +147,10 @@ public final class ModelBillingMetadata {
             if(original!=null)billing.put("original",original);
             if(schedule!=null)billing.put("rateRole","base");
             out.put("billing",billing);
-            if(schedule==null) out.put("multiplier",rate).put("free",rate==0);
+            if(schedule==null) out.put("multiplier",rate).put("free",!suppressFree && rate==0);
+            if(original!=null && ("workbuddy".equals(p) || "workbuddy-ai".equals(p))) out.put("rateWas",original);
+        } else if(suppressFree) {
+            out.put("free",false);
         } else if("qoder".equals(p) && !raw.has("price_factor") && !raw.has("priceFactor") && Boolean.TRUE.equals(first(raw,"is_free","isFree"))) {
             out.put("free",true);
         }

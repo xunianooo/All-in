@@ -31,8 +31,8 @@ public final class IngressGatewayHttpTest {
    status(call(g,"Content-Length: 8\r\n",b("{}"),true),400);
    status(call(g,"Content-Length: 8\r\n",b("{}"),false),408);
    status(call(g,"Content-Length: 65537\r\n",b(""),false),413);
-   status(call(g,"Transfer-Encoding: chunked\r\n",b(""),false),501);
-   status(call(g,"Content-Encoding: gzip\r\nContent-Length: 0\r\n",b(""),false),415);
+   status(call(g,"Transfer-Encoding: chunked\r\n",b(""),false),408);
+   status(call(g,"Content-Encoding: br\r\nContent-Length: 0\r\n",b(""),false),415);
    status(call(g,"Content-Length: 9223372036854775808\r\n",b(""),false),400);
    String dup=call(g,"Content-Length: 0\r\nContent-Length: 0\r\n",b(""),false);status(dup,400);check(dup.indexOf("HTTP/1.1")==dup.lastIndexOf("HTTP/1.1"),"single raw response "+dup);
    status(call(g,"Transfer-Encoding: gzip\r\n",b(""),false),400);
@@ -42,7 +42,7 @@ public final class IngressGatewayHttpTest {
    String json="{\"model\":\"missing\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}";
    String x=call(g,"Content-Length: "+b(json).length+"\r\n",b(json),false);check(x.startsWith("HTTP/1.1 4") && !x.contains("请求体不是合法 JSON"),"prepared body processed "+x);
   }
-  try(Gateway g=new Gateway(false,Integer.MAX_VALUE,"openai",1)) {status(call(g,"Content-Length: 67108865\r\n",b(""),false),413);}
+  try(Gateway g=new Gateway(false,Integer.MAX_VALUE,"openai",1)) {status(call(g,"Content-Length: "+(IngressBody.MAX_LIMIT+1L)+"\r\n",b(""),false),413);}
   try(ServerSocket upstream=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1")); Gateway g=new Gateway(false,65536,"anthropic",upstream.getLocalPort())) {
    upstream.setSoTimeout(700);
    String json="{\"model\":\"mock/m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,%%%%\"}}]}]}";

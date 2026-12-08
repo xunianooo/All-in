@@ -39,7 +39,7 @@ public final class ConfigConsistencyOfflineTest {
             server=RoutingSetupOfflineTest.server(config);field(server,"configFile",file);AtomicConfigFile.write(file,config.toString(2));
         }
         JSONObject disk()throws Exception{return new JSONObject(new String(Files.readAllBytes(file.toPath()),StandardCharsets.UTF_8));}
-        public void close()throws Exception{GatewayServer.setConfigWriteHookForTests(null);server.setTokenRefreshForTests(null);server.stop();try(java.util.stream.Stream<Path> paths=Files.walk(dir)){for(Path p:paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new))Files.deleteIfExists(p);}NetworkPolicy.configure(null);}
+        public void close()throws Exception{GatewayServer.setConfigWriteHookForTests(null);GatewayServer.setConfigDirectorySyncHookForTests(null);server.setTokenRefreshForTests(null);server.stop();try(java.util.stream.Stream<Path> paths=Files.walk(dir)){for(Path p:paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new))Files.deleteIfExists(p);}NetworkPolicy.configure(null);}
     }
     static final class Reply {final int status;final JSONObject json;Reply(NanoHTTPD.Response r)throws Exception{status=r.getStatus().getRequestStatus();try(InputStream in=r.getData()){json=new JSONObject(new String(in.readAllBytes(),StandardCharsets.UTF_8));}}}
     static Reply call(Fixture f,String path,String method,JSONObject body)throws Exception{return new Reply(f.server.serve(RoutingSetupOfflineTest.request("127.0.0.1",path,method,body==null?"":body.toString(),null)));}
@@ -152,6 +152,67 @@ public final class ConfigConsistencyOfflineTest {
             view.remove("revision");view.put("expectedRevision",revision);check(call(f,"/api/config","POST",view).status==200,"explicit expectedRevision supported");check(!f.disk().has("revision")&&!f.disk().has("expectedRevision"),"API revision metadata never persisted");
         }
     }
+    static void unconfirmedConfigurationPersistsInMemory() throws Exception {
+        try (Fixture f = new Fixture()) {
+            AtomicInteger writes = new AtomicInteger();
+            AtomicInteger syncs = new AtomicInteger();
+            JSONObject view = call(f, "/api/config", "GET", null).json;
+            view.put("privacy", new JSONObject().put("enabled", true));
+            GatewayServer.setConfigWriteHookForTests(writes::incrementAndGet);
+            GatewayServer.setConfigDirectorySyncHookForTests(directory -> {
+                syncs.incrementAndGet();
+                check(directory.equals(f.dir.toFile()), "sync targets the config parent");
+                throw new IOException("synthetic directory sync failure");
+            });
+
+            Reply accepted = call(f, "/api/config", "POST", view);
+            check(accepted.status == 200 && accepted.json.getBoolean("persistenceUnconfirmed"),
+                    "a visible replacement is acknowledged with uncertain durability");
+            check(writes.get() == 1 && syncs.get() == 1, "no second replacement after directory sync failure");
+            check(root(f.server).getJSONObject("privacy").getBoolean("enabled")
+                    && f.disk().getJSONObject("privacy").getBoolean("enabled"), "memory matches the newly visible file");
+            Reply status = call(f, "/api/status", "GET", null);
+            check(status.status == 200 && status.json.getBoolean("persistenceUnconfirmed")
+                    && !status.json.getString("persistenceWarning").isEmpty(), "management status reports durability");
+            GatewayServer.setConfigDirectorySyncHookForTests(null);
+            JSONObject next = call(f, "/api/config", "GET", null).json;
+            check(call(f, "/api/config", "POST", next).status == 200, "later normal commit succeeds");
+            status = call(f, "/api/status", "GET", null);
+            check(!status.json.getBoolean("persistenceUnconfirmed") && !status.json.has("persistenceWarning"),
+                    "confirmed replacement clears the warning");
+        }
+    }
+
+    static void unconfirmedRotationKeepsNewCredential() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String provider = "workbuddy";
+            JSONObject old = copy(account(root(f.server), provider, "a"));
+            AtomicInteger sends = new AtomicInteger();
+            AtomicInteger syncs = new AtomicInteger();
+            f.server.setTokenRefreshForTests((account, force) -> {
+                sends.incrementAndGet();
+                return candidate(account).put("refresh", "synthetic-rotation-accepted");
+            });
+            GatewayServer.setConfigDirectorySyncHookForTests(directory -> {
+                syncs.incrementAndGet();
+                throw new IOException("synthetic directory sync failure");
+            });
+            JSONObject visible = renew(f, provider, "a");
+            check("synthetic-rotation-accepted".equals(visible.getString("refresh"))
+                    && visible.similar(account(root(f.server), provider, "a"))
+                    && visible.similar(account(f.disk(), provider, "a")), "renewal returned/published the new credential");
+            JSONObject observed = (JSONObject) invoke(ENSURE, f.server, provider, old, null);
+            check(storedNewRefresh(observed), "stale request observes the new generation");
+            check(syncs.get() == 1 && sends.get() == 1, "no second replacement or replay");
+            check(call(f, "/api/status", "GET", null).json.getBoolean("persistenceUnconfirmed"),
+                    "credential replacement is also reported in the management status");
+        }
+    }
+
+    private static boolean storedNewRefresh(JSONObject value) {
+        return value != null && "synthetic-rotation-accepted".equals(value.optString("refresh"));
+    }
+
     interface Test {void run()throws Exception;}
     static int run(String name,Test action){try{action.run();System.out.println("PASS "+name);return 0;}catch(Throwable t){System.err.println("FAIL "+name+": "+t);return 1;}}
     public static void main(String[] args)throws Exception {
@@ -159,6 +220,10 @@ public final class ConfigConsistencyOfflineTest {
         if("all".equals(group)||"transactions".equals(group))for(String s:new String[]{"privacy","middleware","exposed","groups"}){failed+=run("crossed "+s,()->crossedCommit(s));failed+=run("failure "+s,()->failedSettings(s));}
         if("all".equals(group)||"refresh".equals(group)){for(String p:new String[]{"github-copilot","antigravity","workbuddy","workbuddy-ai"})for(String c:new String[]{"settings","checkin","other-account"})failed+=run(p+" "+c,()->duringRefresh(p,c));failed+=run("independent refreshes",ConfigConsistencyOfflineTest::independentRefreshes);}
         if("all".equals(group)||"revision".equals(group))for(String c:new String[]{"add","provider","disable","delete","rotate"})failed+=run("revision "+c,()->staleFullConfig(c));
+        if ("all".equals(group) || "durability".equals(group)) {
+            failed += run("unconfirmed config persistence", ConfigConsistencyOfflineTest::unconfirmedConfigurationPersistsInMemory);
+            failed += run("unconfirmed credential rotation", ConfigConsistencyOfflineTest::unconfirmedRotationKeepsNewCredential);
+        }
         if("all".equals(group)) {
             failed+=run("parallel settings",ConfigConsistencyOfflineTest::parallelSettings);
             failed+=run("revision protocol",ConfigConsistencyOfflineTest::revisionProtocol);

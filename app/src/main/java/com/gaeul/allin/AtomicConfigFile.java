@@ -8,21 +8,30 @@ import java.io.IOException;
 final class AtomicConfigFile {
     private AtomicConfigFile() {}
 
-    static void write(File target, String json) throws IOException { write(target,json,false); }
+    static void write(File target, String json) throws IOException { write(target,json,false,false); }
 
     /** Returns true only when a Win32 write-through rename already made metadata durable. */
     static boolean writeFence(File target,String text) throws IOException {
+        return writeFence(target, text, false);
+    }
+
+    static boolean writePrivateFence(File target, String text) throws IOException {
+        return writeFence(target, text, true);
+    }
+
+    private static boolean writeFence(File target, String text, boolean privateMode) throws IOException {
         boolean windows=File.separatorChar=='\\' && !isAndroidRuntime(System.getProperty("java.vm.name", ""));
-        write(target,text,windows);
+        write(target,text,windows,privateMode);
         return windows;
     }
 
-    private static void write(File target, String json, boolean writeThrough) throws IOException {
+    private static void write(File target, String json, boolean writeThrough, boolean privateMode) throws IOException {
         File absolute = target.getAbsoluteFile();
         File parent = absolute.getParentFile();
         if (parent == null || !parent.isDirectory()) throw new IOException("Configuration directory missing");
         File temporary = File.createTempFile("config-", ".tmp", parent);
         try {
+            if (privateMode) PrivacyKeyStore.privateFile(temporary);
             try (FileOutputStream output = new FileOutputStream(temporary)) {
                 output.write(json.getBytes("UTF-8"));
                 output.flush();

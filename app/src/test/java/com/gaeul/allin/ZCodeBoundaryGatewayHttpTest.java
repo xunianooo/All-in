@@ -72,7 +72,7 @@ public final class ZCodeBoundaryGatewayHttpTest {
             })) {
                 JSONObject config = ZCodeGiftUsageHttpTest.config(u.server.getLocalPort());
                 config.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0)
-                        .put("id", "zcode-test-session").put("token", "fixture-key");
+                        .put("id", "zcode-test-session").put("token", "fixture-key").put("plan", "fixture-plan");
                 ZCodeGiftBusyGatewayHttpTest.Transport gift = new ZCodeGiftBusyGatewayHttpTest.Transport();
                 gift.allowed = false;
                 ZCodeGiftUsageHttpTest.Gateway gateway = new ZCodeGiftUsageHttpTest.Gateway(config, gift);
@@ -182,7 +182,7 @@ public final class ZCodeBoundaryGatewayHttpTest {
             JSONObject cfg = ZCodeGiftUsageHttpTest.config(upstream.server.getLocalPort());
             cfg.getJSONObject("server").put("authKey", "fixture-auth");
             cfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0)
-                    .put("id", "fixture-personal").put("token", "fixture-key").put("site", "bigmodel");
+                    .put("id", "fixture-personal").put("token", "fixture-key").put("site", "bigmodel").put("plan", "fixture-plan");
             try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(cfg, upstream, false)) {
                 ZCodeGiftBusyGatewayHttpTest.Transport gift = new ZCodeGiftBusyGatewayHttpTest.Transport();
                 gift.allowed = false;
@@ -522,7 +522,443 @@ public final class ZCodeBoundaryGatewayHttpTest {
         System.out.println("ZCode Gift streaming Responses ledger projection diagnostics PASS (all 6 scenarios)");
     }
 
+    static void nativePlanIsolationControl() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger sends = new java.util.concurrent.atomic.AtomicInteger();
+        try (VendorPolicyGatewayHttpTest.Upstream up = new VendorPolicyGatewayHttpTest.Upstream((request, n) -> {
+            if (request.path.endsWith("/api/biz/subscription/list")) {
+                reads.incrementAndGet();
+                String key = request.headers.get("Authorization");
+                return new VendorPolicyGatewayHttpTest.Reply(200, "application/json",
+                        "active-key".equals(key) ? "{\"data\":[{\"status\":\"VALID\"}]}" : "{\"data\":[]}");
+            }
+            sends.incrementAndGet();
+            check(request.path.endsWith("/messages"), "native inference endpoint: " + request.path);
+            check("active-key".equals(request.headers.get("x-api-key")), "native plan credential");
+            check("thinking".equals(request.body.getJSONArray("messages").getJSONObject(0)
+                    .getJSONArray("content").getJSONObject(0).optString("type")), "protected block reaches native upstream");
+            return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", ZCodeGiftUsageHttpTest.json("full"));
+        })) {
+            for (boolean active : new boolean[]{true, false}) {
+                JSONObject cfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                cfg.getJSONObject("server").put("authKey", "fixture-auth");
+                JSONObject provider = cfg.getJSONArray("providers").getJSONObject(0).put("protocol", "anthropic");
+                provider.getJSONArray("accounts").getJSONObject(0).put("id", active ? "active" : "free")
+                        .put("token", active ? "active-key" : "free-key").put("plan", "fixture-plan");
+                ZCodeGiftBusyGatewayHttpTest.Transport gift = new ZCodeGiftBusyGatewayHttpTest.Transport();
+                gift.allowed = false;
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(cfg, up, false)) {
+                    gateway.gateway.setGiftTransportForTest(gift);
+                    JSONObject body = VendorPolicyGatewayHttpTest.body(ZCodeGiftUsageHttpTest.MODEL, false);
+                    body.put("messages", new JSONArray().put(new JSONObject().put("role", "assistant").put("content", new JSONArray().put(
+                            new JSONObject().put("type", "thinking").put("thinking", "fixture").put("signature", "fixture-signature"))))
+                            .put(new JSONObject().put("role", "user").put("content", "hello")));
+                    check(NativeAnthropicPolicy.requiresNative(body), "protected fixture requires native");
+                    int priorReads = reads.get(), priorSends = sends.get();
+                    VendorPolicyGatewayHttpTest.Result result = VendorPolicyGatewayHttpTest.post(gateway, "/v1/messages", body);
+                    check(reads.get() == priorReads + 1, "entitlement read reached for " + active + ": " + result.body);
+                    if (active) {
+                        check(result.status == 200 && result.body.contains("hello"), "native positive control: " + result.status + " " + result.body);
+                        check(sends.get() == priorSends + 1, "native positive control sends once");
+                    } else {
+                        check(result.status == 402 && result.body.contains("无有效 Coding Plan"), "native isolation reason: " + result.status + " " + result.body);
+                        check(sends.get() == priorSends, "native no-plan sends zero inference requests");
+                    }
+                    check(gift.opens.get() == 0, "protected native request does not use Gift conversion");
+                }
+            }
+        }
+        System.out.println("ZCode native plan isolation positive/negative controls PASS");
+    }
+
+    static void groupGiftControl() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger paid = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger openaiCalls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger anthropicCalls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean failOpenai = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicBoolean failGiftUpstream = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicBoolean failPaidA = new java.util.concurrent.atomic.AtomicBoolean(false);
+        List<String> paidCreds = java.util.Collections.synchronizedList(new ArrayList<String>());
+        List<String> anthropicCreds = java.util.Collections.synchronizedList(new ArrayList<String>());
+
+        try (VendorPolicyGatewayHttpTest.Upstream up = new VendorPolicyGatewayHttpTest.Upstream((request, n) -> {
+            if (request.path.endsWith("/api/biz/subscription/list")) {
+                String auth = request.headers.get("Authorization");
+                if ("paid-a".equals(auth) || "paid-b".equals(auth) || "active-key".equals(auth)) {
+                    return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", "{\"data\":[{\"status\":\"VALID\"}]}");
+                }
+                return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", "{\"data\":[]}");
+            }
+            if (request.path.startsWith("/openai/")) {
+                openaiCalls.incrementAndGet();
+                if (failOpenai.get()) return new VendorPolicyGatewayHttpTest.Reply(429, "application/json", "{\"error\":\"busy\"}");
+                return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", VendorPolicyGatewayHttpTest.CHAT);
+            }
+            if (request.path.startsWith("/claude/")) {
+                anthropicCalls.incrementAndGet();
+                anthropicCreds.add(request.headers.get("x-api-key"));
+                return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", ZCodeGiftUsageHttpTest.json("full"));
+            }
+            if (request.path.contains("/messages")) {
+                if (request.headers.containsKey("x-api-key") && "active-key".equals(request.headers.get("x-api-key"))) {
+                    paid.incrementAndGet();
+                    paidCreds.add("x-api-key:" + request.headers.get("x-api-key"));
+                    return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", ZCodeGiftUsageHttpTest.json("full"));
+                }
+                if (failGiftUpstream.get()) return new VendorPolicyGatewayHttpTest.Reply(429, "application/json", "{\"code\":3008}");
+                return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", ZCodeGiftUsageHttpTest.json("full"));
+            }
+            int paidOrdinal = paid.incrementAndGet();
+            String auth = request.headers.get("Authorization");
+            paidCreds.add(auth);
+            if (failPaidA.get() && paidOrdinal == 1) {
+                return new VendorPolicyGatewayHttpTest.Reply(429, "application/json", "{\"error\":\"rate_limited\"}");
+            }
+            return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", VendorPolicyGatewayHttpTest.CHAT);
+        })) {
+            ZCodeGift.setFixtureBase("http://127.0.0.1:" + up.server.getLocalPort());
+            ZCodeGift.resetBusyForTests(); ZCodeGift.resetCooldownForTests();
+            try {
+                // 1) Order control: ["openai/gpt-4o", "zcode/<model>"] — OpenAI first, Gift only on failover; never whole-group Gift-first.
+                JSONObject cfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                cfg.getJSONObject("server").put("authKey", "fixture-auth");
+                cfg.put("failover", new JSONObject().put("enabled", true).put("maxTargets", 4).put("maxAttempts", 6));
+                cfg.put("routing", new JSONObject().put("groupsEnabled", true));
+                cfg.getJSONArray("providers").put(new JSONObject().put("id", "openai").put("protocol", "openai")
+                        .put("enabled", true).put("baseUrl", "http://127.0.0.1:" + up.server.getLocalPort() + "/openai")
+                        .put("keys", new JSONArray().put("sk-openai-1")).put("models", new JSONArray().put("gpt-4o")));
+                cfg.getJSONArray("providers").put(new JSONObject().put("id", "openai-backup").put("protocol", "openai")
+                        .put("enabled", true).put("baseUrl", "http://127.0.0.1:" + up.server.getLocalPort() + "/openai")
+                        .put("keys", new JSONArray().put("sk-openai-backup")).put("models", new JSONArray().put("gpt-4o")));
+                cfg.getJSONArray("providers").put(new JSONObject().put("id", "anthropic").put("protocol", "anthropic")
+                        .put("enabled", true).put("baseUrl", "http://127.0.0.1:" + up.server.getLocalPort() + "/claude")
+                        .put("keys", new JSONArray().put("claude-key")).put("models", new JSONArray().put("claude-sonnet-4")));
+                cfg.put("groups", new JSONArray()
+                        .put(new JSONObject().put("id", "openai-first").put("enabled", true).put("strategy", "order")
+                                .put("targets", new JSONArray().put("openai/gpt-4o").put(ZCodeGiftUsageHttpTest.MODEL)))
+                        .put(new JSONObject().put("id", "zcode-first").put("enabled", true).put("strategy", "order")
+                                .put("targets", new JSONArray().put(ZCodeGiftUsageHttpTest.MODEL).put("openai-backup/gpt-4o")))
+                        .put(new JSONObject().put("id", "sole-zcode").put("enabled", true).put("strategy", "order")
+                                .put("targets", new JSONArray().put(ZCodeGiftUsageHttpTest.MODEL)))
+                        .put(new JSONObject().put("id", "native-failover").put("enabled", true).put("strategy", "order")
+                                .put("targets", new JSONArray().put(ZCodeGiftUsageHttpTest.MODEL).put("anthropic/claude-sonnet-4"))));
+                // Pure gift-only ZCode account (enabled jwt, no plan, no static token).
+                JSONObject zcAcc = cfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0);
+                zcAcc.put("id", "free-jwt-only").remove("token");
+                zcAcc.remove("plan");
+                cfg.getJSONArray("providers").getJSONObject(0).put("keys", new JSONArray());
+
+                ZCodeGiftBusyGatewayHttpTest.Transport gift = new ZCodeGiftBusyGatewayHttpTest.Transport();
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(cfg, up, false)) {
+                    gateway.gateway.setGiftTransportForTest(gift);
+
+                    // 1a) OpenAI succeeds -> Gift NOT called (respects group order)
+                    failOpenai.set(false);
+                    VendorPolicyGatewayHttpTest.Result r1 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body("group/openai-first", false));
+                    check(r1.status == 200 && openaiCalls.get() == 1 && gift.opens.get() == 0 && paid.get() == 0,
+                            "group order violated: status=" + r1.status + " openai=" + openaiCalls + " gift=" + gift.opens + " paid=" + paid);
+
+                    // 1b) OpenAI fails 429 -> fails over to Gift
+                    failOpenai.set(true);
+                    VendorPolicyGatewayHttpTest.Result r2 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body("group/openai-first", false));
+                    check(r2.status == 200 && openaiCalls.get() == 2 && gift.opens.get() == 1 && paid.get() == 0,
+                            "group failover to Gift failed: status=" + r2.status + " openai=" + openaiCalls + " gift=" + gift.opens + " paid=" + paid);
+
+                    // 2) Sole gift-only target (even with jwt-only account & no token): succeeds via Gift; 402 if Gift excludes model
+                    VendorPolicyGatewayHttpTest.Result r3 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body("group/sole-zcode", false));
+                    check(r3.status == 200 && gift.opens.get() == 2 && paid.get() == 0,
+                            "sole gift-only group target failed: status=" + r3.status + " gift=" + gift.opens + " paid=" + paid);
+                    check("group/sole-zcode".equals(new JSONObject(r3.body).optString("model")),
+                            "group Gift response must echo requested group model: " + r3.body);
+
+                    // 2b) /api/test-model on group/sole-zcode must report billing="gift"
+                    gateway.gateway.setGiftTransportForTest(new GatewayServer.GiftTransport() {
+                        public JSONObject summary(String jwt, String device) { return gift.summary(jwt, device); }
+                        public ZCodeGift.Stream open(String jwt, String device, String site, String model, JSONObject body, boolean dressed) {
+                            return ZCodeGift.openStream(jwt, device, site, model, body, "probe-session", 10000, dressed, null, null, null);
+                        }
+                    });
+                    try {
+                        HttpURLConnection probeConn = (HttpURLConnection) new URL("http://127.0.0.1:" + gateway.getListeningPort() + "/api/test-model").openConnection();
+                        probeConn.setConnectTimeout(5000); probeConn.setReadTimeout(15000);
+                        probeConn.setRequestMethod("POST"); probeConn.setDoOutput(true);
+                        probeConn.setRequestProperty("Content-Type", "application/json");
+                        probeConn.setRequestProperty("x-all-in-management", GatewayManagementCredential.get());
+                        try (OutputStream o = probeConn.getOutputStream()) {
+                            o.write(new JSONObject().put("model", "group/sole-zcode").toString().getBytes(StandardCharsets.UTF_8));
+                        }
+                        int probeStatus = probeConn.getResponseCode();
+                        String probeBody = ZCodeGiftUsageHttpTest.read(probeStatus >= 400 ? probeConn.getErrorStream() : probeConn.getInputStream());
+                        probeConn.disconnect();
+                        JSONObject probeGiftJson = new JSONObject(probeBody);
+                        check(probeStatus == 200 && probeGiftJson.optBoolean("ok")
+                                        && "gift".equals(probeGiftJson.optString("billing")),
+                                "/api/test-model group Gift must report billing=gift: " + probeBody);
+                    } finally {
+                        gateway.gateway.setGiftTransportForTest(gift);
+                    }
+
+                    gift.allowed = false;
+                    VendorPolicyGatewayHttpTest.Result r4 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body("group/sole-zcode", false));
+                    check(r4.status == 402 && paid.get() == 0,
+                            "sole gift-only excluded model must 402 with 0 paid: status=" + r4.status + " paid=" + paid + " body=" + r4.body);
+
+                    // 3) Gift excluded/unsupported in gift-only group -> fails over to next non-ZCode target
+                    failOpenai.set(false);
+                    VendorPolicyGatewayHttpTest.Result r5 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body("group/zcode-first", false));
+                    check(r5.status == 200 && openaiCalls.get() == 3 && paid.get() == 0,
+                            "gift-only unsupported failover failed: status=" + r5.status + " openai=" + openaiCalls + " paid=" + paid);
+
+                    // 4) Native Anthropic in gift-only group: skips Gift, 0 paid, sole rejects 402, failover reaches anthropic/claude-sonnet-4
+                    gift.allowed = true;
+                    JSONObject nativeSole = VendorPolicyGatewayHttpTest.body("group/sole-zcode", false);
+                    nativeSole.put("messages", new JSONArray()
+                            .put(new JSONObject().put("role", "assistant").put("content", new JSONArray().put(
+                                    new JSONObject().put("type", "thinking").put("thinking", "t").put("signature", "sig"))))
+                            .put(new JSONObject().put("role", "user").put("content", "hi")));
+                    check(NativeAnthropicPolicy.requiresNative(nativeSole), "nativeSole requiresNative");
+                    int giftBeforeNative = gift.opens.get();
+                    VendorPolicyGatewayHttpTest.Result r6 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/messages", nativeSole);
+                    check(r6.status == 402 && gift.opens.get() == giftBeforeNative && paid.get() == 0,
+                            "gift-only native sole must 402 with 0 gift/paid: status=" + r6.status + " body=" + r6.body);
+
+                    JSONObject nativeFo = new JSONObject(nativeSole.toString()).put("model", "group/native-failover");
+                    VendorPolicyGatewayHttpTest.Result r7 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/messages", nativeFo);
+                    check(r7.status == 200 && gift.opens.get() == giftBeforeNative && paid.get() == 0
+                                    && anthropicCalls.get() == 1 && "claude-key".equals(anthropicCreds.get(0)),
+                            "gift-only native failover failed: status=" + r7.status + " claude=" + anthropicCalls + " body=" + r7.body);
+                }
+
+                // 5) Multi-paid-account group: Gift dedup (at most 1 summary/attempt per zcode/<model> target),
+                //    Gift 429 NEVER falls back to ZCode Coding Plan (fails over to OpenAI instead),
+                //    and Gift-not-covered falls back ONLY to explicit plan accounts (paid-a -> paid-b).
+                paid.set(0); paidCreds.clear(); openaiCalls.set(0); failOpenai.set(false);
+                ZCodeGift.resetBusyForTests(); ZCodeGift.resetCooldownForTests();
+                JSONObject multiCfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                multiCfg.getJSONObject("server").put("authKey", "fixture-auth");
+                multiCfg.put("failover", new JSONObject().put("enabled", true).put("maxTargets", 4).put("maxAttempts", 6));
+                multiCfg.put("routing", new JSONObject().put("groupsEnabled", true));
+                JSONArray multiAccs = multiCfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts");
+                multiAccs.getJSONObject(0).put("id", "free-session").put("token", "free-key");
+                multiAccs.put(new JSONObject().put("id", "paid-a-acc").put("enabled", true).put("token", "paid-a").put("plan", "pro"));
+                multiAccs.put(new JSONObject().put("id", "paid-b-acc").put("enabled", true).put("token", "paid-b").put("plan", "pro"));
+                multiCfg.getJSONArray("providers").put(new JSONObject().put("id", "openai").put("protocol", "openai")
+                        .put("enabled", true).put("baseUrl", "http://127.0.0.1:" + up.server.getLocalPort() + "/openai")
+                        .put("keys", new JSONArray().put("sk-openai-2")).put("models", new JSONArray().put("gpt-4o")));
+                multiCfg.put("groups", new JSONArray()
+                        .put(new JSONObject().put("id", "zcode-first").put("enabled", true).put("strategy", "order")
+                                .put("targets", new JSONArray().put(ZCodeGiftUsageHttpTest.MODEL).put("openai/gpt-4o")))
+                        .put(new JSONObject().put("id", "sole-zcode").put("enabled", true).put("strategy", "order")
+                                .put("targets", new JSONArray().put(ZCodeGiftUsageHttpTest.MODEL))));
+
+                final java.util.concurrent.atomic.AtomicInteger summaryCalls = new java.util.concurrent.atomic.AtomicInteger();
+                final java.util.concurrent.atomic.AtomicBoolean allowGift = new java.util.concurrent.atomic.AtomicBoolean(true);
+                final ZCodeGiftBusyGatewayHttpTest.Transport baseGift = new ZCodeGiftBusyGatewayHttpTest.Transport();
+                GatewayServer.GiftTransport countingGift = new GatewayServer.GiftTransport() {
+                    public JSONObject summary(String jwt, String device) {
+                        summaryCalls.incrementAndGet();
+                        baseGift.allowed = allowGift.get();
+                        return baseGift.summary(jwt, device);
+                    }
+                    public ZCodeGift.Stream open(String jwt, String device, String site, String model, JSONObject body, boolean dressed) {
+                        return baseGift.open(jwt, device, site, model, body, dressed);
+                    }
+                    public ZCodeGift.Stream open(String jwt, String device, String site, String model, JSONObject body, boolean dressed, ZCodeGift.Observer observer, String stableAccount) {
+                        return baseGift.open(jwt, device, site, model, body, dressed, observer, stableAccount);
+                    }
+                };
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(multiCfg, up, false)) {
+                    gateway.gateway.setGiftTransportForTest(countingGift);
+
+                    // 5a) Gift 429 -> must NOT fall back into ZCode Coding Plan; must fail over to OpenAI
+                    failGiftUpstream.set(true); allowGift.set(true);
+                    VendorPolicyGatewayHttpTest.Result rRate = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body("group/zcode-first", false));
+                    check(rRate.status == 200 && paid.get() == 0 && openaiCalls.get() == 1 && summaryCalls.get() == 1,
+                            "Gift 429 must skip ZCode Coding Plan and failover to OpenAI: status=" + rRate.status
+                                    + " paid=" + paid + " openai=" + openaiCalls + " summaries=" + summaryCalls);
+
+                    // 5b) Gift excludes model -> Gift summary queried ONCE (dedup across 2 paid accounts), paid-a 429 -> paid-b 200
+                    failGiftUpstream.set(false); allowGift.set(false); failPaidA.set(true);
+                    ZCodeGift.resetBusyForTests(); ZCodeGift.resetCooldownForTests();
+                    int summariesBefore = summaryCalls.get();
+                    VendorPolicyGatewayHttpTest.Result rMultiPaid = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body("group/sole-zcode", false));
+                    check(rMultiPaid.status == 200 && summaryCalls.get() == summariesBefore + 1 && paid.get() == 2,
+                            "Multi-paid dedup failed: status=" + rMultiPaid.status
+                                    + " summariesDelta=" + (summaryCalls.get() - summariesBefore) + " paid=" + paid);
+                    check(paidCreds.contains("Bearer paid-a") && paidCreds.contains("Bearer paid-b")
+                                    && !paidCreds.contains("Bearer free-key"),
+                            "Paid credentials leaked free account: " + paidCreds);
+                }
+
+                // 6) Native Anthropic group positive control with explicit paid Anthropic ZCode account
+                paid.set(0); paidCreds.clear();
+                JSONObject nativePaidCfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                nativePaidCfg.getJSONObject("server").put("authKey", "fixture-auth");
+                nativePaidCfg.put("routing", new JSONObject().put("groupsEnabled", true));
+                nativePaidCfg.getJSONArray("providers").getJSONObject(0).put("protocol", "anthropic");
+                nativePaidCfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0)
+                        .put("id", "active-native").put("token", "active-key").put("plan", "pro");
+                nativePaidCfg.put("groups", new JSONArray().put(new JSONObject().put("id", "native-paid").put("enabled", true)
+                        .put("strategy", "order").put("targets", new JSONArray().put(ZCodeGiftUsageHttpTest.MODEL))));
+                ZCodeGiftBusyGatewayHttpTest.Transport nativeGift = new ZCodeGiftBusyGatewayHttpTest.Transport();
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(nativePaidCfg, up, false)) {
+                    gateway.gateway.setGiftTransportForTest(nativeGift);
+                    JSONObject nativePaidBody = VendorPolicyGatewayHttpTest.body("group/native-paid", false);
+                    nativePaidBody.put("messages", new JSONArray()
+                            .put(new JSONObject().put("role", "assistant").put("content", new JSONArray().put(
+                                    new JSONObject().put("type", "thinking").put("thinking", "t").put("signature", "sig"))))
+                            .put(new JSONObject().put("role", "user").put("content", "hi")));
+                    VendorPolicyGatewayHttpTest.Result rNativePaid = VendorPolicyGatewayHttpTest.post(gateway, "/v1/messages", nativePaidBody);
+                    check(rNativePaid.status == 200 && nativeGift.opens.get() == 0 && paid.get() == 1
+                                    && paidCreds.contains("x-api-key:active-key"),
+                            "Native paid group positive control failed: status=" + rNativePaid.status
+                                    + " gift=" + nativeGift.opens + " paid=" + paid + " creds=" + paidCreds);
+                }
+
+                // 7) Gift summary 401 preserves HTTP 401 (not 502); soft-disabled (off: true) JWT does not lock pool into gift-only
+                JSONObject summary401Cfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                summary401Cfg.getJSONObject("server").put("authKey", "fixture-auth");
+                JSONObject s401Acc = summary401Cfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0);
+                s401Acc.put("id", "free-401").remove("token");
+                s401Acc.remove("plan");
+                summary401Cfg.getJSONArray("providers").getJSONObject(0).put("keys", new JSONArray());
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(summary401Cfg, up, false)) {
+                    gateway.gateway.setGiftTransportForTest(new GatewayServer.GiftTransport() {
+                        public JSONObject summary(String jwt, String device) {
+                            return new JSONObject().put("ok", false).put("status", 401);
+                        }
+                        public ZCodeGift.Stream open(String jwt, String device, String site, String model, JSONObject body, boolean dressed) {
+                            throw new AssertionError("should not open on 401 summary");
+                        }
+                    });
+                    VendorPolicyGatewayHttpTest.Result r401 = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body(ZCodeGiftUsageHttpTest.MODEL, false));
+                    check(r401.status == 401, "gift summary 401 must return HTTP 401: status=" + r401.status + " body=" + r401.body);
+                }
+
+                // 8) off: true JWT account + static manual key: static key works normally (not locked by soft-disabled JWT)
+                failPaidA.set(false); paid.set(0); paidCreds.clear();
+                JSONObject offJwtCfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                offJwtCfg.getJSONObject("server").put("authKey", "fixture-auth");
+                JSONObject offProv = offJwtCfg.getJSONArray("providers").getJSONObject(0);
+                offProv.getJSONArray("accounts").getJSONObject(0).put("id", "off-jwt").put("off", true).remove("plan");
+                offProv.put("keys", new JSONArray().put("manual-static-key"));
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(offJwtCfg, up, false)) {
+                    VendorPolicyGatewayHttpTest.Result rOff = VendorPolicyGatewayHttpTest.post(gateway, "/v1/chat/completions",
+                            VendorPolicyGatewayHttpTest.body(ZCodeGiftUsageHttpTest.MODEL, false));
+                    check(rOff.status == 200 && paid.get() == 1 && paidCreds.contains("Bearer manual-static-key"),
+                            "off:true JWT must not lock manual static key into gift-only: status=" + rOff.status + " creds=" + paidCreds);
+                }
+
+                // 9) ZCode re-login planChecked: refreshes missing plan and clears revoked plan on duplicate account
+                JSONObject reloginCfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                reloginCfg.getJSONObject("server").put("authKey", "fixture-auth");
+                JSONObject reloginProv = reloginCfg.getJSONArray("providers").getJSONObject(0);
+                JSONObject reloginAcc = reloginProv.getJSONArray("accounts").getJSONObject(0);
+                reloginAcc.put("id", "zc-relogin").put("uid", "u-relogin").put("site", "zai")
+                        .put("token", "static-key-1").remove("plan");
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(reloginCfg, up, false)) {
+                    ZCodeAuth.SignIn upgrade = new ZCodeAuth.SignIn();
+                    upgrade.base = "https://api.z.ai/api/coding/paas/v4";
+                    upgrade.key = "static-key-1";
+                    upgrade.jwt = reloginAcc.optString("jwt");
+                    upgrade.device = reloginAcc.optString("device");
+                    upgrade.uid = "u-relogin";
+                    upgrade.plan = "Coding Plan";
+                    upgrade.planChecked = true;
+                    java.lang.reflect.Method addM = GatewayServer.class.getDeclaredMethod("addZCodeAccount", String.class, ZCodeAuth.SignIn.class, String.class);
+                    addM.setAccessible(true);
+                    String id1 = (String) addM.invoke(gateway.gateway, "zai", upgrade, "ZCode User");
+                    JSONObject live1 = MultiAccountGatewayOfflineTest.live(gateway.gateway).getJSONArray("providers")
+                            .getJSONObject(0).getJSONArray("accounts").getJSONObject(0);
+                    check("zc-relogin".equals(id1) && "Coding Plan".equals(live1.optString("plan")),
+                            "re-login must update empty plan to Coding Plan: id=" + id1 + " acc=" + live1);
+                    ZCodeAuth.SignIn downgrade = new ZCodeAuth.SignIn();
+                    downgrade.base = upgrade.base;
+                    downgrade.key = upgrade.key;
+                    downgrade.jwt = upgrade.jwt;
+                    downgrade.device = upgrade.device;
+                    downgrade.uid = "u-relogin";
+                    downgrade.plan = "";
+                    downgrade.planChecked = true;
+                    String id2 = (String) addM.invoke(gateway.gateway, "zai", downgrade, "ZCode User");
+                    JSONObject live2 = MultiAccountGatewayOfflineTest.live(gateway.gateway).getJSONArray("providers")
+                            .getJSONObject(0).getJSONArray("accounts").getJSONObject(0);
+                    check("zc-relogin".equals(id2) && live2.optString("plan", "").isEmpty(),
+                            "re-login with planChecked=true & empty plan must clear stale plan: id=" + id2 + " acc=" + live2);
+                }
+
+                System.out.println("ZCode group Gift order, failover, gift-only, dedup & native controls PASS");
+            } finally { ZCodeGift.setFixtureBase(null); ZCodeGift.resetBusyForTests(); ZCodeGift.resetCooldownForTests(); }
+        }
+    }
+
+    static void paidIsolationLoopback() throws Exception {
+        try (VendorPolicyGatewayHttpTest.Upstream up = new VendorPolicyGatewayHttpTest.Upstream((request, n) -> {
+            if (request.path.endsWith("/api/biz/subscription/list"))
+                return new VendorPolicyGatewayHttpTest.Reply(503, "application/json", "{}");
+            return new VendorPolicyGatewayHttpTest.Reply(200, "application/json", VendorPolicyGatewayHttpTest.CHAT);
+        })) {
+            for (int mode = 0; mode < 3; mode++) {
+                JSONObject cfg = ZCodeGiftUsageHttpTest.config(up.server.getLocalPort());
+                cfg.getJSONObject("server").put("authKey", "fixture-auth");
+                cfg.put("routing", new JSONObject().put("groupsEnabled", true));
+                cfg.put("groups", new JSONArray().put(new JSONObject().put("id", "g1").put("enabled", true)
+                        .put("strategy", "order").put("targets", new JSONArray().put(ZCodeGiftUsageHttpTest.MODEL))));
+                JSONObject provider = cfg.getJSONArray("providers").getJSONObject(0);
+                JSONArray accounts = provider.getJSONArray("accounts");
+                accounts.getJSONObject(0).put("id", "free").put("token", "free-key");
+                if (mode == 1) accounts.put(new JSONObject().put("id", "paid").put("token", "paid-key").put("plan", "fixture-plan"));
+                if (mode == 2) provider.remove("accounts");
+                ZCodeGiftBusyGatewayHttpTest.Transport gift = new ZCodeGiftBusyGatewayHttpTest.Transport();
+                gift.allowed = false;
+                int before = up.requests.size();
+                try (VendorPolicyGatewayHttpTest.Gateway gateway = new VendorPolicyGatewayHttpTest.Gateway(cfg, up, false)) {
+                    gateway.gateway.setGiftTransportForTest(gift);
+                    for (String model : new String[]{ZCodeGiftUsageHttpTest.MODEL, "group/g1"}) {
+                        for (int i = 0; i < 3; i++) {
+                            VendorPolicyGatewayHttpTest.Result result = VendorPolicyGatewayHttpTest.post(gateway,
+                                    "/v1/chat/completions", VendorPolicyGatewayHttpTest.body(model, false));
+                            if (mode == 0) check("group/g1".equals(model) ? result.status >= 400 : result.status == 402,
+                                    "gift-only must reject " + model + ": " + result.status + " " + result.body);
+                            else check(result.status == 200, "paid request " + model + ": " + result.status + " " + result.body);
+                        }
+                    }
+                    if (mode == 0) {
+                        JSONObject nativeBody = VendorPolicyGatewayHttpTest.body(ZCodeGiftUsageHttpTest.MODEL, false);
+                        nativeBody.getJSONArray("messages").getJSONObject(0).put("content", new JSONArray().put(
+                                new JSONObject().put("type", "fixture_protected").put("data", "opaque")));
+                        check(NativeAnthropicPolicy.requiresNative(nativeBody), "fixture must require native forwarding");
+                        VendorPolicyGatewayHttpTest.Result result = VendorPolicyGatewayHttpTest.post(gateway,
+                                "/v1/messages", nativeBody);
+                        check(result.status >= 400, "gift-only native must reject");
+                        check(up.requests.size() == before, "gift-only must send zero paid requests");
+                    } else {
+                        check(up.requests.size() == before + 6, "exact paid request count");
+                        for (int i = before; i < up.requests.size(); i++) {
+                            String expected = mode == 1 ? "Bearer paid-key" : "Bearer fixture-key";
+                            check(expected.equals(up.requests.get(i).headers.get("Authorization")), "paid credential isolation");
+                        }
+                    }
+                }
+            }
+        }
+        System.out.println("ZCode paid isolation loopback PASS");
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 1 && "group-gift-control".equals(args[0])) { groupGiftControl(); return; }
+        groupGiftControl();
+        nativePlanIsolationControl();
+        if (args.length == 1 && "native-control".equals(args[0])) return;
+        paidIsolationLoopback();
         personalProjectAndList();
         checkNoPlanUntilConfirmedActive();
         checkSubscriptionGate();

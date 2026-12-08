@@ -117,7 +117,7 @@ final class MiniMaxLifecycle {
                 throw failure;
             } catch (MiniMaxAuth.RefreshFailure | MiniMaxRefreshJournal.Blocked failure) {
                 provablyNotSent = failure instanceof MiniMaxAuth.RefreshFailure
-                        && ((MiniMaxAuth.RefreshFailure) failure).definitelyNotSent();
+                        && ((MiniMaxAuth.RefreshFailure) failure).fenceReleasable();
                 locallyUnavailable = !Thread.currentThread().isInterrupted() && cancellationCause(failure) == null;
                 throw failure;
             }

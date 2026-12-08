@@ -9,7 +9,7 @@ import com.gaeul.allin.json.*;
 /** Converts a Trae event stream to OpenAI chat completion SSE. */
 public final class TraeStream extends InputStream {
     public interface UsageSink { void accept(JSONObject usage); }
-    private static final int FRAME_LIMIT = 1024 * 1024, TOTAL_LIMIT = 8 * 1024 * 1024;
+    private static final int FRAME_LIMIT = 4 * 1024 * 1024, TOTAL_LIMIT = 16 * 1024 * 1024;
     private final Reader reader;
     private final TraeProtocol.Decoder decoder;
     private final RequestContext request;

@@ -23,6 +23,17 @@ import java.util.concurrent.TimeUnit;
 
 final class LoginLifecycleRuntime {
     static String run(Instrumentation test) throws Exception {
+        cancelLogin(test, false);
+        if (android.os.Build.VERSION.SDK_INT >= 26) cancelLogin(test, true);
+        LoginActivity.skipCatPawWebCleanupForTests = true;
+        try {
+            catPawRecreation(test, true);
+            catPawRecreation(test, false);
+        } finally { LoginActivity.skipCatPawWebCleanupForTests = false; }
+        return "ANDROID_LOGIN_LIFECYCLE_PASS worker cleanup and renderer exit on API 26+; directed and ordinary CatPaw init/poll recreation, explicit exit, late cancel and close after save";
+    }
+
+    private static void cancelLogin(Instrumentation test, boolean rendererExit) throws Exception {
         Context app = test.getTargetContext();
         BridgeSocketIdentity fixtureIdentity = new BridgeSocketIdentity();
         try (ServerSocket fixture = GatewayServer.openLoopbackCallbackPort(0)) {
@@ -55,7 +66,13 @@ final class LoginLifecycleRuntime {
                     return null;
                 });
                 Thread acceptEof = new Thread(finished); acceptEof.setDaemon(true); acceptEof.start();
-                test.runOnMainSync(activity::finish);
+                if (rendererExit) {
+                    test.runOnMainSync(() -> view.loadUrl("about:blank"));
+                    PanelRefreshRuntime.awaitScript(test, view, "document.readyState === 'complete'");
+                    test.runOnMainSync(() -> view.loadUrl("chrome://crash"));
+                } else {
+                    test.runOnMainSync(activity::finish);
+                }
                 finished.get(3, TimeUnit.SECONDS);
                 if (!interrupted.await(1, TimeUnit.SECONDS)) throw new AssertionError("login worker did not stop");
                 test.waitForIdleSync();
@@ -63,12 +80,6 @@ final class LoginLifecycleRuntime {
                     throw new AssertionError("closed login WebView is still attached");
             } finally { test.runOnMainSync(activity::finish); }
         } finally { LocalBridge.useEndpointForTests(null); }
-        LoginActivity.skipCatPawWebCleanupForTests = true;
-        try {
-            catPawRecreation(test, true);
-            catPawRecreation(test, false);
-        } finally { LoginActivity.skipCatPawWebCleanupForTests = false; }
-        return "ANDROID_LOGIN_LIFECYCLE_PASS worker cleanup; directed and ordinary CatPaw init/poll recreation, explicit exit, late cancel and close after save";
     }
 
     private static void catPawRecreation(Instrumentation test, boolean directed) throws Exception {

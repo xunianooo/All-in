@@ -251,7 +251,7 @@ public final class WorkBuddyNativeTransport {
             // the client's own Anthropic protocol headers are already set and stay untouched.
             applyRuleHeaders(connection,request.ruleHeaders);
             for(Map.Entry<String,String> h:request.protocolHeaders.entrySet()) {
-                if(h.getValue()==null || h.getValue().length()>2048
+                if(h.getValue()==null || h.getValue().length()>8192
                         || h.getValue().indexOf('\r')>=0 || h.getValue().indexOf('\n')>=0)
                     throw new IOException("unsupported Anthropic protocol header");
                 if("anthropic-beta".equalsIgnoreCase(h.getKey())) connection.setRequestProperty("anthropic-beta",h.getValue());

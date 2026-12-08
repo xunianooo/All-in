@@ -478,7 +478,7 @@ const driverScript = `<pre id="test-result" hidden>WAIT</pre>
           check(last, 'zcode gift refresh not called');
         } else if (text === '一键领取') {
           const last = state.fetches.slice(beforeFetch).find((f) => f.url.includes('/api/zcode/gift?action=claimall'));
-          check(last, 'zcode gift claim not called');
+          check(last && last.method === 'POST', 'zcode gift claim must use POST');
         } else if (text.includes('添加 API Key')) {
           const last = state.fetches.slice(beforeFetch).find((f) => f.url.includes('/api/auth/cline/add'));
           check(state.prompts.length > beforePrompt && last, 'cline add API key not called');

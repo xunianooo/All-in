@@ -17,7 +17,7 @@ public final class QoderTextTools {
         public final JSONObject call;
         private Piece(String text, JSONObject call) { this.text = text; this.call = call; }
     }
-    private static final int LIMIT = 1024 * 1024;
+    private static final int LIMIT = 4 * 1024 * 1024;
     private static final String[] MARKS = {"<tool_call>", "<tool_use>", "<function=", "<invoke ", "<antml:invoke ", "<function_calls>", "<antml:function_calls>"};
     private static final Pattern OPEN = Pattern.compile("^<(?:function=([^\\s<>]+)\\s*|(?:antml:)?invoke\\s+name\\s*=\\s*\"([^\"<>]+)\"\\s*)>");
     private static final Pattern PARAM = Pattern.compile("<(?:antml:)?parameter(?:\\s+name\\s*=\\s*\"([^\"<>]+)\"|=([^\\s<>]+))\\s*>");

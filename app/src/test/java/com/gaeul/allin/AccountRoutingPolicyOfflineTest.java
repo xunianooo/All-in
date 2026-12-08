@@ -51,6 +51,30 @@ public final class AccountRoutingPolicyOfflineTest {
         JSONObject enterprise=WorkBuddyAllowance.enterprise(new JSONObject().put("limitNum",100).put("credit",20).put("cycleResetTime","2026-12-01 00:00:00"));
         check(enterprise.getJSONArray("windows").getJSONObject(0).has("resetAt"),"enterprise cycle uses vendor date");
         check(AccountRoutingPolicy.valid("rotate")&&AccountRoutingPolicy.valid("usage")&&AccountRoutingPolicy.valid("pace")&&!AccountRoutingPolicy.valid("arbitrary"),"settings whitelist");
+        // Build 238: outlasts == left (0 expiring share at resetAt) must not masquerade as positive expiry pressure.
+        JSONObject survivingOnly=allowance(100,10,now+3600000L);
+        survivingOnly.getJSONArray("windows").getJSONObject(0).put("outlasts",10);
+        check(AccountRoutingPolicy.pressure(survivingOnly,"m",now)<0,"all-surviving extra credits have no expiry pressure");
+        AccountRoutingPolicy paceZero=new AccountRoutingPolicy(()->now);
+        paceZero.observe(seats.get(0),survivingOnly,now);
+        paceZero.observe(seats.get(1),allowance(100,90,0),now);
+        check(paceZero.basis(seats.subList(0,2),"m",now,"pace").equals("allowance"),"pace falls back to allowance when no seat has positive expiry pressure");
+        RecentUsageScheduler.Lease pacePick=paceZero.select("pace",seats.subList(0,2),"m",now);
+        check(pacePick.target.equals(seats.get(1).ref),"pace does not lock onto 10% all-surviving account over 90% account");
+        pacePick.cancel();
+        // Build 238: orderCandidates orders fallbacks read-only without leaking in-flight reservations.
+        AccountRoutingPolicy ord=new AccountRoutingPolicy(()->now);
+        ord.observe(seats.get(0),allowance(100,20,0),now);
+        ord.observe(seats.get(1),allowance(100,80,0),now);
+        ord.observe(seats.get(2),allowance(100,50,0),now);
+        List<String> usageOrder=ord.orderCandidates("usage",seats.subList(0,3),"m",now);
+        check(usageOrder.equals(Arrays.asList(seats.get(1).ref,seats.get(2).ref,seats.get(0).ref)),"usage fallback order ranks by remaining percent");
+        AccountRoutingPolicy ordPace=new AccountRoutingPolicy(()->now);
+        ordPace.observe(seats.get(0),later,now);
+        ordPace.observe(seats.get(1),urgent,now);
+        ordPace.observe(seats.get(2),allowance(100,90,0),now);
+        List<String> paceOrder=ordPace.orderCandidates("pace",seats.subList(0,3),"m",now);
+        check(paceOrder.equals(Arrays.asList(seats.get(1).ref,seats.get(0).ref,seats.get(2).ref)),"pace fallback order ranks by expiry pressure");
         System.out.println("AccountRoutingPolicyOfflineTest PASS: "+checks+" checks");
     }
 }

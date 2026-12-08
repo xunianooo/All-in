@@ -16,6 +16,17 @@ public final class AllInRawHeaderTcpTest {
         }
         @Override public Response serve(IHTTPSession session) {
             try {
+                if ("chunked".equalsIgnoreCase(session.getHeaders().get("transfer-encoding"))) {
+                    try {
+                        byte[] buf = new byte[512];
+                        while (session.getInputStream().read(buf) != -1) {}
+                        return newFixedLengthResponse("");
+                    } catch (IOException badChunk) {
+                        Response err = newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", badChunk.toString());
+                        err.addHeader("Connection", "close");
+                        return err;
+                    }
+                }
                 long remaining = Long.parseLong(session.getHeaders().getOrDefault("content-length", "0"));
                 ByteArrayOutputStream body = new ByteArrayOutputStream();
                 byte[] buf = new byte[512];
@@ -65,7 +76,9 @@ public final class AllInRawHeaderTcpTest {
         if (lengths != 1) throw new AssertionError("missing or duplicate length: " + wire);
     }
     static void check(int port, String wire, String expected) throws Exception {
-        String reject = expected.equals("400 Bad Request") || expected.equals("501 Not Implemented") ? expected : null;
+        String reject = expected.equals("400 Bad Request") || expected.equals("417 Expectation Failed")
+                || expected.equals("431 Request Header Fields Too Large")
+                || expected.equals("501 Not Implemented") ? expected : null;
         String got = exchange(port, wire.getBytes(StandardCharsets.UTF_8), reject);
         if (!got.contains(expected)) throw new AssertionError(expected + " absent: " + got);
     }
@@ -76,7 +89,6 @@ public final class AllInRawHeaderTcpTest {
             String prefix = "POST / HTTP/1.1\r\nHost: localhost\r\n";
             for (String fields : Arrays.asList("Content-Length: 2\r\nContent-Length: 2", "Content-Length: 2\r\ncontent-length: 3", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "Content-Length: 2\r\nTransfer-Encoding: chunked", "Content-Length: +2", "Content-Length: 2, 2", "Content-Length: 9223372036854775808", "X: a\r\n Content-Length: 2", "Content-Length : 2"))
                 check(p, prefix + fields + "\r\n\r\n", "400 Bad Request");
-            check(p, prefix + "Transfer-Encoding: chunked\r\n\r\n", "501 Not Implemented");
             for (String v : Arrays.asList("gzip", "chunked, gzip", "xchunked", ""))
                 check(p, prefix + "Transfer-Encoding: " + v + "\r\n\r\n", "400 Bad Request");
             for (String request : Arrays.asList("POST / HTTP/2.0", "POST  / HTTP/1.1", "POST / HTTP/1.1 EXTRA", "POST\t/ HTTP/1.1"))
@@ -84,7 +96,7 @@ public final class AllInRawHeaderTcpTest {
             String bad = exchange(p, (prefix + "Content-Length: 0\r\nContent-Length: 0\r\n\r\n").getBytes(StandardCharsets.US_ASCII), "400 Bad Request");
             if (bad.indexOf("HTTP/1.1") != bad.lastIndexOf("HTTP/1.1")) throw new AssertionError("multiple responses " + bad);
             check(p, prefix + "Authorization: Bearer " + new String(new char[7000]).replace('\0','a') + "\r\nConnection: close\r\n\r\n", "200 OK");
-            check(p, prefix + "X: " + new String(new char[8200]).replace('\0','a') + "\r\n\r\n", "400 Bad Request");
+            check(p, prefix + "X: " + new String(new char[66000]).replace('\0','a') + "\r\n\r\n", "431 Request Header Fields Too Large");
             check(p, prefix + "Content-Length: 6\r\n\r\n你好", "你好");
             String requests = "GET / HTTP/1.1\r\nHost: x\r\n\r\n" + prefix + "Content-Length: 3\r\nConnection: close\r\n\r\nabc";
             String result = exchange(p, requests.getBytes(StandardCharsets.UTF_8));
@@ -98,6 +110,19 @@ public final class AllInRawHeaderTcpTest {
                 ByteArrayOutputStream response=new ByteArrayOutputStream();int c;while((c=fragmented.getInputStream().read())!=-1)response.write(c);
                 String result2=response.toString("UTF-8");int count=0,at=0;while((at=result2.indexOf("HTTP/1.1 200",at))>=0){count++;at+=8;}
                 if(count!=3||!result2.contains("abcdef")||!result2.contains("xyz"))throw new AssertionError("fragmented pipeline "+result2);
+            }
+            check(p, prefix + "Expect: 100-continue\r\nExpect: unknown\r\nContent-Length: 0\r\n\r\n", "417 Expectation Failed");
+            check(p, prefix + "Expect: foo\r\nContent-Length: 0\r\n\r\n", "417 Expectation Failed");
+            check(p, "POST / HTTP/1.0\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n", "417 Expectation Failed");
+            for (String badChunkWire : new String[] {
+                    prefix + "Transfer-Encoding: chunked\r\n\r\n 1\r\na\r\n0\r\n\r\n",
+                    prefix + "Transfer-Encoding: chunked\r\n\r\n0\r\nBad Trailer\r\n\r\n",
+                    prefix + "Transfer-Encoding: chunked\r\n\r\n1;ext=1\u007f\r\na\r\n0\r\n\r\n"
+            }) {
+                String got = exchange(p, badChunkWire.getBytes(StandardCharsets.UTF_8));
+                if (!got.startsWith("HTTP/1.1 400 Bad Request") || !got.contains("Invalid")) {
+                    throw new AssertionError("bad chunk response mismatch: " + got);
+                }
             }
             System.out.println("raw TCP checks passed");
         } finally { server.stop(); }

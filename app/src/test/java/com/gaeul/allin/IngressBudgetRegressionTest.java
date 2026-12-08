@@ -59,7 +59,7 @@ public final class IngressBudgetRegressionTest {
         check(IngressMemoryBudget.usedBytes()==0,"Initial budget empty");
         IngressBody.Result result=body();
         check(result.ok() && "中文".equals(result.text),"Real UTF-8 body decoded");
-        check(IngressMemoryBudget.usedBytes()>=result.bytesRead*6,"Lease survives successful String creation");
+        check(IngressMemoryBudget.usedBytes()>=result.bytesRead*IngressMemoryBudget.ALLOCATION_MULTIPLIER,"Lease survives successful String creation");
         result.close();result.close();check(IngressMemoryBudget.usedBytes()==0,"Idempotent close frees budget");
         result=body();IngressBody.Handoff pending=new IngressBody.Handoff(result);pending.cancelPending();
         check(pending.begin()==null && IngressMemoryBudget.usedBytes()==0,"Cancelled queued worker cannot read released body");
@@ -74,12 +74,12 @@ public final class IngressBudgetRegressionTest {
         }
         List<IngressMemoryBudget.Lease> readers=new ArrayList<>();
         try {
-            for(int i=0;i<4;i++){IngressMemoryBudget.Lease lease=IngressMemoryBudget.acquire(8192);check(lease!=null,"Reader admitted within limit");readers.add(lease);}
+            for(int i=0;i<IngressMemoryBudget.MAX_CONCURRENT_READERS;i++){IngressMemoryBudget.Lease lease=IngressMemoryBudget.acquire(8192);check(lease!=null,"Reader admitted within limit");readers.add(lease);}
             Counting count=new Counting();try(IngressBody.Result rejected=IngressBody.read(count,headers(10),"POST",65536)) {
-                check(rejected.status==503 && count.reads.get()==0,"Fifth active reader rejected without consuming payload");
+                check(rejected.status==503 && count.reads.get()==0,"Extra active reader rejected without consuming payload");
             }
         } finally {for(IngressMemoryBudget.Lease lease:readers)lease.close();}
-        long tooLarge=IngressMemoryBudget.MAX_BYTES/6+1;Counting count=new Counting();
+        long tooLarge=IngressMemoryBudget.maxSingleBodyBytes()+1;Counting count=new Counting();
         try(IngressBody.Result rejected=IngressBody.read(count,headers(tooLarge),"POST",IngressBody.MAX_LIMIT)) {
             check(rejected.status==413 && count.reads.get()==0,"Device heap allocation budget applied, not just wire size");
         }

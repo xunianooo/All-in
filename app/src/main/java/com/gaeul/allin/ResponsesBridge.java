@@ -66,10 +66,10 @@ final class ResponsesBridge {
 
     /** A conservative projection: native-only fields are never sent through Chat. */
     static JSONObject projection(JSONObject request) throws Exception {
-        return projectNormalized(normalize(request));
+        return projectNormalized(normalize(request), true);
     }
 
-    private static JSONObject projectNormalized(JSONObject copy) throws Exception {
+    private static JSONObject projectNormalized(JSONObject copy, boolean allowNativeToolMedia) throws Exception {
         for(String key:new String[]{"previous_response_id","conversation","prompt","background","max_tool_calls","top_logprobs","prompt_cache_retention","client_metadata","access_programs"}) copy.remove(key);
         JSONObject streamOptions=copy.optJSONObject("stream_options"); if(streamOptions!=null) { streamOptions.remove("include_obfuscation"); if(streamOptions.length()==0) copy.remove("stream_options"); }
         if(copy.has("include") && !copy.isNull("include") && copy.optJSONArray("include")==null) throw new IllegalArgumentException("include must be an array");
@@ -116,7 +116,7 @@ final class ResponsesBridge {
             }
             copy.put("input",projected);
         }
-        return convertProjected(copy);
+        return convertProjected(copy, allowNativeToolMedia);
     }
 
     private static String nativeOnlyField(JSONObject r) {
@@ -146,10 +146,10 @@ final class ResponsesBridge {
         JSONObject copy = normalize(request);
         String unsupported = nativeOnlyField(copy);
         if (unsupported != null) throw new IllegalArgumentException(unsupported);
-        return projectNormalized(copy);
+        return projectNormalized(copy, false);
     }
 
-    private static JSONObject convertProjected(JSONObject request) throws Exception {
+    private static JSONObject convertProjected(JSONObject request, boolean allowNativeToolMedia) throws Exception {
         for (Iterator<String> keys = request.keys(); keys.hasNext();) {
             String key = keys.next();
             if (!FIELDS.contains(key)) throw new IllegalArgumentException("Unsupported Responses field: " + key);
@@ -248,8 +248,8 @@ final class ResponsesBridge {
                     calls.put(call);
                 } else if ("function_call_output".equals(type)) {
                     String id = toolString(item, "call_id");
-                    if (!(item.opt("output") instanceof String)) throw new IllegalArgumentException("function_call_output requires string output");
-                    messages.put(new JSONObject().put("role", "tool").put("tool_call_id", id).put("content", item.getString("output")));
+                    String output = toolOutputText(item.opt("output"), allowNativeToolMedia);
+                    messages.put(new JSONObject().put("role", "tool").put("tool_call_id", id).put("content", output));
                 } else throw new IllegalArgumentException("Unsupported input item type: " + type);
             }
         } else throw new IllegalArgumentException("input must be a string or array");
@@ -277,6 +277,70 @@ final class ResponsesBridge {
         } else if (choice != null && choice != JSONObject.NULL) throw new IllegalArgumentException("Invalid tool_choice");
         return out;
     }
+    /**
+     * The routing projection carries text and call IDs. Native forwarding uses
+     * the original array. A translated route cannot discard a tool attachment.
+     */
+    private static String toolOutputText(Object output, boolean allowNativeToolMedia) throws Exception {
+        if (output instanceof String) return (String) output;
+        if (!(output instanceof JSONArray)) {
+            throw new IllegalArgumentException("function_call_output requires string or content array output");
+        }
+        StringBuilder text = new StringBuilder();
+        boolean firstText = true;
+        JSONArray parts = (JSONArray) output;
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject part = parts.optJSONObject(i);
+            if (part == null) throw new IllegalArgumentException("function_call_output content part must be an object");
+            switch (part.optString("type")) {
+                case "input_text":
+                    checkKeys(part, new String[]{"type", "text", "prompt_cache_breakpoint"});
+                    if (!(part.opt("text") instanceof String)) {
+                        throw new IllegalArgumentException("function_call_output input_text requires text");
+                    }
+                    if (!firstText) text.append('\n');
+                    text.append(part.getString("text"));
+                    firstText = false;
+                    break;
+                case "input_image":
+                    checkKeys(part, new String[]{"type", "image_url", "file_id", "detail", "prompt_cache_breakpoint"});
+                    if (!toolOutputSource(part, "image_url", "file_id")) {
+                        throw new IllegalArgumentException("function_call_output input_image requires image_url or file_id");
+                    }
+                    if (!part.isNull("image_url")) ImageContent.validateUrl(part.getString("image_url"));
+                    requireNativeToolMedia(allowNativeToolMedia);
+                    break;
+                case "input_file":
+                    checkKeys(part, new String[]{"type", "file_data", "file_id", "file_url", "filename", "detail", "prompt_cache_breakpoint"});
+                    if (!toolOutputSource(part, "file_data", "file_id", "file_url")) {
+                        throw new IllegalArgumentException("function_call_output input_file requires file_data, file_id or file_url");
+                    }
+                    requireNativeToolMedia(allowNativeToolMedia);
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unsupported function_call_output content type");
+            }
+        }
+        return text.toString();
+    }
+
+    private static boolean toolOutputSource(JSONObject part, String... fields) {
+        boolean present = false;
+        for (String field : fields) {
+            if (part.isNull(field)) continue;
+            Object value = part.opt(field);
+            if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
+                throw new IllegalArgumentException("Invalid function_call_output media source: " + field);
+            }
+            present = true;
+        }
+        return present;
+    }
+
+    private static void requireNativeToolMedia(boolean allowed) {
+        if (!allowed) throw new IllegalArgumentException("function_call_output media requires a native Responses route");
+    }
+
     private static Object chatContent(Object content) throws Exception {
         if (content instanceof String) return content;
         if (!(content instanceof JSONArray)) throw new IllegalArgumentException("message content must be a string or array");
@@ -531,12 +595,25 @@ final class ResponsesBridge {
             // Responses has no ID/name delta event. Keep Chat tools until finish
             // rather than publish a partial identity in output_item.added.
             final java.util.Map<Integer,JSONObject> waitingTools = new java.util.LinkedHashMap<Integer,JSONObject>();
-            int toolChars=0;
-            void reserveTool(int size) throws java.io.IOException {
-                if(size<0 || size>1024*1024-toolChars) throw new java.io.IOException("upstream tool stream exceeded buffer limit");
-                toolChars+=size;
+            final java.util.Map<Integer,StringBuilder> waitingToolArgs = new java.util.LinkedHashMap<Integer,StringBuilder>();
+            int retainedChars=0;
+            void reserveRetained(int size) throws java.io.IOException {
+                if(size<0 || size>CHAT_STREAM_MAX_CHARS-retainedChars) throw new java.io.IOException("upstream stream exceeded buffer limit");
+                retainedChars+=size;
+            }
+            void releaseRetained() {
+                items.clear();
+                waitingTools.clear();
+                waitingToolArgs.clear();
+                textBuf.setLength(0);
+                reasoningBuf.setLength(0);
+                refusalBuf.setLength(0);
+                retainedChars = 0;
             }
             final StringBuilder pending = new StringBuilder();
+            final StringBuilder textBuf = new StringBuilder();
+            final StringBuilder reasoningBuf = new StringBuilder();
+            final StringBuilder refusalBuf = new StringBuilder();
             JSONObject response, usage, terminalRateError; int textIndex=-1, reasoningIndex=-1, refusalIndex=-1, sequence=0; String finish=null, projectionError=null;
             byte[] bytes=new byte[0]; int at=0; boolean ended=false, started=false, upstreamIoFailed=false, upstreamErrorSeen=false, projectionFailed=false;
             void event(String type, JSONObject value) throws Exception { value.put("type",type).put("sequence_number",sequence++); pending.append("event: ").append(type).append("\ndata: ").append(value.toString()).append("\n\n"); }
@@ -554,8 +631,11 @@ final class ResponsesBridge {
                     if(reasoning) { reasoningIndex=index; event("response.reasoning_summary_part.added",new JSONObject().put("item_id",item.getString("id")).put("output_index",index).put("summary_index",0).put("part",new JSONObject().put("type","summary_text").put("text",""))); }
                     else { textIndex=index; event("response.content_part.added",new JSONObject().put("item_id",item.getString("id")).put("output_index",index).put("content_index",0).put("part",new JSONObject().put("type","output_text").put("text","").put("annotations",new JSONArray()))); }
                 }
-                JSONObject item=items.get(index); JSONObject part=reasoning?item.getJSONArray("summary").getJSONObject(0):item.getJSONArray("content").getJSONObject(0); part.put("text",part.optString("text")+value);
+                JSONObject item=items.get(index);
+                reserveRetained(value.length());
+                (reasoning ? reasoningBuf : textBuf).append(value);
                 JSONObject data=new JSONObject().put("item_id",item.getString("id")).put("output_index",index).put(reasoning?"summary_index":"content_index",0).put("delta",value);
+                if (!reasoning) data.put("logprobs", new JSONArray());
                 event(reasoning?"response.reasoning_summary_text.delta":"response.output_text.delta",data);
             }
             void refusal(String value) throws Exception {
@@ -564,8 +644,9 @@ final class ResponsesBridge {
                     JSONObject item=refusalItem(""); refusalIndex=add(item);
                     event("response.content_part.added",new JSONObject().put("item_id",item.getString("id")).put("output_index",refusalIndex).put("content_index",0).put("part",new JSONObject().put("type","refusal").put("refusal","")));
                 }
-                JSONObject item=items.get(refusalIndex), part=item.getJSONArray("content").getJSONObject(0);
-                part.put("refusal",part.getString("refusal")+value);
+                JSONObject item=items.get(refusalIndex);
+                reserveRetained(value.length());
+                refusalBuf.append(value);
                 event("response.refusal.delta",new JSONObject().put("item_id",item.getString("id")).put("output_index",refusalIndex).put("content_index",0).put("delta",value));
             }
             void chunk(JSONObject chunk) throws Exception {
@@ -596,9 +677,10 @@ final class ResponsesBridge {
                         if(item==null) {
                             if(waitingTools.size()>=1024) throw new java.io.IOException("too many upstream tool calls");
                             item=functionItem("","",""); waitingTools.put(number,item);
+                            waitingToolArgs.put(number, new StringBuilder());
                         }
                         String callId=toolFragment(call,"id"), name=toolFragment(fn,"name"), args=toolFragment(fn,"arguments");
-                        reserveTool(callId.length()); reserveTool(name.length()); reserveTool(args.length());
+                        reserveRetained(callId.length()); reserveRetained(name.length()); reserveRetained(args.length());
                         // Chat tool identity is normally a delta, but some providers
                         // repeat the complete id/name in every chunk. Only an exact
                         // repeat of the collected value is absorbed; every other
@@ -608,7 +690,7 @@ final class ResponsesBridge {
                         // never reconciled here.
                         item.put("call_id",mergeToolIdentity(item.getString("call_id"),callId));
                         item.put("name",mergeToolIdentity(item.getString("name"),name));
-                        item.put("arguments",item.getString("arguments")+args);
+                        if (!args.isEmpty()) waitingToolArgs.get(number).append(args);
                     }
                 }
                 if(!choice.isNull("finish_reason") && choice.has("finish_reason")) finish=choice.getString("finish_reason");
@@ -621,16 +703,33 @@ final class ResponsesBridge {
                 for(JSONObject item:waitingTools.values()) {
                     uniqueToolId(callIds,toolString(item,"call_id")); toolString(item,"name");
                 }
-                for(JSONObject item:waitingTools.values()) {
-                    String args=item.getString("arguments"); item.put("arguments",""); int index=add(item);
+                for(java.util.Map.Entry<Integer,JSONObject> entry:waitingTools.entrySet()) {
+                    JSONObject item=entry.getValue();
+                    StringBuilder argsBuf=waitingToolArgs.get(entry.getKey());
+                    String args=argsBuf==null?"":argsBuf.toString();
+                    item.put("arguments",""); int index=add(item);
                     item.put("arguments",args);
                     if(!args.isEmpty()) event("response.function_call_arguments.delta",new JSONObject().put("item_id",item.getString("id")).put("output_index",index).put("delta",args));
                 }
                 waitingTools.clear();
+                waitingToolArgs.clear();
+                if(textIndex>=0) items.get(textIndex).getJSONArray("content").getJSONObject(0).put("text", textBuf.toString());
+                if(reasoningIndex>=0) items.get(reasoningIndex).getJSONArray("summary").getJSONObject(0).put("text", reasoningBuf.toString());
+                if(refusalIndex>=0) items.get(refusalIndex).getJSONArray("content").getJSONObject(0).put("refusal", refusalBuf.toString());
                 JSONArray output=new JSONArray();
                 for(int i=0;i<items.size();i++) {
                     JSONObject item=items.get(i); String type=item.getString("type"), id=item.getString("id");
-                    if("message".equals(type)) { JSONObject part=item.getJSONArray("content").getJSONObject(0); if ("refusal".equals(part.optString("type"))) event("response.refusal.done",new JSONObject().put("item_id",id).put("output_index",i).put("content_index",0).put("refusal",part.getString("refusal"))); else event("response.output_text.done",new JSONObject().put("item_id",id).put("output_index",i).put("content_index",0).put("text",part.getString("text"))); event("response.content_part.done",new JSONObject().put("item_id",id).put("output_index",i).put("content_index",0).put("part",part)); }
+                    if ("message".equals(type)) {
+                        JSONObject part = item.getJSONArray("content").getJSONObject(0);
+                        JSONObject done = new JSONObject().put("item_id", id).put("output_index", i).put("content_index", 0);
+                        if ("refusal".equals(part.optString("type"))) {
+                            event("response.refusal.done", done.put("refusal", part.getString("refusal")));
+                        } else {
+                            event("response.output_text.done", done.put("text", part.getString("text")).put("logprobs", new JSONArray()));
+                        }
+                        event("response.content_part.done", new JSONObject().put("item_id", id)
+                                .put("output_index", i).put("content_index", 0).put("part", part));
+                    }
                     else if("reasoning".equals(type)) { JSONObject part=item.getJSONArray("summary").getJSONObject(0); event("response.reasoning_summary_text.done",new JSONObject().put("item_id",id).put("output_index",i).put("summary_index",0).put("text",part.getString("text"))); event("response.reasoning_summary_part.done",new JSONObject().put("item_id",id).put("output_index",i).put("summary_index",0).put("part",part)); }
                     else event("response.function_call_arguments.done",new JSONObject().put("item_id",id).put("output_index",i).put("arguments",item.getString("arguments")));
                     event("response.output_item.done",new JSONObject().put("output_index",i).put("item",item)); output.put(item);
@@ -687,6 +786,7 @@ final class ResponsesBridge {
                             event("response.failed", new JSONObject().put("response", response));
                         } catch (Exception ignored) {}
                     }
+                    if (ended) { releaseRetained(); }
                     if(pending.length()>0) { bytes=pending.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); pending.setLength(0); at=0; return true; }
                 } return true;
             }
@@ -697,7 +797,7 @@ final class ResponsesBridge {
             public boolean isProjectionFailed() { return projectionFailed; }
             public boolean isUpstreamIoFailed() { return upstreamIoFailed; }
             public String projectionErrorMessage() { return projectionError == null ? "" : projectionError; }
-            public void close() throws java.io.IOException { in.close(); }
+            public void close() throws java.io.IOException { releaseRetained(); pending.setLength(0); in.close(); }
         }
         return new ConvertedStream();
     }
@@ -739,7 +839,7 @@ final class ResponsesBridge {
     }
     static JSONObject chatUsage(JSONObject u) throws Exception { JSONObject out=new JSONObject().put("prompt_tokens",u.optInt("input_tokens",0)).put("completion_tokens",u.optInt("output_tokens",0)).put("total_tokens",u.optInt("total_tokens",u.optInt("input_tokens",0)+u.optInt("output_tokens",0))); if(u.has("input_tokens_details"))out.put("prompt_tokens_details",u.get("input_tokens_details")); if(u.has("output_tokens_details"))out.put("completion_tokens_details",u.get("output_tokens_details")); if(u.optBoolean("magpie_cache_unknown",false))out.put("magpie_cache_unknown",true);if(u.optBoolean("estimated",false))out.put("estimated",true); return out; }
     // Retained UTF-16 values and entry counts are independent of the SSE line limit.
-    static final int CHAT_STREAM_MAX_CHARS = 2 * 1024 * 1024;
+    static final int CHAT_STREAM_MAX_CHARS = 8 * 1024 * 1024;
     static final int CHAT_STREAM_MAX_ENTRIES = 1024;
     private static final class ChatStreamLimit extends java.io.IOException { }
 
@@ -1026,7 +1126,7 @@ final class ResponsesBridge {
                                 : ("premature_eof".equals(reason) ? GatewayServer.openAiStreamError("Responses stream ended before completion")
                                 : "data: {\"error\":{\"message\":\"Invalid Responses stream\"}}\n\n"));
                     }
-                    if (ended) { content.clear(); calls.clear(); callIds.clear(); callNames.clear(); callArgs.clear(); }
+                    if (ended) { content.clear(); calls.clear(); callIds.clear(); callNames.clear(); callArgs.clear(); in.releaseBudget(); }
                     if(!result.isEmpty()) {bytes=result.getBytes(java.nio.charset.StandardCharsets.UTF_8);at=0;return true;}
                 }return true;
             }

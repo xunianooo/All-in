@@ -160,7 +160,21 @@ final class WorkBuddyAllowance {
             int status=c.getResponseCode();
             if(status<200 || status>=300) {
                 String challenge=c.getHeaderField("WWW-Authenticate");
-                boolean invalidToken=status==401 && challenge!=null && challenge.toLowerCase(java.util.Locale.ROOT).contains("invalid_token");
+                String errSnippet="";
+                if (status==401 && !WorkBuddyAuth.isExplicitInvalidToken(challenge, null)) {
+                    try (InputStream err = c.getErrorStream()) {
+                        if (err != null) {
+                            ByteArrayOutputStream eb = new ByteArrayOutputStream();
+                            byte[] b = new byte[1024];
+                            int r;
+                            while (eb.size() < 4096 && (r = err.read(b, 0, Math.min(b.length, 4096 - eb.size()))) != -1) {
+                                eb.write(b, 0, r);
+                            }
+                            errSnippet = new String(eb.toByteArray(), StandardCharsets.UTF_8);
+                        }
+                    } catch (Exception ignored) { }
+                }
+                boolean invalidToken=status==401 && WorkBuddyAuth.isExplicitInvalidToken(challenge, errSnippet);
                 throw new Failure(invalidToken?"sign_in_required":"unavailable",invalidToken,FailureLayers.http(status));
             }
             ByteArrayOutputStream bytes=new ByteArrayOutputStream(); long deadline=System.nanoTime()+5000000000L;

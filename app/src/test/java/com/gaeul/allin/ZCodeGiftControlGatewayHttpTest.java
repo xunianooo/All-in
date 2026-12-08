@@ -79,12 +79,14 @@ public final class ZCodeGiftControlGatewayHttpTest {
             Reply second=request(g.getListeningPort(),panel,null); check(second.body.optBoolean("ok") && fake.summaries.get()==1,"panel cached summary");
             Reply refreshed=request(g.getListeningPort(),panel+"?refresh=1",null);
             check(refreshed.body.optBoolean("ok") && fake.summaries.get()==2 && fake.claims.get()==0,"HTTP refresh bypasses cache without claim");
-            Reply claim=request(g.getListeningPort(),panel+"?action=claim&planId=one",null);
+            Reply getClaimRejected = request(g.getListeningPort(), panel + "?action=claimall", null);
+            check(getClaimRejected.status == 405 && fake.claims.get() == 0, "GET claimall must be rejected with 405 without claiming");
+            Reply claim=request(g.getListeningPort(),panel+"?action=claim&planId=one","");
             check(claim.status==200 && claim.body.optBoolean("ok") && claim.body.optJSONObject("gift").optBoolean("complete") && fake.claims.get()==1 && fake.summaries.get()==3,"successful claim refreshes cache");
             request(g.getListeningPort(),panel,null); check(fake.summaries.get()==3,"fresh summary shared");
-            fake.mode="limit"; Reply limited=request(g.getListeningPort(),panel+"?action=claim&planId=one",null);
+            fake.mode="limit"; Reply limited=request(g.getListeningPort(),panel+"?action=claim&planId=one","");
             check(limited.status==200 && !limited.body.optBoolean("ok") && limited.body.optInt("status")==429 && "47".equals(limited.retry),"limited claim response");
-            int before=fake.claims.get(); Reply held=request(g.getListeningPort(),panel+"?action=claim&planId=one",null);
+            int before=fake.claims.get(); Reply held=request(g.getListeningPort(),panel+"?action=claim&planId=one","");
             check(held.status==200 && held.body.optInt("status")==429 && "47".equals(held.retry) && fake.claims.get()==before,"held claim no upstream");
             // 上游 rateWait 只被 claimDaily 读，giftOf / startPlan 照旧读余额：一次被限的
             // 领取不该让面板读不到余额。反过来，余额读自己被限流时挡住的才是余额读。
@@ -92,7 +94,7 @@ public final class ZCodeGiftControlGatewayHttpTest {
             Reply readWhileClaimHeld=request(g.getListeningPort(),panel+"?refresh=1",null);
             check(readWhileClaimHeld.status==200 && readWhileClaimHeld.body.optBoolean("ok") && readWhileClaimHeld.body.optBoolean("complete")
                     && fake.summaries.get()==limitedSummaries+1 && fake.claims.get()==heldClaims,"claim limit still lets the balance be read");
-            Reply claimAfterRead=request(g.getListeningPort(),panel+"?action=claim&planId=one",null);
+            Reply claimAfterRead=request(g.getListeningPort(),panel+"?action=claim&planId=one","");
             check(claimAfterRead.status==200 && claimAfterRead.body.optInt("status")==429 && "47".equals(claimAfterRead.retry)
                     && fake.claims.get()==heldClaims,"balance read keeps the claim hold");
             fake.mode="summary-limit";
@@ -102,7 +104,7 @@ public final class ZCodeGiftControlGatewayHttpTest {
             Reply heldRead=request(g.getListeningPort(),panel+"?refresh=1",null);
             check(heldRead.body.optInt("status")==429 && "47".equals(heldRead.retry) && fake.summaries.get()==limitedSummaries+2,"balance limit holds the next balance read");
             now[0]+=47000; fake.mode="partial";
-            Reply batch=request(g.getListeningPort(),panel+"?action=claimall",null);
+            Reply batch=request(g.getListeningPort(),panel+"?action=claimall","");
             check(batch.status==200 && !batch.body.optBoolean("ok") && !batch.body.optBoolean("complete") && batch.body.getJSONArray("claimed").length()==1
                     && batch.body.getJSONArray("claimed").getString(0).equals("one") && batch.body.getJSONArray("failed").length()==1
                     && batch.body.optInt("status")==429 && "47".equals(batch.retry),"partial batch retains success and limit");

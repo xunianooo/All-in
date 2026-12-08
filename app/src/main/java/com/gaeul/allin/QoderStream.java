@@ -11,10 +11,10 @@ import com.gaeul.allin.json.*;
 /** Converts Qoder's SSE envelopes to OpenAI chat-completion SSE. */
 public final class QoderStream {
     private QoderStream() {}
-    private static final int FRAME_LIMIT = 1024 * 1024;
-    private static final int TOOL_LIMIT = 1024 * 1024;
+    private static final int FRAME_LIMIT = 4 * 1024 * 1024;
+    private static final int TOOL_LIMIT = 4 * 1024 * 1024;
     // Live output is incremental and has no total cap; aggregation and non-business runs are bounded.
-    private static final int AGGREGATE_LIMIT = 8 * 1024 * 1024;
+    private static final int AGGREGATE_LIMIT = 16 * 1024 * 1024;
 
     public interface Observer {
         default void sent() {}
@@ -27,19 +27,26 @@ public final class QoderStream {
         /** The max_tokens ceiling a range refusal named, 0 when the refusal named none. */
         public final int maxTokensCap;
         public final boolean sentOrUnknown;
+        public final String errorType;
 
         public Failure(int status, int code, int retryAfter, boolean sentOrUnknown, String message) {
-            this(status, code, retryAfter, 0, sentOrUnknown, message);
+            this(status, code, retryAfter, 0, sentOrUnknown, message, "");
         }
 
         public Failure(int status, int code, int retryAfter, int maxTokensCap,
                 boolean sentOrUnknown, String message) {
+            this(status, code, retryAfter, maxTokensCap, sentOrUnknown, message, "");
+        }
+
+        public Failure(int status, int code, int retryAfter, int maxTokensCap,
+                boolean sentOrUnknown, String message, String errorType) {
             super(message);
             this.status = status;
             this.code = code;
             this.retryAfter = retryAfter;
             this.maxTokensCap = Math.max(0, maxTokensCap);
             this.sentOrUnknown = sentOrUnknown;
+            this.errorType = errorType == null ? "" : errorType;
         }
     }
 
@@ -55,7 +62,7 @@ public final class QoderStream {
                 cap = QoderFailurePolicy.rangeCap(body);
             }
             return new Failure(f.optInt("status", 502), f.optInt("qoder_code", 0),
-                    f.optInt("retry_after", 0), cap, sent, message);
+                    f.optInt("retry_after", 0), cap, sent, message, f.optString("error_type", ""));
         } catch (Exception ex) {
             throw new IOException("Invalid Qoder failure");
         }

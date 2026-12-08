@@ -18,9 +18,11 @@ public final class IngressBodyOfflineTest {
         status(413,read(empty,h("content-length","9223372036854775807"),8));
         status(400,read(empty,h("content-length","1","Content-Length","1"),8));
         status(400,read(empty,h("content-length","0","transfer-encoding","chunked"),8));
-        status(501,read(empty,h("transfer-encoding","ChUnKeD"),8));
+        IngressBody.Result chunkedOk = read("2\r\n{}\r\n0\r\n\r\n".getBytes(StandardCharsets.UTF_8), h("transfer-encoding", "ChUnKeD"), 8);
+        status(200, chunkedOk); check(chunkedOk.bytesRead == 2 && "{}".equals(chunkedOk.text), "chunked accepted"); chunkedOk.close();
+        status(400, read(empty, h("transfer-encoding", "ChUnKeD"), 8));
         for(String te:new String[]{"gzip","xchunked","chunked, gzip","chunked;foo=bar",""}) status(400,read(empty,h("transfer-encoding",te),8));
-        status(415,read(empty,h("content-encoding","gzip"),8));
+        status(415,read(empty,h("content-encoding","br"),8));
         status(200,read(empty,h("content-encoding","identity"),8));
         InputStream forbidden=new InputStream(){public int read(){throw new AssertionError("must not read");} public int read(byte[] b,int o,int l){throw new AssertionError("must not read");}};
         status(200,IngressBody.read(forbidden,h(),"POST",8));

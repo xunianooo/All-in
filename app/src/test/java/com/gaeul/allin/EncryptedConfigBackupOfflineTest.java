@@ -30,10 +30,12 @@ public class EncryptedConfigBackupOfflineTest {
         byte[] version = encrypted.clone(); version[4] = 2; fails(() -> EncryptedConfigBackup.decrypt(version, pass()));
         fails(() -> EncryptedConfigBackup.decrypt(new byte[EncryptedConfigBackup.MAX_BACKUP_BYTES + 1], pass()));
         StringBuilder deep = new StringBuilder("{\"server\":{},\"providers\":[],\"x\":");
-        for (int i=0;i<50;i++) deep.append('['); for (int i=0;i<50;i++) deep.append(']'); deep.append('}');
+        int overDepth = EncryptedConfigBackup.MAX_DEPTH + 2;
+        for (int i=0;i<overDepth;i++) deep.append('['); for (int i=0;i<overDepth;i++) deep.append(']'); deep.append('}');
         fails(() -> EncryptedConfigBackup.validateConfig(bytes(deep.toString())));
         StringBuilder many = new StringBuilder("{\"server\":{},\"providers\":[],\"x\":[");
-        for (int i=0;i<100001;i++) { if(i>0) many.append(','); many.append('0'); } many.append("]}");
+        int overNodes = EncryptedConfigBackup.MAX_NODES + 1;
+        for (int i=0;i<overNodes;i++) { if(i>0) many.append(','); many.append('0'); } many.append("]}");
         fails(() -> EncryptedConfigBackup.validateConfig(bytes(many.toString())));
         for (String invalid : new String[]{"{providers:[{}],server:{}}", "{\"server\":{\"authKey\":[]},\"providers\":[]}",
             "{\"server\":{},\"providers\":[{\"id\":\"p\",\"accounts\":[1]}]}",

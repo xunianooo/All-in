@@ -173,6 +173,18 @@ public final class CatPawToolBridgeOfflineTest {
         history(declared);
         turnIntegrity(declared);
         forcedRetry(declared);
+        // A-034: CatPawAuth.parseTurn retains cross-frame toolUses by call id just like CatPawStream
+        String crossFrameSse = "data: {\"message\":{\"role\":\"ASSISTANT\",\"model\":\"m\",\"content\":[{\"type\":\"tool_use\",\"toolCallId\":\"tc1\",\"toolName\":\"Read\",\"toolParams\":{\"path\":\"a\"}}]}}\n\n"
+                + "data: {\"message\":{\"role\":\"ASSISTANT\",\"model\":\"m\",\"content\":[{\"type\":\"tool_use\",\"toolCallId\":\"tc2\",\"toolName\":\"Write\",\"toolParams\":{\"path\":\"b\"}}]}}\n\n"
+                + "data: {\"message\":{\"role\":\"ASSISTANT\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n\n"
+                + "data: [DONE]\n\n";
+        JSONObject parsed = CatPawAuth.parseTurn(crossFrameSse.getBytes(StandardCharsets.UTF_8));
+        JSONArray uses = parsed.optJSONArray("toolUses");
+        check(uses != null && uses.length() == 2
+                        && "tc1".equals(uses.getJSONObject(0).optString("id"))
+                        && "tc2".equals(uses.getJSONObject(1).optString("id"))
+                        && parsed.optBoolean("turnComplete"),
+                "A-034 parseTurn retains cross-frame native toolUses by id: " + parsed);
         check(CatPawToolBridge.prepare(user("hello"), null, "auto").length() == 1, "plain text path retained");
         System.out.println("CatPawToolBridgeOfflineTest passed");
     }

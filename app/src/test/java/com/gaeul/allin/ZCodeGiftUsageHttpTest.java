@@ -224,7 +224,10 @@ public final class ZCodeGiftUsageHttpTest {
         java.nio.file.Path ledgerDir = Files.createTempDirectory("gift-http-ledger-");
         UsageLedger.init(ledgerDir.toFile()); UsageLedger.setHooks(rows::add);
         try (Mock mock = new Mock()) {
-            Transport t = new Transport(mock); Gateway g = new Gateway(config(mock.port()), t); g.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
+            JSONObject mainCfg = config(mock.port());
+            mainCfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts")
+                    .put(new JSONObject().put("id", "paid-plan").put("enabled", true).put("token", "fixture-key").put("plan", "pro"));
+            Transport t = new Transport(mock); Gateway g = new Gateway(mainCfg, t); g.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
             try {
                 for (boolean messages : new boolean[]{false, true}) for (boolean streaming : new boolean[]{false, true}) for (String kind : new String[]{"full", "partial", "none"}) {
                     final boolean m = messages, s = streaming; final String k = kind;
@@ -326,7 +329,7 @@ public final class ZCodeGiftUsageHttpTest {
                         SyntheticTransport fake = new SyntheticTransport("refused");
                         Gateway disabled = new Gateway(cfg, fake);
                         int before = rows.size(), mockBefore = mock.calls.get();
-                        NanoHTTPD.Response result = disabled.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), null));
+                        NanoHTTPD.Response result = disabled.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), "fixture-gateway"));
                         try { check(result.getStatus().getRequestStatus() >= 400, "disabled fallback fails"); }
                         finally { result.close(); }
                         check(fake.summaries == 0 && fake.opens == 0 && mock.calls.get() == mockBefore, "disabled path must not call upstream");
@@ -336,7 +339,7 @@ public final class ZCodeGiftUsageHttpTest {
                 runCase("refused HTTP 200 is not replayed", failures, () -> {
                     SyntheticTransport fake = new SyntheticTransport("refused"); Gateway synthetic = new Gateway(config(mock.port()), fake);
                     int before = rows.size();
-                    NanoHTTPD.Response result = synthetic.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), null));
+                    NanoHTTPD.Response result = synthetic.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), "fixture-gateway"));
                     try { check(result.getStatus().getRequestStatus() == 405, "refusal returns 405"); } finally { result.close(); }
                     check(fake.opens == 1, "refusal must not retry dressed request"); verify(rows, before, 1, 405); fake.checkClosed();
                 });
@@ -383,17 +386,17 @@ public final class ZCodeGiftUsageHttpTest {
                     runCase("pre-handoff cleanup " + mode, failures, () -> {
                         SyntheticTransport fake = new SyntheticTransport(mode); Gateway synthetic = new Gateway(config(mock.port()), fake);
                         int before = rows.size();
-                        NanoHTTPD.Response result = synthetic.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(mode.equals("null-stream")), null));
+                        NanoHTTPD.Response result = synthetic.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(mode.equals("null-stream")), "fixture-gateway"));
                         try { check(result.getStatus().getRequestStatus() == 502, "failure returns 502"); } finally { result.close(); }
                         verify(rows, before, 1, 502); fake.checkClosed();
                     });
                 }
                 runCase("same-thread cleanup", failures, () -> {
                     mock.mode = "json-full"; mock.allowed = true; int before = rows.size();
-                    NanoHTTPD.Response first = g.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), null));
+                    NanoHTTPD.Response first = g.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), "fixture-gateway"));
                     try { check(first.getStatus().getRequestStatus() == 200, "direct gift status"); try (InputStream in = first.getData()) { read(in); } } finally { first.close(); }
                     verify(rows, before, 1, 200); mock.allowed = false; mock.mode = "generic"; before = rows.size();
-                    NanoHTTPD.Response next = g.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), null));
+                    NanoHTTPD.Response next = g.gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/chat/completions", "POST", body(false), "fixture-gateway"));
                     try { check(next.getStatus().getRequestStatus() == 200, "direct fallback status"); try (InputStream in = next.getData()) { read(in); } } finally { next.close(); }
                     for (UsageLedger.Row r : snapshot(rows, before)) check(!"gift".equals(r.ep), "same-thread gift state leaked"); idle(g);
                 });

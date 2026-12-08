@@ -136,26 +136,39 @@ final class ZCodeGift {
 
     // ===================== 本机环境（ZCode 客户端会报这些） =====================
 
+    /** 归一化架构名：统一 platform() 与 fullOsVersion() 口径（arm64 / x64） */
+    static String normalizedArch() {
+        String arch = System.getProperty("os.arch", "");
+        if (arch.contains("aarch64") || arch.contains("arm64")) return "arm64";
+        if (arch.contains("x86_64") || arch.contains("amd64")) return "x64";
+        return arch;
+    }
+
     /** 与插件 platform() 一致：linux-<arch>。gift 请求和 marketing 头用同一个口径。 */
     static String platform() {
-        String arch = System.getProperty("os.arch", "");
-        if (arch.contains("aarch64") || arch.contains("arm64")) arch = "arm64";
-        else if (arch.contains("x86_64") || arch.contains("amd64")) arch = "x64";
-        return "linux-" + arch;
+        return "linux-" + normalizedArch();
     }
 
     private static String osCategory() {
         return "linux";
     }
 
-    /** 对应 os.release()：Android 上是内核版本串 */
+    /** 对应 os.release()：Android 上是内核版本串，清洗非可见 ASCII 避免魔改 ROM 头异常 */
     private static String osRelease() {
-        return System.getProperty("os.version", "unknown");
+        String raw = System.getProperty("os.version", "unknown");
+        if (raw == null || raw.isEmpty()) return "unknown";
+        StringBuilder clean = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length() && clean.length() < 128; i++) {
+            char c = raw.charAt(i);
+            if (c >= 0x20 && c <= 0x7e) clean.append(c);
+        }
+        String out = clean.toString().trim();
+        return out.isEmpty() ? "unknown" : out;
     }
 
-    /** 对应 osVersion()：platform + " " + release() + " " + arch()（与 x-os-version 不同） */
-    private static String fullOsVersion() {
-        return "linux " + osRelease() + " " + System.getProperty("os.arch", "");
+    /** 对应 osVersion()：platform + " " + release() + " " + normalizedArch()（与 x-os-version 保持一致） */
+    static String fullOsVersion() {
+        return "linux " + osRelease() + " " + normalizedArch();
     }
 
     private static String locale() {
@@ -187,13 +200,24 @@ final class ZCodeGift {
                 + "\n - " + ZCodePrompt.ENV_UNTRUSTED_NOTE;
     }
 
-    /** 最前面那条 <system-reminder> 日期 turn，标签紧贴正文，前后不留空白 */
-    private static JSONObject contextPrefix() {
-        String body = ZCodePrompt.CTX_CURRENT_DATE_LINE.replace("{date}", today());
+    /** ZCode 4.x 前置 <system-reminder> meta user turn：环境 + 桌面上下文 + 模型归属 + 当天日期 */
+    private static JSONObject contextPrefix(String model, String provider) {
+        java.util.List<String> parts = new java.util.ArrayList<String>(4);
+        parts.add(environmentBlock());
+        parts.add(ZCodePrompt.DESKTOP_CONTEXT);
+        if (model != null && !model.isEmpty()) {
+            parts.add(ZCodePrompt.ENV_POWERED_BY_LINE.replace("{provider}", provider).replace("{model}", model));
+        }
+        parts.add(ZCodePrompt.CTX_CURRENT_DATE_LINE.replace("{date}", today()));
+        StringBuilder body = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) body.append("\n\n");
+            body.append(parts.get(i));
+        }
         JSONArray content = new JSONArray();
         JSONObject t = new JSONObject();
         t.put("type", "text");
-        t.put("text", "<system-reminder>" + body + "</system-reminder>");
+        t.put("text", "<system-reminder>\n" + body + "\n</system-reminder>");
         content.put(t);
         JSONObject m = new JSONObject();
         m.put("role", "user");
@@ -236,7 +260,7 @@ final class ZCodeGift {
      * 只改 system / messages / metadata.user_id / tools[].cache_control，其余字段原样保留。
      */
     static JSONObject dress(JSONObject body, String site, String model, String device, String session) {
-        String provider = "bigmodel".equals(site) ? "bigmodel-api" : "zai-api";
+        String provider = "bigmodel".equals(site) ? "account:bigmodel-start-plan" : "account:zai-start-plan";
         java.util.List<String> own = ownSystem(body);
 
         java.util.List<String> dynamic = new java.util.ArrayList<String>();
@@ -246,9 +270,9 @@ final class ZCodeGift {
             JSONObject tool=offeredTools.optJSONObject(i);
             if (tool!=null && "Skill".equals(tool.optString("name"))) { dynamic.add(ZCodePrompt.SESSION_GUIDANCE); break; }
         }
-        dynamic.add(environmentBlock());
-        if (model!=null && !model.isEmpty()) dynamic.add(ZCodePrompt.ENV_POWERED_BY_LINE.replace("{provider}",provider).replace("{model}",model));
         dynamic.add(ZCodePrompt.AFTER_ENVIRONMENT);
+        dynamic.add(ZCodePrompt.FINISHING_WORK);
+        dynamic.add(ZCodePrompt.MEMORY_NOTES);
         dynamic.addAll(own);
 
         StringBuilder joined = new StringBuilder();
@@ -268,10 +292,10 @@ final class ZCodeGift {
         sections.put(cachedText("\n\n" + joined));
         body.put("system", sections);
 
-        // 前面插日期 turn
+        // 前面插 ZCode 4.x <system-reminder> meta user turn
         JSONArray old = body.optJSONArray("messages");
         JSONArray msgs = new JSONArray();
-        msgs.put(contextPrefix());
+        msgs.put(contextPrefix(model, provider));
         for (int i = 0; old != null && i < old.length(); i++) msgs.put(old.opt(i));
         body.put("messages", msgs);
 
@@ -337,12 +361,83 @@ final class ZCodeGift {
     private static final OutboundLimiter limiter = new OutboundLimiter(1, 32);
     static {
         java.util.Map<String, OutboundLimiter.Policy> policies = new java.util.HashMap<>();
-        policies.put("zcode-gift", new OutboundLimiter.Policy(0, 0, 8, 16, 30000));
+        policies.put("zcode-gift", new OutboundLimiter.Policy(0, 0, 6, 16, 30000));
         limiter.configure(policies);
     }
-    static void resetCooldownForTests() { cooldown = new ZCodeRefusalPolicy(); }
+    static final long MODEL_QUOTA_COOLDOWN_MS = 60_000L;
+    private static final int MAX_MODEL_COOLDOWN_ENTRIES = 256;
+    private static final java.util.LinkedHashMap<String, Long> modelQuotaCooldowns =
+            new java.util.LinkedHashMap<String, Long>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
+                    return size() > MAX_MODEL_COOLDOWN_ENTRIES;
+                }
+            };
+    static void resetCooldownForTests() {
+        cooldown = new ZCodeRefusalPolicy();
+        synchronized (modelQuotaCooldowns) { modelQuotaCooldowns.clear(); }
+    }
     static void resetBusyForTests() { giftBusyHold.reset(); }
     static long busyHoldMillis() { return giftBusyHold.remainingMillis(); }
+    private static String modelQuotaKey(String account, String model) {
+        if (account == null || account.isEmpty() || model == null || model.trim().isEmpty()) return "";
+        return sha256Hex("zcode-gift-model-quota\0" + account + "\0" + model.trim().toLowerCase(Locale.ROOT));
+    }
+    static long modelQuotaHoldMillis(String jwt, String device, String model) {
+        return modelQuotaHoldMillis(jwt, device, model, "");
+    }
+    static long modelQuotaHoldMillis(String jwt, String device, String model, String stableAccount) {
+        return modelQuotaRemainingMillis(accountScope(jwt, device, stableAccount), model);
+    }
+    private static long modelQuotaRemainingMillis(String account, String model) {
+        String key = modelQuotaKey(account, model);
+        if (key.isEmpty()) return 0L;
+        long now = System.nanoTime();
+        synchronized (modelQuotaCooldowns) {
+            Long until = modelQuotaCooldowns.get(key);
+            if (until == null) return 0L;
+            long remNanos = until - now;
+            if (remNanos <= 0L) {
+                modelQuotaCooldowns.remove(key);
+                return 0L;
+            }
+            return (remNanos + 999_999L) / 1_000_000L;
+        }
+    }
+    private static void markModelQuotaCooldown(String account, String model) {
+        String key = modelQuotaKey(account, model);
+        if (key.isEmpty()) return;
+        long now = System.nanoTime();
+        long until = now + MODEL_QUOTA_COOLDOWN_MS * 1_000_000L;
+        synchronized (modelQuotaCooldowns) {
+            java.util.Iterator<java.util.Map.Entry<String, Long>> it = modelQuotaCooldowns.entrySet().iterator();
+            while (it.hasNext()) {
+                if (it.next().getValue() <= now) it.remove();
+            }
+            modelQuotaCooldowns.put(key, until);
+        }
+    }
+    /**
+     * Strictly identifies ZCode Start Plan HTTP 200 JSON envelopes carrying quota/plan codes 1005 or 1113.
+     * Rejects responses > 64 KiB or containing normal completion/usage fields to prevent false positives.
+     */
+    static String embeddedQuotaCode(String text) {
+        if (text == null || text.isEmpty() || text.length() > 65536) return null;
+        String trimmed = text.trim();
+        if (trimmed.isEmpty() || trimmed.charAt(0) != '{') return null;
+        try {
+            com.gaeul.allin.json.JSONTokener tokener = new com.gaeul.allin.json.JSONTokener(trimmed);
+            Object parsed = tokener.nextValue();
+            if (!(parsed instanceof JSONObject) || tokener.nextClean() != 0) return null;
+            JSONObject obj = (JSONObject) parsed;
+            for (String k : new String[]{"content", "choices", "usage", "candidates"}) {
+                if (obj.has(k) && !obj.isNull(k)) return null;
+            }
+            String code = safeBusinessCode(trimmed);
+            return ("1005".equals(code) || "1113".equals(code)) ? code : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
     static void setCooldownClockForTests(ZCodeRefusalPolicy.Clock clock) { cooldown = new ZCodeRefusalPolicy(clock); }
     static void setFixtureBase(String base) {
         if (base == null) { fixtureBase = null; return; }
@@ -357,11 +452,20 @@ final class ZCodeGift {
     }
     /** Only call for a request known to use gift; this may suppress unrelated plan routing. */
     static ZCodeRefusalPolicy.Hold hold(String jwt, String device, RequestContext ctx) {
-        NetworkPolicy.Snapshot network = ctx != null && ctx.network != null ? ctx.network : NetworkPolicy.capture();
-        return cooldown.before(POLICY_URL, accountScope(jwt, device), network.toJson().toString());
+        return hold(jwt, device, ctx, "");
     }
-    private static String accountScope(String jwt, String device) {
-        return jwt == null || jwt.trim().isEmpty() || device == null || device.trim().isEmpty() ? "" : jwt + "\0" + device;
+    static ZCodeRefusalPolicy.Hold hold(String jwt, String device, RequestContext ctx, String stableAccount) {
+        NetworkPolicy.Snapshot network = ctx != null && ctx.network != null ? ctx.network : NetworkPolicy.capture();
+        return cooldown.before(POLICY_URL, accountScope(jwt, device, stableAccount), network.toJson().toString());
+    }
+    static String accountScope(String jwt, String device) {
+        return accountScope(jwt, device, "");
+    }
+    static String accountScope(String jwt, String device, String stableAccount) {
+        boolean hasStable = stableAccount != null && !stableAccount.trim().isEmpty();
+        boolean hasCreds = jwt != null && !jwt.trim().isEmpty() && device != null && !device.trim().isEmpty();
+        if (!hasStable && !hasCreds) return "";
+        return ZCodeGiftBusyPolicy.accountKey(jwt, device, hasStable ? stableAccount.trim() : "");
     }
     private static void checkRead(HttpURLConnection conn, RequestContext ctx, int timeoutMs) throws java.io.IOException {
         if (ctx != null) {
@@ -381,7 +485,11 @@ final class ZCodeGift {
     }
     static Answer send(String jwt, String device, String site, String model,
                        JSONObject body, String session, int timeoutMs, RequestContext ctx) {
-        Stream stream = openStream(jwt, device, site, model, body, session, timeoutMs, true, ctx);
+        return send(jwt, device, site, model, body, session, timeoutMs, ctx, "");
+    }
+    static Answer send(String jwt, String device, String site, String model,
+                       JSONObject body, String session, int timeoutMs, RequestContext ctx, String stableAccount) {
+        Stream stream = openStream(jwt, device, site, model, body, session, timeoutMs, true, ctx, null, stableAccount);
         Answer out = new Answer();
         out.status=stream.status; out.body=stream.errorBody; out.refused=stream.refused; out.edge=stream.edge;
         out.held=stream.held; out.sent=stream.sent; out.retryAfterMillis=stream.retryAfterMillis;
@@ -733,12 +841,19 @@ final class ZCodeGift {
         if (ctx == null) ctx = new RequestContext("zcode-gift", null, 300000);
         try {
             NetworkPolicy.Snapshot network = ctx != null && ctx.network != null ? ctx.network : NetworkPolicy.capture();
-            String account = accountScope(jwt, device);
+            String account = accountScope(jwt, device, stableAccount);
             String scope = network.toJson().toString();
             ZCodeRefusalPolicy.Hold hold = cooldown.before(POLICY_URL, account, scope);
             if (hold != null) {
                 out.status=429; out.source="local_cooldown"; out.held=true; out.retryAfterMillis=hold.retryAfterMillis; out.classification=hold.kind;
                 out.errorBody=localError(hold.message, hold.retryAfterMillis); out.error="Local cooldown"; return out;
+            }
+            long modelCooldown = modelQuotaRemainingMillis(account, model);
+            if (modelCooldown > 0) {
+                out.status=429; out.source="local_cooldown"; out.held=true; out.retryAfterMillis=modelCooldown;
+                out.retryAfter=Long.toString((modelCooldown + 999L) / 1000L);
+                out.errorBody=localError("ZCode Start Plan model quota cooldown is active.", modelCooldown);
+                out.error="Local model cooldown"; return out;
             }
             long busyRemaining=giftBusyHold.remainingMillis();
             if (busyRemaining > 0) { localBusy(out,busyRemaining); return out; }
@@ -762,6 +877,13 @@ final class ZCodeGift {
             hold=cooldown.before(POLICY_URL,account,scope);
             if (hold != null) { out.status=429; out.source="local_cooldown"; out.held=true; out.retryAfterMillis=hold.retryAfterMillis;
                 out.classification=hold.kind; out.errorBody=localError(hold.message,hold.retryAfterMillis); out.error="Local cooldown"; return out; }
+            modelCooldown = modelQuotaRemainingMillis(account, model);
+            if (modelCooldown > 0) {
+                out.status=429; out.source="local_cooldown"; out.held=true; out.retryAfterMillis=modelCooldown;
+                out.retryAfter=Long.toString((modelCooldown + 999L) / 1000L);
+                out.errorBody=localError("ZCode Start Plan model quota cooldown is active.", modelCooldown);
+                out.error="Local model cooldown"; return out;
+            }
             String sid=sessionOf(session,device);
             JSONObject body=dressBody ? dress(new JSONObject(request.toString()),site,model,device,sid) : ZCodeRequestPolicy.marked(new JSONObject(request.toString()),device,sid);
             byte[] bytes=body.toString().getBytes("UTF-8");
@@ -773,6 +895,19 @@ final class ZCodeGift {
             while (true) {
             busyRemaining=giftBusyHold.remainingMillis();
             if (busyRemaining > 0) { localBusy(out,busyRemaining); return out; }
+            hold=cooldown.before(POLICY_URL,account,scope);
+            if (hold != null) {
+                out.status=429; out.source="local_cooldown"; out.held=true; out.retryAfterMillis=hold.retryAfterMillis;
+                out.classification=hold.kind; out.errorBody=localError(hold.message,hold.retryAfterMillis);
+                out.error="Local cooldown"; return out;
+            }
+            modelCooldown = modelQuotaRemainingMillis(account, model);
+            if (modelCooldown > 0) {
+                out.status=429; out.source="local_cooldown"; out.held=true; out.retryAfterMillis=modelCooldown;
+                out.retryAfter=Long.toString((modelCooldown + 999L) / 1000L);
+                out.errorBody=localError("ZCode Start Plan model quota cooldown is active.", modelCooldown);
+                out.error="Local model cooldown"; return out;
+            }
             out.status=0;out.errorBody="";out.businessCode=null;out.retryAfter=null;out.retryAfterMillis=0;
             String base=fixtureBase; conn=network.openHttp(base == null ? POLICY_URL : base + "/v1/messages");
             if (ctx != null) { ctx.attach(conn); ctx.check(); }
@@ -788,6 +923,7 @@ final class ZCodeGift {
             conn.setRequestProperty("X-Client-Timezone",timezone()); conn.setRequestProperty("X-ZCode-Agent","glm");
             conn.setRequestProperty("X-Platform",platform()); conn.setRequestProperty("X-Os-Category",osCategory());
             conn.setRequestProperty("X-Os-Version",osRelease()); conn.setRequestProperty("x-request-id",requestId);
+            if (device != null && !device.trim().isEmpty()) conn.setRequestProperty("X-Device-Mid", device.trim());
             conn.setRequestProperty("x-zcode-session-type","main"); conn.setRequestProperty("x-zcode-trace-id",traceId);
             conn.setRequestProperty("x-zcode-query-source","main_turn"); conn.setRequestProperty("x-session-id",sid);
             if (!queryId.isEmpty()) conn.setRequestProperty("x-query-id",queryId);
@@ -822,6 +958,16 @@ final class ZCodeGift {
                         continue;
                     }
                 }
+                if (complete != null && !hasUsage(new JSONObject(complete))
+                        && ("1005".equals(out.businessCode) || "1113".equals(out.businessCode))) {
+                    markModelQuotaCooldown(account, model);
+                    out.status = 429;
+                    out.source = "upstream";
+                    out.retryAfterMillis = Math.max(out.retryAfterMillis, MODEL_QUOTA_COOLDOWN_MS);
+                    out.retryAfter = Long.toString((out.retryAfterMillis + 999L) / 1000L);
+                    out.error = "HTTP 429";
+                    return out;
+                }
                 out.classification=cooldown.observe(POLICY_URL,account,scope,out.status,data == null ? null : out.errorBody);
                 out.refused=out.classification==ZCodeRefusalPolicy.Kind.ACCOUNT || out.classification==ZCodeRefusalPolicy.Kind.EDGE;
                 out.edge=out.classification==ZCodeRefusalPolicy.Kind.EDGE; out.error="HTTP " + out.status; return out;
@@ -841,6 +987,20 @@ final class ZCodeGift {
                 if (data.length <= 65536 && ZCodeRefusalPolicy.classify(405,text)==ZCodeRefusalPolicy.Kind.ACCOUNT) {
                     out.status=405; out.errorBody=text; out.businessCode=safeBusinessCode(text); out.classification=cooldown.observe(POLICY_URL,account,scope,405,text);
                     out.refused=true; out.error="HTTP 405"; return out;
+                }
+                if (out.status == 200 && data.length <= 65536) {
+                    String quotaCode = embeddedQuotaCode(text);
+                    if (quotaCode != null) {
+                        markModelQuotaCooldown(account, model);
+                        out.status = 429;
+                        out.source = "upstream";
+                        out.businessCode = quotaCode;
+                        out.errorBody = text;
+                        out.retryAfterMillis = MODEL_QUOTA_COOLDOWN_MS;
+                        out.retryAfter = Long.toString(MODEL_QUOTA_COOLDOWN_MS / 1000L);
+                        out.error = "HTTP 429";
+                        return out;
+                    }
                 }
                 input=new java.io.ByteArrayInputStream(data);
             }

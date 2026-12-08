@@ -36,7 +36,7 @@ public final class RequestTimingOfflineTest {
         clock.addAndGet(1001);check(!b.tryStart()&&b.attempts()==1,"slow first attempt no further candidate");
         c=new RequestContext("fixture",null,900000);check(!c.isCancelled(),"attempt expiry does not cancel request");c.close();
         b=new CommercialKeyPool.Budget(clock::get,2,1000);clock.addAndGet(1001);check(!b.tryStart(),"existing immediate constructor unchanged");
-        ContextGuard.Config guard=ContextGuard.Config.fromJson(null);check(guard.requestTimeoutSeconds==120&&guard.connectTimeoutSeconds==30,"idle/connect unchanged");
+        ContextGuard.Config guard=ContextGuard.Config.fromJson(null);check(guard.requestTimeoutSeconds==180&&guard.connectTimeoutSeconds==30,"idle/connect unchanged");
     }
     static void saving() throws Exception {
         Path dir=Files.createTempDirectory("request-timing-config");

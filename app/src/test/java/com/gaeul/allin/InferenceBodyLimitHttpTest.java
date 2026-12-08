@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets;
 
 /** Synthetic upstream replies through the real HTTP gateway and routing loop. */
 public final class InferenceBodyLimitHttpTest {
-    private static final int JSON_LIMIT = 8 * 1024 * 1024;
+    private static final int JSON_LIMIT = BoundedResponse.MAX_BYTES;
     private static final int ERROR_LIMIT = 64 * 1024;
     private static final String LIMIT_MESSAGE = "Upstream response body exceeds the gateway limit";
     private static final String RESPONSES = "{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}";

@@ -361,14 +361,19 @@ public final class QoderFailurePolicy {
         java.util.regex.Matcher rangeMatch = RANGE.matcher(said);
         boolean rangeFailure = rangeMatch.find();
         boolean vendorFailure = !rangeFailure && VENDOR_FAILED.matcher(said).find();
-        int status; String kind; String message; int retry = 0; boolean lapsed = false;
+        int status; String kind; String message; String errorType = ""; int retry = 0; boolean lapsed = false;
+        boolean contentFilter406 = "406".equals(found) || (answered == 406 && found.isEmpty());
         if (queued) {
             status = 503; kind = "queue"; message = "Qoder queued the request; try again later";
             double n = queue == null ? 0.0d : queue.optDouble("retryAfterSeconds", 0.0d);
             retry = (Double.isNaN(n) || Double.isInfinite(n) || n <= 0.0d) ? 30 : (int) Math.min(3600.0d, Math.ceil(n));
         }
         else if (QUOTA.contains(found)) { status = 429; kind = "quota"; message = "Qoder usage limit reached"; }
-        else if (REQUEST.contains(found) || (answered == 406 && found.isEmpty())) { status = 400; kind = "request"; message = "Qoder refused the request"; }
+        else if (contentFilter406) {
+            status = 400; kind = "request"; errorType = "content_filter";
+            message = "Qoder content filter blocked the request; please start a new conversation";
+        }
+        else if (REQUEST.contains(found)) { status = 400; kind = "request"; message = "Qoder refused the request"; }
         else if (rangeFailure) { status = 400; kind = "request"; message = "Qoder refused the request max_tokens"; }
         else if (vendorFailure) { status = 502; kind = "upstream"; message = "Qoder upstream provider failed"; }
         // (:1651) The lapsed sign-in is the answered status and nothing else, and this branch is the
@@ -383,6 +388,7 @@ public final class QoderFailurePolicy {
         JSONObject out = new JSONObject();
         out.put("error", message); out.put("status", status); out.put("upstream_status", upstreamStatus);
         out.put("qoder_code", found); out.put("error_kind", kind);
+        if (!errorType.isEmpty()) out.put("error_type", errorType);
         out.put("lapsed", lapsed);
         if (retry > 0) out.put("retry_after", retry);
         return out;

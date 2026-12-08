@@ -38,6 +38,7 @@ final class AccountTransferController {
     private String provider="";
     private PendingExport waitingExport;
     private boolean writingExport;
+    private boolean restoredPending;
     private byte[] expectedHash;
     private JSONObject snapshot;
     private AccountTransferCodec.Document document;
@@ -51,7 +52,29 @@ final class AccountTransferController {
         if(retained==null&&(documentName==null||documentName.isEmpty()))return;
         waitingExport=retained!=null?retained:new PendingExport(documentName,null);
         awaitingRequest=EXPORT_DOCUMENT;
+        restoredPending=true;
         busy=true;generation++;secureWindow();
+    }
+    /** Android delivers pending onActivityResult BEFORE onResume; if restoredPending is still set on resume, the SAF callback was dropped. */
+    void onActivityResumed() {
+        if(destroyed||!busy||!restoredPending||writingExport||awaitingRequest!=EXPORT_DOCUMENT)return;
+        if(android.os.Build.VERSION.SDK_INT>=24 && activity.isInMultiWindowMode())return;
+        finish();
+        message("导出已中断，请重新导出");
+    }
+    private boolean showDialog(long ticket, AlertDialog next) {
+        if(!active(ticket)||activity.isFinishing()||activity.isDestroyed()) {
+            finish();
+            return false;
+        }
+        dialog=next;
+        try {
+            dialog.show();
+            return true;
+        } catch(RuntimeException failed) {
+            finish();
+            return false;
+        }
     }
     private void secureWindow() {
         hadSecure=(activity.getWindow().getAttributes().flags&WindowManager.LayoutParams.FLAG_SECURE)!=0;
@@ -82,22 +105,22 @@ final class AccountTransferController {
             labels[i]=e.provider+" · "+e.label()+(e.value.optBoolean("enabled",true)&&!e.value.optBoolean("off",false)?"":" [停用]");
             checked[i]=provider.equals(e.provider);
         }
-        dialog=new AlertDialog.Builder(activity).setTitle("导出账号 · 可跨供应商多选")
+        AlertDialog next=new AlertDialog.Builder(activity).setTitle("导出账号 · 可跨供应商多选")
                 .setMultiChoiceItems(labels,checked,(d,which,on)->checked[which]=on)
                 .setNegativeButton("取消",(d,w)->finish()).setPositiveButton("继续",null)
                 .setOnCancelListener(d->finish()).create();
-        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+        next.setOnShowListener(d->next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             Set<Integer> choice=new LinkedHashSet<>();for(int i=0;i<checked.length;i++)if(checked[i])choice.add(entries.get(i).index);
             if(choice.isEmpty()){message("请至少选择一个账号");return;}
-            selected=choice;dialog.dismiss();confirmExport(ticket);
-        }));dialog.show();
+            selected=choice;next.dismiss();confirmExport(ticket);
+        }));showDialog(ticket,next);
     }
     private void confirmExport(long ticket) {
         if(!active(ticket))return;
-        dialog=new AlertDialog.Builder(activity).setTitle("保存账号JSON文件")
+        showDialog(ticket,new AlertDialog.Builder(activity).setTitle("保存账号JSON文件")
                 .setMessage("将导出所选 "+selected.size()+" 条账号/密钥。\n\nJSON包含完整登录凭据，相当于账号钥匙；请只保存到自己的可信位置，不要发到群聊或公开仓库。\n\n迁移后建议停用旧设备对应账号，避免两台设备同时续期。")
                 .setNegativeButton("取消",(d,w)->finish()).setPositiveButton("选择保存位置",(d,w)->prepareExport(ticket))
-                .setOnCancelListener(d->finish()).create();dialog.show();
+                .setOnCancelListener(d->finish()).create());
     }
     private void prepareExport(long ticket) {
         final JSONObject original=snapshot;
@@ -140,6 +163,7 @@ final class AccountTransferController {
             return true;
         }
         awaitingRequest=0;
+        restoredPending=false;
         Uri uri=data==null?null:data.getData();
         if(result!=Activity.RESULT_OK||uri==null){finish();message("已取消，账号未改动");return true;}
         if(!"content".equals(uri.getScheme())){finish();message("请选择系统文件管理器提供的文档");return true;}
@@ -163,7 +187,7 @@ final class AccountTransferController {
                 int count=request.selection.size();
                 JSONObject summary=new JSONObject().put("action","export").put("ok",true).put("saved",count);
                 ui(ticket,()->{finish();message("已保存并校验 "+count+" 条账号/密钥到JSON文件");listener.completed(summary);});
-            } catch(Exception failure) {
+            } catch(Throwable failure) {
                 boolean removed=request!=null&&AccountExportDocument.removeOwnedEmpty(resolver,uri,request.name);
                 String detail=failure instanceof AccountTransferCodec.TransferException?failure.getMessage():"账号 JSON 未能保存并校验，请检查存储位置后重试";
                 String hint=removed?"。本次创建的空文件已清理。":"。如有本次生成的空文件或不完整文件，请手动删除后重试。";
@@ -188,11 +212,11 @@ final class AccountTransferController {
     private void offerUnknown(long ticket) {
         int count=0;for(AccountTransferCodec.Entry e:document.entries)if(e.provider.isEmpty())count++;
         if(count==0){previewImport(ticket);return;}
-        dialog=new AlertDialog.Builder(activity).setTitle("有 "+count+" 条记录无法确定供应商")
+        showDialog(ticket,new AlertDialog.Builder(activity).setTitle("有 "+count+" 条记录无法确定供应商")
                 .setMessage("已识别的记录可正常导入。未知记录不会被自动塞入当前供应商。可逐条指定，或跳过后继续预览。")
                 .setPositiveButton("逐条指定",(d,w)->assignNext(ticket,0))
                 .setNeutralButton("跳过未知项",(d,w)->previewImport(ticket))
-                .setNegativeButton("取消",(d,w)->finish()).setOnCancelListener(d->finish()).create();dialog.show();
+                .setNegativeButton("取消",(d,w)->finish()).setOnCancelListener(d->finish()).create());
     }
     private void assignNext(long ticket,int from) {
         if(!active(ticket))return;
@@ -202,10 +226,10 @@ final class AccountTransferController {
         List<String> ids=new ArrayList<>();
         com.gaeul.allin.json.JSONArray ps=snapshot.optJSONArray("providers");
         for(int i=0;ps!=null&&i<ps.length();i++){JSONObject p=ps.optJSONObject(i);if(p!=null&&AccountTransferCodec.PROVIDERS.contains(p.optString("id")))ids.add(p.getString("id"));}
-        dialog=new AlertDialog.Builder(activity).setTitle("指定供应商 · "+entry.label())
+        showDialog(ticket,new AlertDialog.Builder(activity).setTitle("指定供应商 · "+entry.label())
                 .setItems(ids.toArray(new String[0]),(d,which)->{AccountTransferCodec.assign(entry,ids.get(which));assignNext(ticket,at+1);})
                 .setNegativeButton("跳过此条",(d,w)->assignNext(ticket,at+1))
-                .setNeutralButton("返回预览",(d,w)->previewImport(ticket)).setOnCancelListener(d->previewImport(ticket)).create();dialog.show();
+                .setNeutralButton("返回预览",(d,w)->previewImport(ticket)).setOnCancelListener(d->previewImport(ticket)).create());
     }
     private void previewImport(long ticket) {
         if(!active(ticket))return;
@@ -221,25 +245,26 @@ final class AccountTransferController {
             AccountTransferPlan.Row r=rows.get(i);labels[i]=r.text();checked[i]="new".equals(r.action);
             if("new".equals(r.action))added++;else if("update".equals(r.action))updates++;else skipped++;
         }
-        dialog=new AlertDialog.Builder(activity).setTitle("导入预览：新增"+added+" / 待更新"+updates+" / 跳过"+skipped)
+        AlertDialog next=new AlertDialog.Builder(activity).setTitle("导入预览：新增"+added+" / 待更新"+updates+" / 跳过"+skipped)
                 .setMultiChoiceItems(labels,checked,(d,which,on)->{
                     if(!rows.get(which).selectable()){checked[which]=false;((AlertDialog)d).getListView().setItemChecked(which,false);message("此条不可导入："+rows.get(which).reason);}
                     else checked[which]=on;
                 }).setNegativeButton("取消",(d,w)->finish()).setPositiveButton("导入所选",null)
                 .setOnCancelListener(d->finish()).create();
-        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+        next.setOnShowListener(d->next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             Set<Integer> choice=new LinkedHashSet<>();int replacing=0;
             for(int i=0;i<rows.size();i++)if(checked[i]&&rows.get(i).selectable()){choice.add(rows.get(i).entry.index);if("update".equals(rows.get(i).action))replacing++;}
             if(choice.isEmpty()){message("请勾选可导入记录；重复项无需再次导入");return;}
-            selected=choice;dialog.dismiss();confirmImport(ticket,replacing);
-        }));dialog.show();
+            selected=choice;next.dismiss();confirmImport(ticket,replacing);
+        }));showDialog(ticket,next);
     }
     private void confirmImport(long ticket,int updates) {
-        dialog=new AlertDialog.Builder(activity).setTitle(updates>0?"确认更新现有账号":"确认导入账号")
+        if(!active(ticket))return;
+        showDialog(ticket,new AlertDialog.Builder(activity).setTitle(updates>0?"确认更新现有账号":"确认导入账号")
                 .setMessage("将保存 "+selected.size()+" 条记录"+(updates>0?"，其中 "+updates+" 条会更新同一身份的现有账号资料":"")+"。\n\n不删除其他账号，不改网关口令和路由。导入不会验证登录有效性、发起推理或领取；迁移当日保留签到防重复保护。\n\n过期、缺少资料或设备绑定不兼容时仍可能需要重新授权。")
                 .setNegativeButton("返回预览",(d,w)->previewImport(ticket))
                 .setPositiveButton(updates>0?"确认更新并导入":"确认导入",(d,w)->commitImport(ticket,updates>0))
-                .setOnCancelListener(d->previewImport(ticket)).create();dialog.show();
+                .setOnCancelListener(d->previewImport(ticket)).create());
     }
     private void commitImport(long ticket,boolean updates) {
         final Set<Integer> choice=new LinkedHashSet<>(selected);final byte[] hash=expectedHash.clone();
@@ -266,7 +291,7 @@ final class AccountTransferController {
         if(!active(ticket))return;
         pending=worker.submit(()->{
             try { task.run(); }
-            catch(Exception failure) {
+            catch(Throwable failure) {
                 String text=failure instanceof IllegalArgumentException?failure.getMessage():"操作未完成：请检查文件内容、存储权限；账号刚有变化时请重新预览。";
                 // Parser/storage exception bodies can contain private document content. Only
                 // our codec's explicitly generated safe failures may enter a user-facing label.
@@ -279,7 +304,7 @@ final class AccountTransferController {
     private static void clear(byte[] bytes) { if(bytes!=null)Arrays.fill(bytes,(byte)0); }
     private void finish() {
         synchronized(ownership) {
-            busy=false;awaitingRequest=0;waitingExport=null;writingExport=false;generation++;clear(expectedHash);expectedHash=null;snapshot=null;
+            busy=false;awaitingRequest=0;restoredPending=false;waitingExport=null;writingExport=false;generation++;clear(expectedHash);expectedHash=null;snapshot=null;
             if(document!=null)document.entries.clear();document=null;selected.clear();
             if(dialog!=null){dialog.dismiss();dialog=null;}
             if(!hadSecure)activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);

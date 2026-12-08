@@ -36,7 +36,7 @@ final class EncryptedConfigBackup {
     static final int VERSION_1 = 1, VERSION_2 = 2;
     static final short FLAG_HAS_PROTECTION = 1;
     static final int MAX_BACKUP_BYTES = HEADER_BYTES + MAX_MANIFEST_BYTES + MAX_CONFIG_BYTES + MAX_PROTECTION_BYTES + 16 + TAG_BYTES;
-    static final int MAX_DEPTH = 48, MAX_NODES = 100000;
+    static final int MAX_DEPTH = 64, MAX_NODES = 500000;
     private static final int MAGIC = 0x4149424b; // AIBK
     private EncryptedConfigBackup() {}
 

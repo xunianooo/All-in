@@ -15,8 +15,8 @@ android {
         applicationId 'com.gaeul.allin'
         minSdk 24
         targetSdk 34
-        versionCode 214
-        versionName '1.3.0-test'
+        versionCode 254
+        versionName '1.3.1-test'
         testInstrumentationRunner 'com.gaeul.allin.RepairInstrumentation'
     }
 
@@ -59,6 +59,7 @@ android {
         // Release builds must pass lint; suppressions need a local, documented reason.
         checkReleaseBuilds true
         abortOnError true
+        fatal 'NewApi'
     }
 }
 
@@ -224,6 +225,7 @@ def offlineTestMains = [
         'com.gaeul.allin.NativeRecoveryHttpTest',
         'com.gaeul.allin.ProviderCatalogCommitOfflineTest',
         'com.gaeul.allin.AccountTokenCoordinatorOfflineTest',
+        'com.gaeul.allin.PlanBSharedRefreshOfflineTest',
         'com.gaeul.allin.ProviderTokenCandidateOfflineTest',
         'com.gaeul.allin.TokenPersistenceGatewayOfflineTest',
         'com.gaeul.allin.AccountSelectionGatewayOfflineTest',
@@ -274,6 +276,7 @@ def offlineTestMains = [
         'com.gaeul.allin.GatewayWiringAuditHttpTest',
         'com.gaeul.allin.ClineRoutingPolicyOfflineTest',
         'com.gaeul.allin.ClineAuthRefreshFenceOfflineTest',
+        'com.gaeul.allin.RaccoonCommitInFlightOfflineTest',
         'com.gaeul.allin.ClientFingerprintOfflineTest',
         'com.gaeul.allin.CommercialToolSchemaPreservationOfflineTest',
         'com.gaeul.allin.ZCodeRequestPolicyOfflineTest',
@@ -360,6 +363,9 @@ def offlineTestMains = [
         'com.gaeul.allin.RecoveryPolicyTest',
         'com.gaeul.allin.ForegroundServicePolicyTest',
         'com.gaeul.allin.GatewayReleaseHardeningOfflineTest',
+        'com.gaeul.allin.GatewayFenceInterleavingOfflineTest',
+        'com.gaeul.allin.GatewayFenceSharedAcceptanceOfflineTest',
+        'com.gaeul.allin.RefreshFenceDirectoryCoordinatorOfflineTest',
         'com.gaeul.allin.QoderCatalogBudgetHttpTest',
         'com.gaeul.allin.AntigravitySendOutcomeOfflineTest',
         'com.gaeul.allin.AntigravityRefreshSendOutcomeOfflineTest',
@@ -387,6 +393,11 @@ def offlineTestMains = [
         'com.gaeul.allin.Batch2CompatibilityAndRetryHttpTest',
         'com.gaeul.allin.WorkBuddyPlugin0254ParityOfflineTest',
         'com.gaeul.allin.UsageCsvExportOfflineTest',
+        'com.gaeul.allin.RootKeepAliveOfflineTest',
+        'com.gaeul.allin.UpstreamBatch12HardeningOfflineTest',
+        'com.gaeul.allin.LimitRelaxationAndStressOfflineTest',
+        'com.gaeul.allin.Batch3BLeanHardeningOfflineTest',
+        'com.gaeul.allin.Audit214To221FixOfflineTest',
 ]
 
 def mainClassesDir = provider { tasks.named('compileReleaseJavaWithJavac', JavaCompile).get().destinationDirectory.get() }
@@ -433,7 +444,7 @@ def offlineTestTasks = offlineTestMains.collect { name ->
         if (simple == 'AntigravityRequestParityOfflineTest') args rootProject.file('tests/fixtures/antigravity-request-oracle-0.2.1.json').absolutePath
         if (simple == 'ProviderStreamContractHttpTest') args rootProject.file('tests/fixtures/provider-stream-oracles-20261113.json').absolutePath
         if (simple == 'ProviderUpstreamParityOfflineTest') args rootProject.file('tests/fixtures/provider-upstream-20261113.json').absolutePath, rootProject.file('tests/fixtures/antigravity-protocol-0.2.1.json').absolutePath
-        if (simple == 'ZCodePromptParityOfflineTest') args rootProject.file('tests/fixtures/zcode-prompt-3.17.2.json').absolutePath
+        if (simple == 'ZCodePromptParityOfflineTest') args rootProject.file('tests/fixtures/zcode-prompt-4.1.2.json').absolutePath
     }
 }
 

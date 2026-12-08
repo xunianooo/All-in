@@ -4,8 +4,17 @@ import java.io.File;
 import java.io.IOException;
 
 /** Windows-only build/test support. JNA is a test runtime dependency, never shipped in the APK. */
+@android.annotation.TargetApi(26)
 final class DesktopDurableReplace {
     private DesktopDurableReplace() {}
+
+    private static String extendedPath(File file) {
+        String path = file.toPath().toAbsolutePath().normalize().toString();
+        if (path.startsWith("\\\\?\\")) return path;
+        if (path.startsWith("\\\\")) return "\\\\?\\UNC\\" + path.substring(2);
+        return "\\\\?\\" + path;
+    }
+
     static void replace(File source, File target) throws IOException {
         if (File.separatorChar != '\\' || AtomicConfigFile.isAndroidRuntime(System.getProperty("java.vm.name", "")))
             throw new IOException("Windows write-through replacement is not available");
@@ -19,8 +28,8 @@ final class DesktopDurableReplace {
             Object kernel=library.getMethod("getInstance",String.class).invoke(null,"kernel32");
             int convention=function.getField("ALT_CONVENTION").getInt(null);
             Object move=library.getMethod("getFunction",String.class,int.class).invoke(kernel,"MoveFileExW",convention);
-            Object from=wide.getConstructor(String.class).newInstance(source.getAbsolutePath());
-            Object to=wide.getConstructor(String.class).newInstance(target.getAbsolutePath());
+            Object from=wide.getConstructor(String.class).newInstance(extendedPath(source));
+            Object to=wide.getConstructor(String.class).newInstance(extendedPath(target));
             int result=(Integer)function.getMethod("invokeInt",Object[].class).invoke(move,(Object)new Object[]{from,to,0x1|0x8});
             if(result==0) {
                 int code=(Integer)Class.forName("com.sun.jna.Native").getMethod("getLastError").invoke(null);

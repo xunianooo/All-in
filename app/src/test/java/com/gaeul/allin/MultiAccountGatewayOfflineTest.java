@@ -28,7 +28,8 @@ public final class MultiAccountGatewayOfflineTest {
     static Object target(GatewayServer gateway,String model)throws Exception{return invoke(gateway,"buildTarget",new Class[]{String.class},model);}
     static Object field(Object value,String name)throws Exception{Field f=value.getClass().getDeclaredField(name);f.setAccessible(true);return f.get(value);}
     static JSONObject post(GatewayServer gateway,String path,JSONObject input)throws Exception {
-        NanoHTTPD.Response response=gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1",path,"POST",input.toString(),null));
+        String inferenceKey = GatewayAccessPolicy.model(path) ? "fixture-inference" : null;
+        NanoHTTPD.Response response=gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1",path,"POST",input.toString(),inferenceKey));
         try {JSONObject result=new JSONObject(ResponsesGatewayOfflineTest.read(response.getData()));result.put("_http",response.getStatus().getRequestStatus());return result;}
         finally{response.close();}
     }

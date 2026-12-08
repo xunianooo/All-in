@@ -48,7 +48,7 @@ public final class ZCodeToolSearchOfflineTest {
         ok(java.util.Arrays.equals(first, received));
         String[] invalid = {"data: {\"content_block\":{\"type\":\"tool_use\",\"name\":\"ToolSearchTool\"\n\n", "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\"}}\n\n"};
         for (String bad : invalid) { InputStream is = r.restoreStream(new ByteArrayInputStream(bad.getBytes(StandardCharsets.UTF_8)), true); try { is.read(); throw new AssertionError("malformed event accepted"); } catch (IOException expected) {} try { is.read(); throw new AssertionError("failure not sticky"); } catch (IOException expected) {} }
-        byte[] huge = new byte[1024 * 1024 + 1]; java.util.Arrays.fill(huge, (byte)'x');
+        byte[] huge = new byte[8 * 1024 * 1024 + 1]; java.util.Arrays.fill(huge, (byte)'x');
         InputStream tooBig = r.restoreStream(new ByteArrayInputStream(huge), true);
         try { tooBig.read(); throw new AssertionError("oversize event accepted"); } catch (IOException expected) {}
         try { tooBig.read(); throw new AssertionError("oversize failure not sticky"); } catch (IOException expected) {}

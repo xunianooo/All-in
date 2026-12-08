@@ -41,8 +41,8 @@ final class GatewayAuthKeyHolder {
             JSONObject c = new JSONObject(new String(bo.toByteArray(), "UTF-8"));
             JSONObject server = c.optJSONObject("server");
             String k = server == null ? "" : server.optString("authKey", "").trim();
-            cached = k;
-            return k;
+            cached = GatewayManagementCredential.matches(k) ? "" : k;
+            return cached;
         } catch (Throwable e) {
             return "";
         } finally {

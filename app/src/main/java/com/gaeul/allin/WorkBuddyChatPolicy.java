@@ -148,7 +148,12 @@ public final class WorkBuddyChatPolicy {
 
     private static void fitSchemaSyntax(Object value,int depth){
         if(depth>MAX_SCHEMA_DEPTH)return;if(value instanceof JSONArray){JSONArray a=(JSONArray)value;for(int i=0;i<a.length();i++)fitSchemaSyntax(a.opt(i),depth+1);return;}if(!(value instanceof JSONObject))return;
-        JSONObject s=(JSONObject)value;Object p=s.opt("pattern");if(p instanceof String)s.put("pattern",escapeNul((String)p));Object items=s.opt("items");
+        JSONObject s=(JSONObject)value;Object p=s.opt("pattern");
+        if(p instanceof String) {
+            if("^[^\\uD800-\\uDFFF]*$".equals(p)) s.remove("pattern");
+            else s.put("pattern",escapeNul((String)p));
+        }
+        Object items=s.opt("items");
         if(items instanceof JSONArray){JSONArray old=(JSONArray)items,valid=new JSONArray();for(int i=0;i<old.length();i++){Object item=old.opt(i);if(item instanceof JSONObject||item instanceof JSONArray)valid.put(item);}Object replacement=valid.length()==0?new JSONObject():valid.length()==1?valid.opt(0):new JSONObject().put("anyOf",valid);s.put("items",replacement);s.remove("additionalItems");}
         for(Iterator<String> it=s.keys();it.hasNext();)fitSchemaSyntax(s.opt(it.next()),depth+1);
     }

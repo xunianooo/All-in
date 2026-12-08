@@ -357,6 +357,26 @@ public class LoginActivity extends Activity {
         }
 
         webView.setWebViewClient(new WebViewClient() {
+            @android.annotation.TargetApi(26)
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                if (view != webView) return true;
+                synchronized (loginWork) {
+                    loginDestroyed = true;
+                }
+                mainHandler.removeCallbacksAndMessages(null);
+                webView = null;
+                if (view.getParent() instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) view.getParent()).removeView(view);
+                }
+                view.destroy();
+                if (!isFinishing() && !isDestroyed()) {
+                    Toast.makeText(LoginActivity.this, "登录页面渲染已中断，请重新打开登录页面", Toast.LENGTH_LONG).show();
+                    finish();
+                }
+                return true;
+            }
+
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
@@ -470,7 +490,7 @@ public class LoginActivity extends Activity {
             android.webkit.WebStorage.getInstance().deleteAllData();
             CookieManager.getInstance().removeAllCookies(done -> {
                 CookieManager.getInstance().flush();
-                session.start();
+                if (!isFinishing() && !isDestroyed()) session.start();
             });
             return;
         }

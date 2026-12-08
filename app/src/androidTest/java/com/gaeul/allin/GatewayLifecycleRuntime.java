@@ -3,6 +3,7 @@ package com.gaeul.allin;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -75,6 +76,8 @@ final class GatewayLifecycleRuntime {
             GatewayService first = awaitOwner(current, null);
             require(first != null, "initial service was not created");
             GatewayServer old = awaitHealthy(server, first);
+            require(!old.listenPlan().loopback() && GatewayService.lanManagementPort() == old.getListeningPort(),
+                    "active wildcard listener exposes its live LAN management port");
             checkPanelRoutes(tests, target, activity);
             GatewayService next;
             synchronized (engine) {
@@ -83,7 +86,8 @@ final class GatewayLifecycleRuntime {
                 awaitMain(main);
                 require(pending.get() == 1 && old.isAlive() && !GatewayService.isRunning(),
                         "old listener retained until serialized stop, detached from health");
-                target.startForegroundService(service);
+                if (Build.VERSION.SDK_INT >= 26) target.startForegroundService(service);
+                else target.startService(service);
                 next = awaitOwner(current, null);
                 awaitMain(main);
                 require(next != null && next != first && GatewayService.isForegroundStarted(), "replacement reaches foreground");
@@ -108,10 +112,62 @@ final class GatewayLifecycleRuntime {
             require(GatewayService.accountTransferBackend(target).readConfig().length > 0,
                     "account transfer becomes available after the stop");
             restoreAcrossRestart(target, service, current, server, pending, main, next, fresh);
-            return "ANDROID_GATEWAY_LIFECYCLE_PASS main loop responsive, listener serialized, transfer gated, in-flight restore recovered";
+            require(GatewayService.lanManagementPort() == 0, "loopback listener exposes no LAN management port");
+            Field panelField = MainActivity.class.getDeclaredField("webView");
+            panelField.setAccessible(true);
+            WebView panel = (WebView) panelField.get(activity);
+            PanelRefreshRuntime.awaitScript(tests, panel, "window.AllInNative.copyManagementPanelLink() === false");
+            verifyManagementRotation(target, (GatewayServer) server.get(current.get(null)));
+            return "ANDROID_GATEWAY_LIFECYCLE_PASS serialized restart, loopback link refused, management key durably rotated";
         } finally {
             target.stopService(service);
             tests.runOnMainSync(activity::finish);
+        }
+    }
+
+    private static void verifyManagementRotation(Context target, GatewayServer gateway) throws Exception {
+        Field field = GatewayServer.class.getDeclaredField("configJson");
+        field.setAccessible(true);
+        String oldManagement = GatewayManagementCredential.get();
+        require(!oldManagement.isEmpty(), "isolated management credential initialized");
+        synchronized (gateway) {
+            ((JSONObject) field.get(gateway)).getJSONObject("server").put("authKey", oldManagement);
+        }
+        require(gateway.managementAccessQuarantined(), "legacy credential collision quarantined");
+        HttpURLConnection configure = (HttpURLConnection) new URL("http://127.0.0.1:3425/api/server-key").openConnection();
+        try {
+            configure.setConnectTimeout(2500);
+            configure.setReadTimeout(3500);
+            configure.setRequestMethod("POST");
+            configure.setDoOutput(true);
+            configure.setRequestProperty("X-All-In-Management", oldManagement);
+            configure.setRequestProperty("Content-Type", "application/json");
+            try (java.io.OutputStream output = configure.getOutputStream()) {
+                output.write(new JSONObject().put("authKey", "fixture-independent-key").toString()
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            require(configure.getResponseCode() == 200, "local inference key recovery succeeded");
+        } finally {
+            configure.disconnect();
+        }
+        require(GatewayManagementCredential.quarantined() && GatewayManagementCredential.matches(oldManagement),
+                "old management key is retained until explicit rotation and LAN remains blocked");
+        GatewayManagementCredential.init(null);
+        GatewayManagementCredential.init(target.getFilesDir());
+        require(GatewayManagementCredential.quarantined(), "Android reload keeps the quarantine after inference recovery");
+        require(GatewayService.rotateQuarantinedManagementCredential(), "Android atomically replaced and synced the credential");
+        GatewayManagementCredential.init(null);
+        GatewayManagementCredential.init(target.getFilesDir());
+        require(!GatewayManagementCredential.matches(oldManagement) && !GatewayManagementCredential.quarantined(),
+                "Android reload sees the new credential and an obsolete quarantine marker");
+        HttpURLConnection old = (HttpURLConnection) new URL("http://127.0.0.1:3425/api/status").openConnection();
+        try {
+            old.setConnectTimeout(2500);
+            old.setReadTimeout(3500);
+            old.setRequestProperty("X-All-In-Management", oldManagement);
+            require(old.getResponseCode() == 401, "old management credential cannot authorize the local API after rotation");
+        } finally {
+            old.disconnect();
         }
     }
 
@@ -168,7 +224,8 @@ final class GatewayLifecycleRuntime {
             } while (!reading && SystemClock.elapsedRealtime() < until);
             require(reading, "restore did not reach the synchronized durable read");
             require(target.stopService(service) && awaitOwner(current, owner) == null, "restore owner was not detached");
-            target.startForegroundService(service);
+            if (Build.VERSION.SDK_INT >= 26) target.startForegroundService(service);
+            else target.startService(service);
             next = awaitOwner(current, null);
             awaitMain(main);
             require(next != null && server.get(next) == null && pending.get() == 1 && !restore.isDone(),

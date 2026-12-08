@@ -76,7 +76,7 @@ public final class BridgeTransportLifecycleOfflineTest {
         }
     }
     static void longStream()throws Exception {
-        final int frames=520,size=18432;CountDownLatch first=new CountDownLatch(1);AtomicLong received=new AtomicLong();AtomicInteger lines=new AtomicInteger();AtomicReference<String> error=new AtomicReference<>();
+        final int frames=1000,size=18432;CountDownLatch first=new CountDownLatch(1);AtomicLong received=new AtomicLong();AtomicInteger lines=new AtomicInteger();AtomicReference<String> error=new AtomicReference<>();
         try(Peer p=new Peer(s->{OutputStream out=s.getOutputStream();write(out,"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");chunk(out,"data: first\n".getBytes(StandardCharsets.UTF_8));await(first);byte[] frame=new byte[size];Arrays.fill(frame,(byte)'x');frame[frame.length-1]='\n';for(int i=0;i<frames;i++)chunk(out,frame);write(out,"0\r\n\r\n");})) {
             LocalBridge.stream("POST","/v1/chat/completions","{}",15000,new LocalBridge.StreamCallback(){public boolean onLine(String text){first.countDown();lines.incrementAndGet();received.addAndGet(text.length());long used=Runtime.getRuntime().totalMemory()-Runtime.getRuntime().freeMemory();peakUsed.accumulateAndGet(used,Math::max);return true;}public void onDone(int status,String reason){error.set(reason);check(status==200,"long stream HTTP status retained");}});
             check(error.get()!=null&&error.get().isEmpty(),"valid long stream finishes without error");check(received.get()>BoundedResponse.MAX_BYTES,"SSE total exceeds ordinary-response cap without being aggregated or rejected");check(lines.get()==frames+1,"every incremental line retained");p.complete();check(p.sends.get()==1,"long stream sent once");

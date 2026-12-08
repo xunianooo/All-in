@@ -73,6 +73,18 @@ public final class AtomicConfigFileOfflineTest {
         observer.get(10, TimeUnit.SECONDS);
         check(reads.get() > 0, "concurrent reader actually read configurations");
         check(new JSONObject(read(target.toPath())).getInt("revision") == 60, "concurrent reader sees only complete configs");
+        if (File.separatorChar == '\\') {
+            // Windows-native WRITE_THROUGH must accept the temporary filename
+            // even when its absolute path crosses the Win32 MAX_PATH threshold.
+            Path parent = dir.resolve("a".repeat(130)).resolve("b".repeat(110));
+            Files.createDirectories(parent);
+            Path deepConfig = parent.resolve("config.json");
+            AtomicConfigFile.write(deepConfig.toFile(), "{\"revision\":0}");
+            check(AtomicConfigFile.writeFence(deepConfig.toFile(), "{\"revision\":1}"),
+                    "Windows native replacement reports write-through");
+            check(new JSONObject(read(deepConfig)).getInt("revision") == 1,
+                    "Windows write-through replacement supports deep paths");
+        }
         System.out.println("AtomicConfigFileOfflineTest OK");
     }
 }

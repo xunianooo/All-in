@@ -50,9 +50,9 @@ final class WorkBuddyFilterRefusalStream extends InputStream {
     /** 过滤拒绝时代替正文流出的那句话，与插件 FILTER_SAYS 一致。 */
     static final String FILTER_SAYS = "Sorry, I can't respond to this question.";
 
-    static final int MAX_HELD_EVENTS = 1024;
-    static final long MAX_HELD_CHARS = 4L * 1024 * 1024;
-    private static final int MAX_EVENT_CHARS = 1024 * 1024;
+    static final int MAX_HELD_EVENTS = 2048;
+    static final long MAX_HELD_CHARS = 8L * 1024 * 1024;
+    private static final int MAX_EVENT_CHARS = 8 * 1024 * 1024;
 
     private final BufferedReader in;
     private byte[] buffer = new byte[0];

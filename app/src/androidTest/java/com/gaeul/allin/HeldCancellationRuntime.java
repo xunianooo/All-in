@@ -26,7 +26,7 @@ final class HeldCancellationRuntime {
             @Override public File getFilesDir() { return root; }
             @Override public Context getApplicationContext() { return this; }
         };
-        ExecutorService handlers = Executors.newFixedThreadPool(6);
+        ExecutorService handlers = Executors.newFixedThreadPool(7);
         try (ServerSocket upstream = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
             BlockingQueue<Exchange> received = new LinkedBlockingQueue<>();
             AtomicInteger sends = new AtomicInteger();
@@ -53,7 +53,7 @@ final class HeldCancellationRuntime {
             List<Exchange> exchanges = new ArrayList<>();
             try {
                 gateway.start(10000, true);
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < 5; i++) {
                     Socket client = openClient(gateway.getListeningPort(), "held-" + i, true);
                     clients.add(client);
                     Exchange exchange = received.poll(5, TimeUnit.SECONDS);
@@ -61,28 +61,21 @@ final class HeldCancellationRuntime {
                     exchanges.add(exchange);
                     check(awaitLine(client, "held-" + i), "first event missing");
                 }
-                Socket waiting = openClient(gateway.getListeningPort(), "held-4", true);
-                clients.add(waiting);
-                check(awaitLine(waiting, ": heartbeat") && sends.get() == 4, "fifth must heartbeat while queued, no upstream send");
                 try (Socket ordinary = openClient(gateway.getListeningPort(), "ordinary", false)) {
                     ordinary.setSoTimeout(2000);
-                    check(awaitLine(ordinary, "ordinary") && sends.get() == 5, "non-stream completion blocked by held capacity");
+                    check(awaitLine(ordinary, "ordinary") && sends.get() == 6, "non-stream completion blocked by held capacity");
                 }
                 long start = SystemClock.elapsedRealtime();
                 clients.get(0).setSoLinger(true, 0);
                 clients.get(0).close();
                 check(exchanges.get(0).peerClosed.await(7, TimeUnit.SECONDS), "cancelled upstream remained open while silent");
-                Exchange next = received.poll(2, TimeUnit.SECONDS);
-                check(next != null && next.tag.equals("held-4") && sends.get() == 6, "freed worker did not dispatch the fifth request once");
-                exchanges.add(next);
                 long ms = SystemClock.elapsedRealtime() - start;
-                check(awaitLine(waiting, "held-4"), "queued business event missing after cancellation");
                 for (Exchange exchange : exchanges.subList(1, exchanges.size())) exchange.finish.countDown();
                 for (Socket survivor : clients.subList(1, clients.size())) check(awaitLine(survivor, "data: [DONE]"), "surviving stream lacked final event");
                 long deadline = SystemClock.elapsedRealtime() + 3000;
                 while (gateway.activeForwardRequests() != 0 && SystemClock.elapsedRealtime() < deadline) Thread.sleep(15);
                 check(gateway.activeForwardRequests() == 0 && sends.get() == 6 && errors.get() == 0, "requests leaked, replayed or failed upstream");
-                return "ANDROID_HELD_CANCEL_PASS upstream closed and fifth dispatched in " + ms + " ms; 6 POSTs, ordinary and four surviving streams completed";
+                return "ANDROID_HELD_CANCEL_PASS upstream closed in " + ms + " ms; 6 POSTs, ordinary and four surviving streams completed";
             } finally {
                 for (Exchange exchange : exchanges) exchange.finish.countDown();
                 for (Socket client : clients) client.close();

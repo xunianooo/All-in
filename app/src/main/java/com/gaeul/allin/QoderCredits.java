@@ -13,9 +13,9 @@ import com.gaeul.allin.json.JSONObject;
  * (magpie-community/plugins#454), and a usage read that cannot be made says nothing.
  *
  * <p>Everything here is a pure function of the envelope it is given: no network, no account
- * state. A caller that has no envelope (Android reads no Qoder usage today: GatewayServer's
- * {@code fetchBillingAllowance} has no Qoder case and QoderAuth reads no usage endpoint) gets
- * the empty answer, which is exactly what keeps a request on its existing behaviour.
+ * state. A caller that has no envelope gets the empty answer, which keeps a request on its
+ * existing behaviour. Dedicated resource packages are tracked aside in {@link ProviderAllowance}
+ * and never enter {@link #spent(JSONObject)}.
  */
 public final class QoderCredits {
     private QoderCredits() {}

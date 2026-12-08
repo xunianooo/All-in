@@ -275,6 +275,19 @@ public class PermissionCenter {
         put(out, "powersave", powersave);
 
         put(out, "backgroundKeepAlive", BackgroundKeepAlive.status(ctx));
+
+        // ---------- 精确闹钟权限（Android 12+） ----------
+        JSONObject exactAlarm = new JSONObject();
+        boolean exactKnown = Build.VERSION.SDK_INT >= 31;
+        boolean exactGranted = KeepAliveScheduler.canScheduleExactAlarms(ctx);
+        put(exactAlarm, "known", exactKnown);
+        put(exactAlarm, "granted", exactGranted);
+        put(exactAlarm, "ok", !exactKnown || exactGranted);
+        put(out, "exactAlarm", exactAlarm);
+
+        // ---------- Root 三档保活被动状态（不触发 su 弹窗） ----------
+        put(out, "rootKeepAlive", RootKeepAlive.passiveStatus(ctx));
+
         put(out, "manufacturer", Build.MANUFACTURER);
         put(out, "brand", Build.BRAND);
         put(out, "sdk", Build.VERSION.SDK_INT);
@@ -440,6 +453,20 @@ public class PermissionCenter {
             return openAppDetails(ctx);
         }
 
+        if ("exact_alarm".equals(t) || "exactalarm".equals(t) || "alarm".equals(t)) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    Intent i = new Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM");
+                    i.setData(Uri.parse("package:" + pkg));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(i);
+                    return true;
+                } catch (Throwable ignored) {
+                }
+            }
+            return openAppDetails(ctx);
+        }
+
         if ("overlay".equals(t)) {
             try {
                 Intent i = new Intent("android.settings.action.MANAGE_OVERLAY_PERMISSION");
@@ -500,10 +527,19 @@ public class PermissionCenter {
                     i.putExtra("package_name", pkg);
                     i.putExtra("packageName", pkg);
                     i.putExtra("extra_pkgname", pkg);
+                    // ColorOS / OPlus PowerControlActivity 专属直达参数
+                    i.putExtra("title", "All In");
+                    i.putExtra("pkgName", pkg);
+                    i.putExtra("drainType", "APP");
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     ctx.startActivity(i);
                     return true;
                 } catch (Throwable ignored) { }
+            }
+            if ("coloros".equals(rom) && !auto && RootKeepAlive.openOplusPowerControlAsyncIfGranted(ctx, new Runnable() {
+                @Override public void run() { openAppDetails(ctx); }
+            })) {
+                return true;
             }
             return openAppDetails(ctx);
         }

@@ -103,7 +103,9 @@ final class AnthropicBridge {
         Object rawMaxTokens = a.has("max_tokens") ? a.opt("max_tokens") : null;
         if (rawMaxTokens != null && !JSONObject.NULL.equals(rawMaxTokens)) {
             if (!(rawMaxTokens instanceof Number)) throw new IllegalArgumentException("max_tokens must be a number");
-            maxTokens = ((Number)rawMaxTokens).intValue();
+            double dv = ((Number) rawMaxTokens).doubleValue();
+            if (Double.isNaN(dv) || Double.isInfinite(dv)) throw new IllegalArgumentException("max_tokens must be finite");
+            maxTokens = dv >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (dv <= 0 ? 0 : (int) Math.floor(dv));
         }
         out.put("max_tokens", maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS);
 
@@ -148,9 +150,15 @@ final class AnthropicBridge {
                 Object rawBudget = thinking.opt("budget_tokens");
                 if (rawBudget != null && !JSONObject.NULL.equals(rawBudget) && !(rawBudget instanceof Number))
                     throw new IllegalArgumentException("thinking.budget_tokens must be a number");
-                int budget = thinking.optInt("budget_tokens", 0);
-                out.put("reasoning_effort", budget >= 31999 ? "max"
-                        : budget >= 16000 ? "high" : budget >= 8000 ? "medium" : "low");
+                long budget = 0L;
+                if (rawBudget instanceof Number) {
+                    double bv = ((Number) rawBudget).doubleValue();
+                    if (!Double.isNaN(bv) && !Double.isInfinite(bv)) {
+                        budget = bv >= Long.MAX_VALUE ? Long.MAX_VALUE : (bv <= 0 ? 0L : (long) Math.floor(bv));
+                    }
+                }
+                out.put("reasoning_effort", budget >= 31999L ? "max"
+                        : budget >= 16000L ? "high" : budget >= 8000L ? "medium" : "low");
             } else if ("adaptive".equals(type)) {
                 JSONObject config = a.optJSONObject("output_config");
                 String effort = config == null ? "high" : config.optString("effort", "high");
@@ -815,7 +823,7 @@ final class AnthropicBridge {
         private String finish = "";
         private final UsageCounts usageCounts = new UsageCounts();
         private int bufferedBytes;
-        private static final int MAX_BUFFERED_CHARS = 1024 * 1024;
+        private static final int MAX_BUFFERED_CHARS = 8 * 1024 * 1024;
         private static final int MAX_BLOCKS = 1024;
         private boolean failed;
         private boolean refusal;

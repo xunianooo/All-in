@@ -77,6 +77,7 @@ public class ZCodeAuth {
         public String key;        // <id>.<secret>（传统模式）；PAT 模式下为空
         public String base;       // OpenAI / Coding Plan 端点
         public String plan;       // 套餐名，可空
+        public boolean planChecked; // 是否成功查过 /api/biz/subscription/list（区分权威无订阅与网络未知）
         public String jwt;        // ZCode session token（只有它能花 gift / Start Plan 额度）
         public String device;     // X-Device-Mid，gift 请求必须与签到登录一致
         public String uid;        // ZCode user_id / id（用于精准去重）
@@ -1351,7 +1352,9 @@ public class ZCodeAuth {
                         if (status == 401 || status == 403 || status == 404 || status == 200
                                 || finishedAt >= cached.expiresAtMs) {
                             PAT_CACHE.remove(cacheKey);
-                        } else if ((e instanceof java.io.IOException || status == 408 || status == 429 || status >= 500)
+                        // callEnvelope 将底层网络 IOException 包装为通用 Exception，故非 ServiceException 亦归为可退避传输异常
+                        } else if ((!(e instanceof ServiceException) || e instanceof java.io.IOException
+                                || status == 408 || status == 429 || status >= 500)
                                 && !Thread.currentThread().isInterrupted()) {
                             long nextTry = Math.min(cached.expiresAtMs, finishedAt + PAT_RETRY_BACKOFF_MS);
                             PAT_CACHE.put(cacheKey, new ProjectToken(cached.key, cached.expiresAtMs, nextTry));
@@ -1367,6 +1370,19 @@ public class ZCodeAuth {
                 if (PAT_CACHE.get(cacheKey) == cached) cacheProjectToken(cacheKey, fresh, finishedAt);
             }
             return fresh.key;
+        }
+    }
+
+    /** 解析 ZCode 会话 JWT 的 exp 字段，判断该 jwt 是否已明确过期（API 24 兼容，无法解码时保守返回 false）。 */
+    static boolean isJwtExpired(String jwt, long nowMs) {
+        if (jwt == null || jwt.trim().isEmpty()) return true;
+        try {
+            JSONObject payload = CodexAuth.decodeJwtPayload(jwt.trim());
+            if (payload == null) return false;
+            long exp = payload.optLong("exp", 0L);
+            return exp > 0L && exp * 1000L <= nowMs;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -1549,15 +1565,17 @@ public class ZCodeAuth {
             cacheProjectToken(cacheKey, pt, System.currentTimeMillis());
         }
 
-        // 读套餐名（失败不影响登录）
+        // 读套餐名（失败不影响登录；成功返回数组时置 planChecked 以便重登同步最新开通/退订态）
         try {
             JSONArray subs = fetchArray(apiRoot + "/api/biz/subscription/list", activeKey);
             if (subs != null) {
+                out.planChecked = true;
                 for (int i = 0; i < subs.length(); i++) {
                     JSONObject s = subs.optJSONObject(i);
                     if (s == null) continue;
                     if ("VALID".equalsIgnoreCase(s.optString("status", ""))) {
-                        out.plan = s.optString("productName", "");
+                        String pname = s.optString("productName", "").trim();
+                        out.plan = pname.isEmpty() ? "Coding Plan" : pname;
                         break;
                     }
                 }

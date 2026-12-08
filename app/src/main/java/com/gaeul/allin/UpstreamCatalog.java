@@ -65,17 +65,156 @@ final class UpstreamCatalog {
             byId.put(id,row);
             if(id.startsWith("custom:")&&!ids.contains(id))ids.add(id);
         }
-        JSONObject staged=new JSONObject();Map<String,String> firstName=new HashMap<>();
+        JSONObject staged=new JSONObject();
+        Map<String,List<String>> alike=new LinkedHashMap<>();
         for(String id:ids) {
             JSONObject row=byId.get(id);if(row==null)continue;
             JSONObject copy=metadata("workbuddy",row);
-            String name=copy.optString("name",id),previous=firstName.get(name);
-            if(previous==null)firstName.put(name,id);
-            else {String suffix=id.startsWith(previous+"-")?id.substring(previous.length()+1).toUpperCase(Locale.ROOT):id;copy.put("name",name+" ("+suffix+")");}
+            String name=copy.optString("name",id);
+            List<String> group=alike.get(name);
+            if(group==null){group=new ArrayList<>();alike.put(name,group);}
+            group.add(id);
             staged.put(id,copy);
+        }
+        for(Map.Entry<String,List<String>> entry:alike.entrySet()) {
+            List<String> group=entry.getValue();
+            if(group.size()<2)continue;
+            String base=group.get(0);
+            for(String candidate:group) {
+                boolean prefixOfAll=true;
+                for(String member:group) {
+                    if(!member.equals(candidate) && !member.startsWith(candidate+"-")) { prefixOfAll=false; break; }
+                }
+                if(prefixOfAll) { base=candidate; break; }
+            }
+            String name=entry.getKey();
+            for(String member:group) {
+                if(member.equals(base))continue;
+                JSONObject copy=staged.optJSONObject(member);
+                if(copy==null)continue;
+                String suffix=member.startsWith(base+"-")?member.substring(base.length()+1).toUpperCase(Locale.ROOT):member;
+                copy.put("name",name+" ("+suffix+")");
+            }
         }
         for(Iterator<String> it=staged.keys();it.hasNext();) {String key=it.next();metadata.put(key,staged.opt(key));}
         return ids;
+    }
+
+    private static Double workbuddyCreditsOf(Object raw) {
+        if (raw == null || raw == JSONObject.NULL) return null;
+        if (raw instanceof Number) {
+            double n = ((Number) raw).doubleValue();
+            return Double.isFinite(n) && n >= 0 ? n : null;
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?i)(?<![a-z0-9])(?:x|×)\\s*([0-9]+(?:\\.[0-9]+)?)(?![0-9.])").matcher(text);
+        if (m.find()) {
+            try {
+                double n = Double.parseDouble(m.group(1));
+                if (Double.isFinite(n) && n >= 0) return n;
+            } catch (NumberFormatException ignored) { }
+        }
+        String clean = text.toLowerCase(Locale.ROOT).replaceAll("\\s+credits?$", "").replaceAll("^(?:x|×)", "").replaceAll("(?:x|×)$", "").trim();
+        if (clean.isEmpty()) return null;
+        try {
+            double n = Double.parseDouble(clean);
+            return Double.isFinite(n) && n >= 0 ? n : null;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean workbuddyPromoRunning(JSONObject promo, long nowMs) {
+        if (promo == null || !promo.optBoolean("enabled", true)) return false;
+        JSONObject schedule = promo.optJSONObject("schedule");
+        if (schedule == null) return true;
+        long from = AccountRoutingPolicy.time(schedule.opt("validFrom"));
+        long until = AccountRoutingPolicy.time(schedule.opt("validUntil"));
+        if (from > 0 && from > nowMs) return false;
+        if (until > 0 && until <= nowMs) return false;
+        return true;
+    }
+
+    private static Double workbuddyPromoDiscount(JSONObject promo, Double base) {
+        JSONObject discount = promo == null ? null : promo.optJSONObject("discount");
+        if (discount == null) return null;
+        Double said = workbuddyCreditsOf(discount.opt("discountedCredits"));
+        if (said != null) return said;
+        Object factorRaw = discount.opt("factor");
+        if (factorRaw instanceof Number && base != null) {
+            double f = ((Number) factorRaw).doubleValue();
+            if (Double.isFinite(f) && f >= 0) return base * f;
+        }
+        return null;
+    }
+
+    /**
+     * Applies WorkBuddy modelPromotions pricing rules (opencode-workbuddy-auth 0.2.50+) and
+     * workbuddy-ai ^glm- supportsImages=false metadata. Time-windowed (daily) discounts never
+     * mark a model as all-day free.
+     */
+    static void applyWorkBuddyPricing(String provider, String modelId, JSONObject info,
+                                      JSONArray promotions, long nowMs) {
+        if (info == null || modelId == null || modelId.isEmpty()) return;
+        info.remove("workbuddyPromotion");
+        info.remove("rateWas");
+        if ("workbuddy-ai".equals(provider) && modelId.toLowerCase(Locale.ROOT).startsWith("glm-")) {
+            info.put("supportsImages", false);
+        }
+        Double base = workbuddyCreditsOf(info.opt("credits"));
+        List<JSONObject> mine = new ArrayList<>();
+        for (int i = 0; promotions != null && i < promotions.length(); i++) {
+            JSONObject p = promotions.optJSONObject(i);
+            if (p == null || !"discount".equals(p.optString("kind", "")) || !workbuddyPromoRunning(p, nowMs)) continue;
+            JSONArray ids = p.optJSONArray("modelIds");
+            if (ids == null) continue;
+            boolean match = false;
+            for (int k = 0; k < ids.length(); k++) {
+                if (modelId.equals(ids.optString(k, ""))) { match = true; break; }
+            }
+            if (match) mine.add(p);
+        }
+        boolean hasDaily = false;
+        boolean nightZero = false;
+        for (JSONObject p : mine) {
+            JSONObject sched = p.optJSONObject("schedule");
+            JSONArray daily = sched == null ? null : sched.optJSONArray("daily");
+            if (daily != null && daily.length() > 0) {
+                hasDaily = true;
+                Double d = workbuddyPromoDiscount(p, base);
+                if (d != null && d == 0d) nightZero = true;
+            }
+        }
+        if (hasDaily) {
+            info.put("free", false);
+            if (base == null || (base == 0d && nightZero)) info.remove("multiplier");
+            else info.put("multiplier", base);
+            JSONObject promo = new JSONObject().put("mode", "daily");
+            if (nightZero) promo.put("nightZero", true);
+            if (base != null) promo.put("base", base);
+            info.put("workbuddyPromotion", promo);
+            return;
+        }
+        Double bestOff = null;
+        for (JSONObject p : mine) {
+            Double d = workbuddyPromoDiscount(p, base);
+            if (d != null && (bestOff == null || d < bestOff)) bestOff = d;
+        }
+        if (bestOff != null) {
+            info.put("multiplier", bestOff);
+            info.put("free", bestOff == 0d);
+            if (base != null && base > bestOff) info.put("rateWas", base);
+            JSONObject promo = new JSONObject().put("mode", "discount").put("rate", bestOff);
+            if (base != null) promo.put("base", base);
+            info.put("workbuddyPromotion", promo);
+            return;
+        }
+        if (base != null) {
+            info.put("multiplier", base);
+            info.put("free", base == 0d);
+        }
     }
 
     /**

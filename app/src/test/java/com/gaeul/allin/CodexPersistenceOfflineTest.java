@@ -66,8 +66,46 @@ public final class CodexPersistenceOfflineTest {
         check("Codex API Key".equals(info.email), "API key account uses a fixed non-secret label");
         check(!info.email.contains(key.substring(0, 10)), "API key prefix must not enter public identity");
     }
+    static JSONObject diagnostics(Fixture f) throws Exception {
+        return f.gateway.providerDiagnostics().snapshot(f.config().getJSONArray("providers"))
+                .getJSONArray("providers").getJSONObject(0);
+    }
+    static void recoveryDiagnostics() throws Exception {
+        Fixture direct = new Fixture();
+        CodexAuth.SignInInfo bound = direct.bind();
+        direct.gateway.providerDiagnostics().recordRenewal("codex", ProviderDiagnostics.Renewal.COMMITTED, FailureLayers.Kind.NONE);
+        direct.field("configRecoveryRequired").setBoolean(direct.gateway, true);
+        bound.refreshCommit.commit(oldInfo(), candidate());
+        checkNew(direct.account());
+        check(new JSONObject(new String(Files.readAllBytes(direct.file.toPath()), StandardCharsets.UTF_8))
+                .getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0)
+                .optString("refresh").equals("old-refresh"), "recovery must not write credentials");
+        JSONObject state = diagnostics(direct);
+        check("memory_only".equals(state.getJSONObject("renewal").optString("outcome")), "direct recovery diagnostic");
+        check("local_rejection".equals(state.getJSONObject("renewal").optString("failureKind")), "direct recovery failure kind");
+        check("committed".equals(state.getJSONObject("renewalCommit").optString("outcome")), "previous durable observation retained");
+        direct.gateway.providerDiagnostics().recordRenewal("codex", ProviderDiagnostics.Renewal.FAILED, FailureLayers.Kind.AUTH);
+        check("failed".equals(diagnostics(direct).getJSONObject("renewal").optString("outcome")), "later renewal replaces observation");
+        check("unobserved".equals(diagnostics(new Fixture()).getJSONObject("renewal").optString("outcome")), "observations are instance scoped");
+
+        Fixture pending = new Fixture();
+        CodexAuth.SignInInfo first = pending.bind();
+        pending.field("configFile").set(pending.gateway, new File(pending.file.getParentFile(), "missing/config.json"));
+        pending.failCommit(first);
+        pending.field("configFile").set(pending.gateway, pending.file);
+        pending.field("configRecoveryRequired").setBoolean(pending.gateway, true);
+        CodexAuth.SignInInfo recovered = pending.bind();
+        checkNew(pending.account());
+        check("new-refresh".equals(recovered.refreshToken), "pending credentials adopted");
+        check("memory_only".equals(diagnostics(pending).getJSONObject("renewal").optString("outcome")), "pending recovery diagnostic");
+        check("unobserved".equals(diagnostics(pending).getJSONObject("renewalCommit").optString("outcome")), "memory adoption is not durable commit");
+        check(new JSONObject(new String(Files.readAllBytes(pending.file.toPath()), StandardCharsets.UTF_8))
+                .getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0)
+                .optString("refresh").equals("old-refresh"), "pending recovery must not write credentials");
+    }
     public static void main(String[] args) throws Exception {
         apiKeyLabelDoesNotDisclose();
+        recoveryDiagnostics();
         Fixture good=new Fixture(); CodexAuth.SignInInfo one=good.bind();
         one.refreshCommit.commit(oldInfo(),candidate());
         checkNew(good.account());

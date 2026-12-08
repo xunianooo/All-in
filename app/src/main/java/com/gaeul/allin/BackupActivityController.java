@@ -17,7 +17,7 @@ import java.util.concurrent.Executors;
 
 /** Native-only passwords and confirmation; never returns secrets to JavaScript. */
 final class BackupActivityController {
-    private static final int EXPORT = 29101, IMPORT = 29102;
+    static final int EXPORT = 29101, IMPORT = 29102;
     /** Durable configuration the gateway restores, inside the app-private directory. */
     private static final String CONFIG_FILE = "config.json";
     private final Activity activity;
@@ -60,6 +60,7 @@ final class BackupActivityController {
         passwordDialog(request == EXPORT ? "export" : "import", uri); return true;
     }
     private void passwordDialog(final String action, final Uri uri) {
+        if (!uiAlive()) { finish(); return; }
         final EditText first = new EditText(activity), second = new EditText(activity);
         passwordField = first; confirmationField = second;
         first.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -81,7 +82,7 @@ final class BackupActivityController {
                         protected void clear() { EncryptedConfigBackup.clear(p); }
                     });
                 }).setOnCancelListener(d -> { first.setText(""); second.setText(""); finish(); }).create();
-        dialog.show();
+        try { dialog.show(); } catch (Exception failed) { finish(); }
     }
     private static char[] chars(EditText field) { android.text.Editable e = field.getText(); char[] out = new char[e.length()]; e.getChars(0, e.length(), out, 0); return out; }
     /** False only for bytes that are not a readable configuration; interruption is never damage. */
@@ -131,7 +132,7 @@ final class BackupActivityController {
                 final boolean fromSnapshot = "rollback".equals(action);
                 postOrDispose(ready, pass, fromSnapshot);
             }
-        } catch (Exception e) { post(() -> { finish(); message("操作未完成。请检查文件、密码或网关状态后重试。"); }); }
+        } catch (Throwable e) { post(() -> { finish(); message("操作未完成。请检查文件、密码或网关状态后重试。"); }); }
         finally { EncryptedConfigBackup.clear(password); EncryptedConfigBackup.clear(snapshotPassword); EncryptedConfigBackup.clear(config); EncryptedConfigBackup.clear(protection); EncryptedConfigBackup.clear(encrypted); if (preview != null) preview.close(); }
     }
     private void postOrDispose(final BackupCoordinator.Preview preview, final char[] password, final boolean fromSnapshot) {
@@ -141,6 +142,7 @@ final class BackupActivityController {
         }
         activity.runOnUiThread(() -> {
             synchronized (ownership) { if (destroyed || pendingPreview != preview) return; }
+            if (!uiAlive()) { finish(); return; }
             com.gaeul.allin.json.JSONObject s = preview.summary;
             final boolean damaged = preview.currentDamaged;
             // The snapshot slot only knows its newest generation; after a damaged-configuration
@@ -185,7 +187,7 @@ final class BackupActivityController {
                                             // do not promise a one-tap retrieval that does not exist.
                                             : "配置已恢复。损坏的原配置已完整保留为 " + rescued
                                               + "（应用私有目录）。应用内暂无取回入口，如需该文件请通过应用备份/文件工具从私有目录导出。"); });
-                                } catch (Exception e) {
+                                } catch (Throwable e) {
                                     // A failed restore can stop after the durable configuration was
                                     // already replaced (a failed rollback write is exactly that
                                     // case), so the outcome is measured on disk, never assumed.
@@ -197,7 +199,8 @@ final class BackupActivityController {
                             }
                             protected void clear() { preview.close(); EncryptedConfigBackup.clear(password); }
                         });
-                    }).create(); dialog.show();
+                    }).create();
+            try { dialog.show(); } catch (Exception failed) { finish(); }
         });
     }
     /** What a failed restore provably did to the durable configuration; never an inference. */
@@ -260,8 +263,14 @@ final class BackupActivityController {
             catch (java.util.concurrent.RejectedExecutionException rejected) { task.close(); finish(); message("操作已取消。"); }
         }
     }
-    private void post(Runnable action) { if (!destroyed) activity.runOnUiThread(() -> { if (!destroyed) action.run(); }); }
-    private void message(String text) { if (!destroyed) Toast.makeText(activity, text, Toast.LENGTH_LONG).show(); }
+    private boolean uiAlive() { return !destroyed && !activity.isFinishing() && !activity.isDestroyed(); }
+    private void post(Runnable action) {
+        if (!destroyed) activity.runOnUiThread(() -> {
+            if (!uiAlive()) { finish(); return; }
+            try { action.run(); } catch (Exception failed) { finish(); }
+        });
+    }
+    private void message(String text) { if (uiAlive()) Toast.makeText(activity, text, Toast.LENGTH_LONG).show(); }
     private void finish() {
         synchronized (ownership) {
             EncryptedConfigBackup.clear(pendingPassword); pendingPassword = null;

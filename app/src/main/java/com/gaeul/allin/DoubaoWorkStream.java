@@ -20,8 +20,8 @@ public final class DoubaoWorkStream extends InputStream {
         void onClose(String conversationId, boolean completed, boolean captchaTriggered, JSONObject assistant);
     }
 
-    private static final int FRAME_LIMIT = 1024 * 1024;
-    private static final int TOTAL_LIMIT = 12 * 1024 * 1024;
+    private static final int FRAME_LIMIT = 4 * 1024 * 1024;
+    private static final int TOTAL_LIMIT = 16 * 1024 * 1024;
 
     private static final class BlockState {
         String blockId;
@@ -53,6 +53,12 @@ public final class DoubaoWorkStream extends InputStream {
     private final String chunkId;
     private final long created;
     private final String modelName;
+    private JSONObject account;
+
+    DoubaoWorkStream withAccount(JSONObject account) {
+        this.account = account;
+        return this;
+    }
 
     private final Map<String, BlockState> blocks = new HashMap<>();
     private final ArrayDeque<DeltaPiece> pieceQueue = new ArrayDeque<>();
@@ -188,7 +194,7 @@ public final class DoubaoWorkStream extends InputStream {
             skipped = 0;
             String rawData = data.toString();
             if ("gateway-error".equals(eventName)) {
-                DoubaoWorkAuth.Failure f = DoubaoWorkAuth.mapUpstreamError(safeJson(rawData), 502);
+                DoubaoWorkAuth.Failure f = DoubaoWorkAuth.mapUpstreamError(safeJson(rawData), 502, account);
                 if (f.captchaRequired) captchaTriggered = true;
                 throw f;
             }
@@ -198,7 +204,7 @@ public final class DoubaoWorkStream extends InputStream {
             if ("STREAM_ERROR".equals(eventName)
                     || obj.optLong("error_code", 0) != 0
                     || (errDetails != null && errDetails.optBoolean("has_error", false))) {
-                DoubaoWorkAuth.Failure f = DoubaoWorkAuth.mapUpstreamError(obj, 502);
+                DoubaoWorkAuth.Failure f = DoubaoWorkAuth.mapUpstreamError(obj, 502, account);
                 if (f.captchaRequired) captchaTriggered = true;
                 throw f;
             }

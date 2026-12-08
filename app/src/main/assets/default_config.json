@@ -11,7 +11,7 @@
     "maxBodyBytes": 0,
     "keepRecent": 12,
     "reserveTokens": 4096,
-    "requestTimeoutSeconds": 120,
+    "requestTimeoutSeconds": 180,
     "connectTimeoutSeconds": 30
   },
   "privacy": {

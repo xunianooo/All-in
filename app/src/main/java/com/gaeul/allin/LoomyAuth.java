@@ -84,12 +84,84 @@ public final class LoomyAuth {
         String id=result.optJSONObject("data") == null ? "" : result.optJSONObject("data").optString("msgid","").trim();
         if(id.isEmpty()) throw new Failure("上游未返回验证码标识",false); return id;
     }
-    public String checkCode(String phone, String code, String msgid) throws Exception {
+    public static final class CheckCodeResult {
+        public final String session;
+        public final String uid;
+        public CheckCodeResult(String session, String uid) {
+            this.session = session == null ? "" : session;
+            this.uid = uid == null ? "" : uid;
+        }
+    }
+
+    private static final String CLIENT_VERSION = "2.0.0";
+    private static final String KERNEL_VERSION = "pi/1.4.0";
+
+    private static String randomHex(int length) {
+        StringBuilder sb = new StringBuilder(length);
+        while (sb.length() < length) {
+            sb.append(UUID.randomUUID().toString().replace("-", ""));
+        }
+        return sb.substring(0, length);
+    }
+
+    /**
+     * 按账号稳定标识（uid / userId / accountId / id）确定性派生 Loomy 2.0.0 桌面设备 ID。
+     * 严禁读取 Android 硬件码、明文手机号或明文 session token。
+     */
+    public static String deviceId(JSONObject account) {
+        if (account == null) return null;
+        String who = account.optString("uid", "").trim();
+        if (who.isEmpty()) who = account.optString("userId", "").trim();
+        if (who.isEmpty()) who = account.optString("accountId", "").trim();
+        if (who.isEmpty()) who = account.optString("id", "").trim();
+        if (who.isEmpty()) return null;
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(("loomy-device:" + who).getBytes(StandardCharsets.UTF_8));
+            StringBuilder h = new StringBuilder(digest.length * 2);
+            for (byte b : digest) h.append(String.format(Locale.US, "%02x", b & 0xff));
+            int variant = (Character.digit(h.charAt(16), 16) & 0x3) | 0x8;
+            return "desktop-" + h.substring(0, 8) + "-" + h.substring(8, 12)
+                    + "-4" + h.substring(13, 16) + "-" + Integer.toHexString(variant) + h.substring(17, 20)
+                    + "-" + h.substring(20, 32);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 构造 Loomy 2.0.0 聊天或生图请求所需的客户端指纹与链路追踪头（不影响账号域签名）。 */
+    public static Map<String, String> clientHeaders(JSONObject account, boolean isImage) {
+        Map<String, String> headers = new LinkedHashMap<String, String>();
+        headers.put("X-Loomy-Client", "loomy-desktop/" + CLIENT_VERSION);
+        if (isImage) {
+            headers.put("X-Loomy-Request-Purpose", "image_generate");
+        } else {
+            headers.put("X-Loomy-Kernel", KERNEL_VERSION);
+        }
+        headers.put("traceparent", "00-" + randomHex(32) + "-" + randomHex(16) + "-01");
+        headers.put("TurnId", UUID.randomUUID().toString());
+        String device = deviceId(account);
+        if (device != null && !device.isEmpty()) {
+            headers.put("X-Loomy-Device-ID", device);
+        }
+        return headers;
+    }
+
+    public CheckCodeResult checkCodeWithUser(String phone, String code, String msgid) throws Exception {
         if(code==null || !code.matches("[0-9]{6}") || msgid==null || msgid.trim().isEmpty()) throw new Failure("验证码或标识无效",false);
         JSONObject p=new JSONObject().put("ccode","86").put("phone",normalizePhone(phone)).put("mcode",code).put("msgid",msgid).put("expire",1209600);
         JSONObject result=signed("/login/phone/checkCode",p); check(result);
-        String session=result.optJSONObject("data") == null ? "" : result.optJSONObject("data").optString("session","").trim();
-        if(session.isEmpty()) throw new Failure("上游未返回 session",false); return session;
+        JSONObject d=result.optJSONObject("data");
+        String session=d == null ? "" : d.optString("session","").trim();
+        if(session.isEmpty()) throw new Failure("上游未返回 session",false);
+        String uid=d == null ? "" : d.optString("userid","").trim();
+        if(uid.isEmpty() && d != null) uid=d.optString("uid","").trim();
+        if(uid.isEmpty() && d != null) uid=d.optString("userId","").trim();
+        return new CheckCodeResult(session, uid);
+    }
+
+    public String checkCode(String phone, String code, String msgid) throws Exception {
+        return checkCodeWithUser(phone, code, msgid).session;
     }
     private JSONObject tokenRequest(String method,String path,String session,String body) throws Exception {
         if(session==null || session.trim().isEmpty() || session.indexOf('\n')>=0 || session.indexOf('\r')>=0) throw new Failure("session 无效",false);

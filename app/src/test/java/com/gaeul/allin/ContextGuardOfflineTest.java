@@ -30,7 +30,7 @@ public final class ContextGuardOfflineTest {
             check(cfg.enabled, "default guard remains enabled");
             equal(12, cfg.keepRecent, "recent preference unchanged");
             equal(4096, cfg.reserveTokens, "reserve unchanged");
-            equal(120, cfg.requestTimeoutSeconds, "read timeout unchanged");
+            equal(180, cfg.requestTimeoutSeconds, "read timeout unchanged");
             equal(0, ContextGuard.Config.fromJson(cfg.toJson()).maxBodyBytes, "zero roundtrip");
         }
         for (int limit : new int[]{0, 1945600, 3145728}) {

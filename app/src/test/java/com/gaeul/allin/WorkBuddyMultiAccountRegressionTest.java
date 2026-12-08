@@ -23,7 +23,8 @@ public final class WorkBuddyMultiAccountRegressionTest {
     private static JSONObject provider(String id,JSONArray accounts,String model){return new JSONObject().put("id",id).put("protocol","openai")
             .put("baseUrl",WorkBuddyAuth.origin(id)+"/v2").put("accounts",accounts).put("keys",new JSONArray()).put("models",new JSONArray().put(model));}
     private static JSONObject ask(GatewayServer gateway,String path,Map<String,List<String>> params)throws Exception {
-        NanoHTTPD.IHTTPSession base=RoutingSetupOfflineTest.request("127.0.0.1",path,"GET","",null);
+        String inferenceKey = GatewayAccessPolicy.model(path) ? "fixture-inference" : null;
+        NanoHTTPD.IHTTPSession base=RoutingSetupOfflineTest.request("127.0.0.1",path,"GET","",inferenceKey);
         NanoHTTPD.IHTTPSession session=(NanoHTTPD.IHTTPSession)java.lang.reflect.Proxy.newProxyInstance(WorkBuddyMultiAccountRegressionTest.class.getClassLoader(),new Class[]{NanoHTTPD.IHTTPSession.class},(p,m,a)->m.getName().equals("getParameters")?params:m.invoke(base,a));
         NanoHTTPD.Response response=gateway.serve(session);
         try{return new JSONObject(ResponsesGatewayOfflineTest.read(response.getData())).put("_http",response.getStatus().getRequestStatus());}
@@ -170,17 +171,49 @@ public final class WorkBuddyMultiAccountRegressionTest {
         JSONArray persisted=new JSONObject(new String(Files.readAllBytes(file),StandardCharsets.UTF_8)).getJSONArray("providers").getJSONObject(0).getJSONArray("accounts");
         check("new-refresh".equals(persisted.getJSONObject(0).getString("refresh")) && "other-access".equals(persisted.getJSONObject(1).getString("token")),"Refresh persists only its own account");
         JSONObject staticKey=oauth("static","static-key","",1).put("type","api");ensure(gateway,staticKey);check(calls.get()==1,"Static API key never refreshes");
-        for(boolean saveFailure:new boolean[]{false,true}) {
-            Path path=root.resolve(saveFailure?"write-fail.json":"unknown.json");JSONObject lost=oauth("lost-"+saveFailure,"lost-access","",1);
-            GatewayServer blocked=MultiAccountGatewayOfflineTest.gateway(MultiAccountGatewayOfflineTest.config(new JSONArray().put(provider("workbuddy",new JSONArray().put(lost),"shared"))),path);
-            AtomicInteger spent=new AtomicInteger();blocked.setTokenRefreshForTests((snapshot,force)->{
-                spent.incrementAndGet();if(!saveFailure)throw new WorkBuddyAuth.Failure("result unknown",false,0);
-                ResponsesGatewayOfflineTest.set(blocked,"configFile",root.resolve("missing/config.json").toFile());
-                return WorkBuddyAuth.merge(snapshot,new JSONObject().put("accessToken","uncommitted").put("refreshToken","spent-new").put("expiresIn",3600));
+        // 方案 B：
+        // 1) saveFailure=true：上游已返回新凭据但写盘瞬时失败 -> 旧 refresh 永久记 SPENT(s)，新凭据留在 pendingRotation 内存队列，
+        //    磁盘恢复可写后第二次调用直接补落盘（零上游重放，spent.get()==1），不再丢票毁号；
+        // 2) saveFailure=false：发包后未知断流写 u -> 允许最多 1 次受控恢复试探（spent.get()==2），二次未知失败永久升级为 SPENT(s)，
+        //    第 3 次调用严格阻断（spent.get() 仍为 2）。
+        {
+            Path path = root.resolve("write-fail.json");
+            JSONObject lost = oauth("lost-true", "lost-access", "", 1);
+            GatewayServer blocked = MultiAccountGatewayOfflineTest.gateway(MultiAccountGatewayOfflineTest.config(new JSONArray().put(provider("workbuddy", new JSONArray().put(lost), "shared"))), path);
+            AtomicInteger spent = new AtomicInteger();
+            blocked.setTokenRefreshForTests((snapshot, force) -> {
+                spent.incrementAndGet();
+                ResponsesGatewayOfflineTest.set(blocked, "configFile", root.resolve("missing/config.json").toFile());
+                return WorkBuddyAuth.merge(snapshot, new JSONObject().put("accessToken", "uncommitted").put("refreshToken", "spent-new").put("expiresIn", 3600));
             });
-            for(int i=0;i<2;i++){try{ensure(blocked,lost);throw new AssertionError("Unsafe refresh succeeded");}catch(IOException expected){checks++;}finally{ResponsesGatewayOfflineTest.set(blocked,"configFile",path.toFile());}}
-            check(spent.get()==1,"Unknown result or post-exchange write failure is not replayed");
-            check(new JSONObject(new String(Files.readAllBytes(path),StandardCharsets.UTF_8)).getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getString("token").equals("lost-access"),"Uncommitted credential never published on disk");
+            try {
+                try { ensure(blocked, lost); throw new AssertionError("Unwritable disk refresh must fail first"); }
+                catch (IOException expected) { checks++; }
+                finally { ResponsesGatewayOfflineTest.set(blocked, "configFile", path.toFile()); }
+                check(new JSONObject(new String(Files.readAllBytes(path), StandardCharsets.UTF_8)).getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getString("token").equals("lost-access"), "Uncommitted credential not yet on disk");
+                JSONObject recovered = ensure(blocked, lost);
+                check(spent.get() == 1, "Pending rotation commits without replaying spent refresh: " + spent.get());
+                check("uncommitted".equals(recovered.getString("token")) && "spent-new".equals(recovered.getString("refresh")), "Pending rotation rescued rotated credentials");
+                check("uncommitted".equals(new JSONObject(new String(Files.readAllBytes(path), StandardCharsets.UTF_8)).getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getString("token")), "Rescued credential persisted once disk recovered");
+            } finally { blocked.stop(); }
+        }
+        {
+            Path path = root.resolve("unknown.json");
+            JSONObject lost = oauth("lost-false", "lost-access", "", 1);
+            GatewayServer blocked = MultiAccountGatewayOfflineTest.gateway(MultiAccountGatewayOfflineTest.config(new JSONArray().put(provider("workbuddy", new JSONArray().put(lost), "shared"))), path);
+            AtomicInteger spent = new AtomicInteger();
+            blocked.setTokenRefreshForTests((snapshot, force) -> {
+                spent.incrementAndGet();
+                throw new WorkBuddyAuth.Failure("result unknown", false, 0);
+            });
+            try {
+                for (int i = 0; i < 3; i++) {
+                    try { ensure(blocked, lost); throw new AssertionError("Unknown refresh succeeded"); }
+                    catch (IOException expected) { checks++; }
+                }
+                check(spent.get() == 2, "Plan B allows at most 1 controlled recovery probe for u fence, then locks as SPENT: " + spent.get());
+                check(new JSONObject(new String(Files.readAllBytes(path), StandardCharsets.UTF_8)).getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getString("token").equals("lost-access"), "Failed credential never mutates disk");
+            } finally { blocked.stop(); }
         }
     }
     private static void headersAndHttp()throws Exception {

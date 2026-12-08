@@ -66,7 +66,10 @@ final class CodexHttp1Connection extends HttpURLConnection {
         Socket opened=null;
         try {
             int port=url.getPort()>0?url.getPort():("https".equals(url.getProtocol())?443:80);
-            opened=policy.connectTunnel(url.getHost(),port,connectMillis(),readMillis());socket=opened;checkOpen();
+            opened=policy.connectTunnel(url.getHost(),port,connectMillis(),readMillis(),attempt->{
+                socket=attempt;
+                if(closed){try{attempt.close();}catch(IOException ignored){}}
+            });socket=opened;checkOpen();
             if("https".equals(url.getProtocol())){
                 // Go's default client leaves ClientSessionCache unset. A fresh context
                 // avoids Android's shared default TLS session/ticket cache, without
@@ -144,7 +147,7 @@ final class CodexHttp1Connection extends HttpURLConnection {
                 statusLine=line(input,1024);if(!statusLine.matches("HTTP/1\\.[01] [1-5][0-9]{2}(?: [^\\r\\n]*)?"))throw new ProtocolException("Invalid Codex HTTP status");
                 responseCode=Integer.parseInt(statusLine.substring(9,12));responseHeaders.clear();int budget=statusLine.length();
                 for(int count=0;;count++){
-                    String h=line(input,8192);budget+=h.length()+2;if(count>256||budget>65536)throw new ProtocolException("Codex response headers too large");if(h.isEmpty())break;
+                    String h=line(input,32768);budget+=h.length()+2;if(count>256||budget>131072)throw new ProtocolException("Codex response headers too large");if(h.isEmpty())break;
                     int colon=h.indexOf(':');if(colon<1)throw new ProtocolException("Invalid Codex response header");String key=h.substring(0,colon).toLowerCase(Locale.ROOT);
                     if(!key.matches("[!#$%&'*+.^_`|~0-9a-z-]+"))throw new ProtocolException("Invalid response header name");
                     responseHeaders.computeIfAbsent(key,k->new ArrayList<>()).add(h.substring(colon+1).trim());
@@ -213,7 +216,7 @@ final class CodexHttp1Connection extends HttpURLConnection {
             }
             String size = chunkHeader.substring(0, sizeEnd);
             if(!size.matches("[0-9A-Fa-f]{1,16}"))throw new ProtocolException("Invalid chunk size");try{left=Long.parseLong(size,16);}catch(NumberFormatException bad){throw new ProtocolException("Invalid chunk size");}
-            if(left==0){int total=0;while(true){String trailer=line(in,8192);total+=trailer.length()+2;if(total>65536)throw new ProtocolException("Trailers too large");if(trailer.isEmpty())break;}ended=true;return false;}ending=true;return true;
+            if(left==0){int total=0;while(true){String trailer=line(in,32768);total+=trailer.length()+2;if(total>131072)throw new ProtocolException("Trailers too large");if(trailer.isEmpty())break;}ended=true;return false;}ending=true;return true;
         }
         @Override public int read()throws IOException{if(!ready())return -1;int n=in.read();if(n<0)throw new EOFException("Truncated Codex chunk");left--;return n;}
         @Override public int read(byte[] b,int o,int l)throws IOException{if(l==0)return 0;if(!ready())return -1;int n=in.read(b,o,(int)Math.min(l,left));if(n<0)throw new EOFException("Truncated Codex chunk");left-=n;return n;}

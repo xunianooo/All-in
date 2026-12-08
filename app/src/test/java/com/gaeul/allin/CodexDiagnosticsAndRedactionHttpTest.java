@@ -815,7 +815,8 @@ public final class CodexDiagnosticsAndRedactionHttpTest {
                     }
                     UsageLedger.init(dMany.toFile());
                     // Verify summary counts ALL 3 failures (failed == 3) and CSV retains oldest rows' settled states!
-                    JSONObject sum = UsageLedger.summary(1, "provider");
+                    // These relative fixture timestamps can straddle local midnight.
+                    JSONObject sum = UsageLedger.summary(2, "provider");
                     check(sum.getJSONObject("totals").optLong("requests") == totalRows
                             && sum.getJSONObject("totals").optLong("failed") == 3L,
                             "Item 5: old failed patches must NOT be evicted in summary! totals=" + sum.getJSONObject("totals"));
@@ -993,7 +994,7 @@ public final class CodexDiagnosticsAndRedactionHttpTest {
                                 i <= 5 ? "downstream_write_failed" : null);
                     }
                     UsageLedger.init(dHash.toFile());
-                    JSONObject sumHash = UsageLedger.summary(1, "provider");
+                    JSONObject sumHash = UsageLedger.summary(2, "provider");
                     check(sumHash.getJSONObject("totals").optLong("failed") == 6L
                             && sumHash.getJSONObject("totals").optLong("requests") == 4200L,
                             "DeepReview #9: colliding hashCode >4096 lost patches: " + sumHash.getJSONObject("totals"));
@@ -1027,7 +1028,7 @@ public final class CodexDiagnosticsAndRedactionHttpTest {
                             UsageLedger.settleDelivery(orow, true, 200, null, null, null, null);
                         }
                         UsageLedger.init(dOv.toFile());
-                        JSONObject ovSummary = UsageLedger.summary(1, "provider");
+                        JSONObject ovSummary = UsageLedger.summary(2, "provider");
                         JSONObject ovStorage = ovSummary.getJSONObject("storage");
                         check(!ovStorage.optBoolean("complete", true) && ovStorage.optBoolean("patchBucketOverflow", false)
                                 && !ovSummary.optString("warning", "").isEmpty(),

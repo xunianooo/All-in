@@ -132,7 +132,9 @@ public final class DeepSeekHarnessGatewayHttpTest {
         try(VendorPolicyGatewayHttpTest.Upstream u=new VendorPolicyGatewayHttpTest.Upstream((r,n)->
                 new VendorPolicyGatewayHttpTest.Reply(200,"application/json",VendorPolicyGatewayHttpTest.ANTH))) {
             JSONObject provider=VendorPolicyGatewayHttpTest.provider("zcode","anthropic","https://open.bigmodel.cn/api/anthropic/v1","m")
-                .put("accounts",new JSONArray().put(new JSONObject().put("id","a").put("jwt","fake-jwt").put("device","fake-device")));
+                .put("accounts",new JSONArray()
+                        .put(new JSONObject().put("id","a").put("jwt","fake-jwt").put("device","fake-device"))
+                        .put(new JSONObject().put("id","paid").put("token","fixture-key").put("plan","pro")));
             JSONObject cfg=VendorPolicyGatewayHttpTest.config(provider).put("setup",new JSONObject().put("done",true));
             try(VendorPolicyGatewayHttpTest.Gateway g=new VendorPolicyGatewayHttpTest.Gateway(cfg,u,false)) {
                 AtomicInteger giftCalls=new AtomicInteger();

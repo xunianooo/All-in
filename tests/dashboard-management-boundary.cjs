@@ -17,9 +17,26 @@ async function run() {
   await context.window.fetch('//evil/api/config');
   assert.equal(calls[0][1].headers.get('authorization'), 'Bearer management');
   assert.equal(calls[1][1].headers.get('authorization'), 'Bearer inference');
-  assert.equal(calls[1][1].headers.get('x-all-in-management'), 'management');
+  assert.equal(calls[1][1].headers.get('x-all-in-management'), null);
   assert.equal(calls[2][1], undefined);
   assert.equal(calls[3][1], undefined);
+  // Browser privacy settings can deny sessionStorage while the URL is still writable.
+  const cleanup = [];
+  const privateTab = {
+    ...context,
+    location: {protocol:'http:',origin:'http://127.0.0.1:3425',pathname:'/',search:'?theme=dark',hash:'#manage=fixture'},
+    sessionStorage: {getItem(){throw Error('storage disabled')},setItem(){throw Error('storage disabled')}},
+    window: {
+      history: {replaceState(_state,_title,url){cleanup.push(url)}},
+      fetch(_url, options) {
+        assert.equal(options.headers.get('authorization'), 'Bearer fixture');
+        return Promise.resolve(new Response('{}'));
+      }
+    }
+  };
+  vm.runInNewContext(prefix, privateTab);
+  assert.deepEqual(cleanup, ['/?theme=dark']);
+  await privateTab.window.fetch('/api/config');
   const transfer = html.slice(html.indexOf('    const ACCOUNT_FILE_PROVIDERS'), html.indexOf('    let currentModalProviderId'));
   assert(transfer.includes("bridge.openAccountTransfer(action, providerId) !== true"));
   assert(!transfer.includes('navigator.clipboard') && !transfer.includes('fetch(') && !transfer.includes('alert('));

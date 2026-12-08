@@ -106,11 +106,13 @@ public class CodexAuth {
      * Codex 凭据结构
      */
     public interface RefreshCommit { void commit(SignInInfo before, SignInInfo candidate) throws Exception; }
+    public interface RefreshGuard { boolean beforeRefresh(String reason); }
     public static final class RefreshCommitFailure extends RuntimeException {
         RefreshCommitFailure() { super("Codex credential commit failed"); }
     }
     public static class SignInInfo {
         public transient RefreshCommit refreshCommit;
+        public transient RefreshGuard beforeRefresh;
         public String idToken = "";
         public String accessToken = "";
         public String refreshToken = "";
@@ -149,20 +151,38 @@ public class CodexAuth {
         try {
             String[] parts = jwt.split("\\.");
             if (parts.length < 2) return null;
-            String payload = parts[1];
-            // 补齐 Base64 padding
-            int pad = 4 - (payload.length() % 4);
-            if (pad > 0 && pad < 4) {
-                StringBuilder sb = new StringBuilder(payload);
-                for (int i = 0; i < pad; i++) sb.append('=');
-                payload = sb.toString();
-            }
-            payload = payload.replace('-', '+').replace('_', '/');
-            byte[] bytes = android.util.Base64.decode(payload, android.util.Base64.DEFAULT);
+            byte[] bytes = decodeBase64Url(parts[1]);
+            if (bytes == null) return null;
             return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
         } catch (Throwable e) {
             return null;
         }
+    }
+
+    /** 纯 Java RFC 4648 Base64/Base64URL 解码，兼顾 Android minSdk 24 与离线 JVM 测试。 */
+    static byte[] decodeBase64Url(String input) {
+        if (input == null) return null;
+        int len = input.length();
+        ByteArrayOutputStream out = new ByteArrayOutputStream((len * 3) / 4 + 3);
+        int buf = 0, bits = 0;
+        for (int i = 0; i < len; i++) {
+            char c = input.charAt(i);
+            int v;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '+' || c == '-') v = 62;
+            else if (c == '/' || c == '_') v = 63;
+            else if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+            else return null;
+            buf = (buf << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.write((buf >> bits) & 0xFF);
+            }
+        }
+        return out.toByteArray();
     }
 
     /**
@@ -215,7 +235,7 @@ public class CodexAuth {
             }
         }
 
-        // 解析 ID Token 或 Access Token 中的用户信息
+        // 解析 ID Token / Access Token 中的用户信息；过期时间优先取 accessToken JWT exp（与上游 magpie 一致）
         JSONObject claims = decodeJwtPayload(!info.idToken.isEmpty() ? info.idToken : info.accessToken);
         if (claims != null) {
             if (info.email.isEmpty()) {
@@ -230,10 +250,10 @@ public class CodexAuth {
                     info.planType = authObj.optString("chatgpt_plan_type", "chatgpt");
                 }
             }
-            long exp = claims.optLong("exp", 0);
-            if (exp > 0) {
-                info.expiresAt = exp * 1000L;
-            }
+        }
+        long resolvedExp = extractAccessExpiresAtMs(info.accessToken, info.idToken, 0L);
+        if (resolvedExp > 0) {
+            info.expiresAt = resolvedExp;
         }
 
         if (info.email.isEmpty()) {
@@ -393,6 +413,9 @@ public class CodexAuth {
 
     /** Cache successful exchanges even if local commit fails, to permit safe retry. */
     public static void refreshToken(SignInInfo info, String reason) throws Exception {
+        if (info != null && info.beforeRefresh != null && info.beforeRefresh.beforeRefresh(reason)) {
+            return;
+        }
         if (info == null || info.refreshToken == null || info.refreshToken.isEmpty())
             throw new IllegalStateException("无可用的 refresh_token，无法续期");
         String key = refreshKey(info.refreshToken);
@@ -488,6 +511,9 @@ public class CodexAuth {
             if (!newRef.isEmpty()) info.refreshToken = newRef;
             String newId = res.optString("id_token", "");
             if (!newId.isEmpty()) info.idToken = newId;
+            long expiresInSec = res.optLong("expires_in", 0L);
+            long resolvedExp = extractAccessExpiresAtMs(info.accessToken, info.idToken, expiresInSec);
+            if (resolvedExp > 0) info.expiresAt = resolvedExp;
         } catch (RefreshFailure rf) {
             throw rf;
         } catch (Exception io) {
@@ -500,8 +526,6 @@ public class CodexAuth {
         info.lastRefresh = System.currentTimeMillis();
         JSONObject claims = decodeJwtPayload(!info.idToken.isEmpty() ? info.idToken : info.accessToken);
         if (claims != null) {
-            long exp = claims.optLong("exp", 0);
-            if (exp > 0) info.expiresAt = exp * 1000L;
             if (info.email.isEmpty() || info.email.startsWith("Codex-")) {
                 String em = claims.optString("email", "");
                 if (!em.isEmpty()) info.email = em;
@@ -514,6 +538,28 @@ public class CodexAuth {
                 }
             }
         }
+    }
+
+    /** 过期时间优先取 accessToken JWT 的 exp，其次 expires_in，最后回退 idToken 的 exp（与上游 magpie 一致）。 */
+    static long extractAccessExpiresAtMs(String accessToken, String idToken, long expiresInSec) {
+        if (accessToken != null && !accessToken.isEmpty()) {
+            JSONObject accClaims = decodeJwtPayload(accessToken);
+            if (accClaims != null) {
+                long exp = accClaims.optLong("exp", 0L);
+                if (exp > 0L) return exp * 1000L;
+            }
+        }
+        if (expiresInSec > 0L && expiresInSec <= 365L * 86400L) {
+            return System.currentTimeMillis() + expiresInSec * 1000L;
+        }
+        if (idToken != null && !idToken.isEmpty()) {
+            JSONObject idClaims = decodeJwtPayload(idToken);
+            if (idClaims != null) {
+                long exp = idClaims.optLong("exp", 0L);
+                if (exp > 0L) return exp * 1000L;
+            }
+        }
+        return 0L;
     }
 
     /**
@@ -584,54 +630,52 @@ public class CodexAuth {
         body.append("&code_verifier=").append(URLEncoder.encode(verifier, "UTF-8"));
 
         HttpURLConnection conn = openHttp(TOKEN_URL);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(15000);
-        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("originator", ORIGINATOR);
-        conn.setRequestProperty("User-Agent", USER_AGENT);
+        try {
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("originator", ORIGINATOR);
+            conn.setRequestProperty("User-Agent", USER_AGENT);
 
-        OutputStream os = conn.getOutputStream();
-        os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-        os.flush();
-        os.close();
-
-        int httpCode = conn.getResponseCode();
-        InputStream is = (httpCode >= 200 && httpCode < 400) ? conn.getInputStream() : conn.getErrorStream();
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[2048];
-        int n;
-        while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
-        is.close();
-
-        String resStr = bos.toString("UTF-8");
-        if (httpCode != 200) {
-            throw new Exception("Codex 授权换取令牌失败 (" + httpCode + "): " + resStr);
-        }
-
-        JSONObject res = new JSONObject(resStr);
-        SignInInfo info = new SignInInfo();
-        info.accessToken = res.optString("access_token", "");
-        info.refreshToken = res.optString("refresh_token", "");
-        info.idToken = res.optString("id_token", "");
-        info.lastRefresh = System.currentTimeMillis();
-
-        JSONObject claims = decodeJwtPayload(!info.idToken.isEmpty() ? info.idToken : info.accessToken);
-        if (claims != null) {
-            info.email = claims.optString("email", "");
-            long exp = claims.optLong("exp", 0);
-            if (exp > 0) info.expiresAt = exp * 1000L;
-            JSONObject authObj = claims.optJSONObject("https://api.openai.com/auth");
-            if (authObj != null) {
-                info.accountId = authObj.optString("chatgpt_account_id", "");
-                info.planType = authObj.optString("chatgpt_plan_type", "chatgpt");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                os.flush();
             }
-        }
-        if (info.email.isEmpty()) info.email = "Codex-OAuth-User";
 
-        return info;
+            int httpCode = conn.getResponseCode();
+            InputStream is = (httpCode >= 200 && httpCode < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String resStr = is == null ? "" : BoundedResponse.readUtf8(is, 2 * 1024 * 1024, 15000L);
+            if (httpCode != 200) {
+                throw new Exception("Codex 授权换取令牌失败 (" + httpCode + "): " + resStr);
+            }
+
+            JSONObject res = new JSONObject(resStr);
+            SignInInfo info = new SignInInfo();
+            info.accessToken = res.optString("access_token", "");
+            info.refreshToken = res.optString("refresh_token", "");
+            info.idToken = res.optString("id_token", "");
+            info.lastRefresh = System.currentTimeMillis();
+
+            JSONObject claims = decodeJwtPayload(!info.idToken.isEmpty() ? info.idToken : info.accessToken);
+            if (claims != null) {
+                info.email = claims.optString("email", "");
+                JSONObject authObj = claims.optJSONObject("https://api.openai.com/auth");
+                if (authObj != null) {
+                    info.accountId = authObj.optString("chatgpt_account_id", "");
+                    info.planType = authObj.optString("chatgpt_plan_type", "chatgpt");
+                }
+            }
+            long resolvedExp = extractAccessExpiresAtMs(info.accessToken, info.idToken, res.optLong("expires_in", 0L));
+            if (resolvedExp > 0) info.expiresAt = resolvedExp;
+            if (info.email.isEmpty()) info.email = "Codex-OAuth-User";
+
+            return info;
+        } finally {
+            conn.disconnect();
+        }
     }
 
     /**

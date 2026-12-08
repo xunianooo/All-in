@@ -25,6 +25,7 @@ final class NativeAnthropicPolicy {
             JSONObject b = blocks.optJSONObject(i);
             if (b == null) return true;
             String type = b.optString("type", "");
+            if (isUnsignedThinking(b)) continue;
             if (!known(type)) return true;
             if ("image".equals(type) && ImageContent.needsNative(b)) return true;
             if ("tool_result".equals(type) && hasImage(b.opt("content"))) {
@@ -43,6 +44,28 @@ final class NativeAnthropicPolicy {
         JSONArray blocks=(JSONArray)content;
         for(int i=0;i<blocks.length();i++) { JSONObject b=blocks.optJSONObject(i); if(b!=null && ("image".equals(b.optString("type")) || ("tool_result".equals(b.optString("type")) && hasImage(b.opt("content"))))) return true; }
         return false;
+    }
+
+    /**
+     * An unsigned {@code thinking} block (absent or empty {@code signature} with no opaque extra
+     * fields) carries no provider signature and is safely skipped by {@link AnthropicBridge} during
+     * Anthropic-to-OpenAI conversion (in fact {@link AnthropicBridge} emits exactly this shape for
+     * OpenAI-backend reasoning models). Signed {@code thinking}, {@code redacted_thinking}, and
+     * blocks with unknown fields stay protected.
+     */
+    private static boolean isUnsignedThinking(JSONObject b) {
+        if (b == null || !"thinking".equals(b.optString("type", ""))) return false;
+        if (b.has("signature") && !b.isNull("signature")) {
+            Object sig = b.opt("signature");
+            if (!(sig instanceof String) || !((String) sig).trim().isEmpty()) return false;
+        }
+        if (b.has("thinking") && !b.isNull("thinking") && !(b.opt("thinking") instanceof String)) return false;
+        Iterator<String> keys = b.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            if (!"type".equals(k) && !"thinking".equals(k) && !"signature".equals(k)) return false;
+        }
+        return true;
     }
 
     private static boolean known(String type) {

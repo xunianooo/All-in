@@ -172,4 +172,116 @@ const falseFrameRun = `function run() {
 const falseFramePage = `<!doctype html><html class="glass-ui" data-theme="light"><head>${css}<style>#bottom-nav{width:336px}</style></head><body class="liquid-glass">${navigation}<pre id="result">WAIT</pre><script>${setup}${falseFrameScript}(${falseFrameRun})();</script></body></html>`;
 const falseFrameOutcome = browser.dom(falseFramePage, 1500).match(/id="result"[^>]*>([^<]*)<\/pre>/)?.[1];
 assert.equal(falseFrameOutcome, 'PASS', 'renderFrame false DOM fallback: ' + falseFrameOutcome);
-console.log('Dock lens press, drag, release, cancel, tap, keyboard, reduced motion, and DOM fallback passed.');
+
+// 方案 A：弱动效模式（data-motion="reduced"）冷启动不创建 WebGL 画布、隐藏 #nav-pill、0 rAF 帧、支持点按与拖动切 Tab，且支持运行期动态来回切换
+const staticDockRun = `function run() {
+  const result = document.getElementById('result');
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  const nav = document.getElementById('bottom-nav');
+  const buttons = [...nav.querySelectorAll('.tab-btn')];
+  const pill = nav.querySelector('#nav-pill');
+  const center = el => { const rect = el.getBoundingClientRect(); return rect.x + rect.width / 2; };
+  const event = (type, source, target = source) => buttons[source].dispatchEvent(new PointerEvent(type, {
+    bubbles: true, pointerId: 11, isPrimary: true, button: 0, clientX: center(buttons[target]), clientY: 200
+  }));
+  const click = (index, detail) => buttons[index].dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, detail}));
+  let calls = 0;
+  window.switchTab = (name, button) => {
+    calls++;
+    buttons.forEach(item => item.classList.toggle('active', item === button));
+    moveNavPill(button);
+  };
+  try {
+    assert(nav.querySelector('.nav-lens-gl') === null, 'reduced motion cold boot should not create WebGL canvas');
+    assert(!nav.hasAttribute('data-lens-gl'), 'reduced motion must not set data-lens-gl');
+    assert(getComputedStyle(pill).display === 'none', 'Option A static dock must hide #nav-pill');
+    assert(pending.size === 0, 'reduced motion cold boot must schedule 0 rAF frames');
+    // Tap tab 3
+    event('pointerdown', 3); event('pointerup', 3); click(3, 1);
+    assert(calls === 1 && buttons[3].classList.contains('active'), 'static dock tap failed');
+    assert(pending.size === 0 && !nav.hasAttribute('data-lens-lifted'), 'static dock tap must stay 0 rAF and unlifted');
+    // Drag 3 -> 5
+    event('pointerdown', 3); event('pointermove', 3, 5); event('pointerup', 3, 5); click(3, 1);
+    assert(calls === 2 && buttons[5].classList.contains('active'), 'static dock drag failed');
+    assert(nav.querySelector('.nav-lens-gl') === null && pending.size === 0, 'static dock drag must not allocate WebGL or rAF');
+    // Toggle OFF reduced motion -> WebGL stage restored
+    document.documentElement.setAttribute('data-motion', 'standard');
+    motion.matches = false; motion.changed();
+    assert(nav.querySelector('.nav-lens-gl') !== null, 'exiting reduced motion should restore WebGL stage');
+    // Toggle back ON -> WebGL stage disposed cleanly
+    document.documentElement.setAttribute('data-motion', 'reduced');
+    motion.matches = true; motion.changed();
+    assert(nav.querySelector('.nav-lens-gl') === null && !nav.hasAttribute('data-lens-gl'), 're-entering reduced motion should dispose WebGL stage');
+    result.textContent = 'PASS';
+  } catch (err) { result.textContent = 'FAIL ' + err.message; }
+}`;
+const staticDockSetup = setup.replace('matches:false', 'matches:true');
+for (const theme of ['light', 'dark']) {
+  const staticPage = `<!doctype html><html class="glass-ui" data-theme="${theme}" data-motion="reduced"><head>${css}<style>#bottom-nav{width:336px}</style></head><body class="liquid-glass">${navigation}<pre id="result">WAIT</pre><script>${staticDockSetup}${script}(${staticDockRun})();</script></body></html>`;
+  const staticOutcome = browser.dom(staticPage, 1500).match(/id="result"[^>]*>([^<]*)<\/pre>/)?.[1];
+  assert.equal(staticOutcome, 'PASS', 'static dock (' + theme + '): ' + staticOutcome);
+}
+
+// 243：真实 Headless Chromium 端到端链路（<head> 首帧脚本 → localStorage → setReducedMotionEnabled → __notifyMotionChange → Dock 实时销毁/重建 WebGL）
+const headBootScript = source.slice(
+  source.indexOf('    /* 弱动效模式（含非液态玻璃底栏'),
+  source.indexOf('  </script>', source.indexOf('    /* 弱动效模式（含非液态玻璃底栏'))
+);
+const motionUiScript = source.slice(
+  source.indexOf('    const MOTION_KEY ='),
+  source.indexOf('    // ==================== 每日用量热力图')
+);
+const themeCardHtml = source.slice(
+  source.indexOf('<div class="card" id="theme-card">'),
+  source.indexOf('<!-- 实时模型连通性测试卡片')
+);
+const realChainRun = `function run() {
+  const result = document.getElementById('result');
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  const nav = document.getElementById('bottom-nav');
+  const pill = nav.querySelector('#nav-pill');
+  const toggle = document.getElementById('reduced-motion-toggle');
+  const hint = document.getElementById('motion-hint');
+  try {
+    refreshMotionUI();
+    assert(document.documentElement.getAttribute('data-motion') === 'standard', 'initial data-motion should be standard');
+    assert(toggle.checked === false, 'initial toggle should be unchecked');
+    assert(nav.querySelector('.nav-lens-gl') !== null, 'initial standard mode should mount WebGL stage');
+    assert(window.matchMedia('(prefers-reduced-motion: reduce)').matches === false, 'initial matchMedia proxy should be false');
+
+    // Toggle ON via real setter
+    setReducedMotionEnabled(true);
+    assert(localStorage.getItem('allin_motion_mode') === 'reduced', 'setter did not persist reduced mode');
+    assert(document.documentElement.getAttribute('data-motion') === 'reduced', 'setter did not set data-motion=reduced');
+    assert(window.matchMedia('(prefers-reduced-motion: reduce)').matches === true, 'matchMedia proxy did not flip true');
+    assert(toggle.checked === true && hint.innerText.includes('已开启'), 'motion UI did not update on enable');
+    assert(nav.querySelector('.nav-lens-gl') === null && !nav.hasAttribute('data-lens-gl'), 'setter ON did not dispose Dock WebGL');
+    assert(getComputedStyle(pill).display === 'none', 'setter ON did not hide #nav-pill');
+
+    // Toggle OFF via real setter
+    setReducedMotionEnabled(false);
+    assert(localStorage.getItem('allin_motion_mode') === 'standard', 'setter did not persist standard mode');
+    assert(document.documentElement.getAttribute('data-motion') === 'standard', 'setter did not set data-motion=standard');
+    assert(window.matchMedia('(prefers-reduced-motion: reduce)').matches === false, 'matchMedia proxy did not flip false');
+    assert(toggle.checked === false, 'toggle did not uncheck on disable');
+    assert(nav.querySelector('.nav-lens-gl') !== null, 'setter OFF did not restore Dock WebGL stage');
+    result.textContent = 'PASS';
+  } catch (err) { result.textContent = 'FAIL ' + err.message; }
+}`;
+const realChainPage = `<!doctype html><html class="glass-ui" data-theme="light"><head>${css}<style>#bottom-nav{width:336px}</style><script>try{localStorage.removeItem('allin_motion_mode');}catch(e){}(function(){var orig=window.matchMedia.bind(window);window.matchMedia=function(q){if(String(q).indexOf('prefers-reduced-transparency')>=0)return {media:q,matches:false,addEventListener:function(){},removeEventListener:function(){}};return orig(q);};})();${headBootScript}</script></head><body class="liquid-glass">${themeCardHtml}${navigation}<pre id="result">WAIT</pre><script>Element.prototype.setPointerCapture=function(){};${motionUiScript}${script}(${realChainRun})();</script></body></html>`;
+const realChainOutcome = browser.dom(realChainPage, 1500).match(/id="result"[^>]*>([^<]*)<\/pre>/)?.[1];
+assert.equal(realChainOutcome, 'PASS', 'real localStorage/setter chain: ' + realChainOutcome);
+const blockedStoragePage = `<!doctype html><html><head><script>
+let systemListener; const systemMotion={matches:false,addEventListener:(type,fn)=>systemListener=fn};
+window.matchMedia=()=>systemMotion;
+Object.defineProperty(Storage.prototype,'setItem',{value(){throw Error('storage blocked')}});
+${headBootScript}</script></head><body><input id="reduced-motion-toggle" type="checkbox"><span id="motion-hint"></span><pre id="result">WAIT</pre><script>${motionUiScript}
+try {
+  setReducedMotionEnabled(true); systemMotion.matches=false; systemListener();
+  if(document.documentElement.dataset.motion!=='reduced'||!document.getElementById('reduced-motion-toggle').checked||!document.getElementById('motion-hint').innerText.includes('已开启')) throw Error('manual reduced mode lost');
+  setReducedMotionEnabled(false); systemMotion.matches=true; systemListener();
+  if(document.documentElement.dataset.motion!=='standard'||document.getElementById('reduced-motion-toggle').checked) throw Error('manual standard mode lost');
+  document.getElementById('result').textContent='PASS';
+} catch(e) { document.getElementById('result').textContent='FAIL '+e.message; }</script></body></html>`;
+assert.equal(browser.dom(blockedStoragePage, 1000).match(/id="result"[^>]*>([^<]*)<\/pre>/)?.[1], 'PASS', 'manual motion with blocked storage');
+console.log('Dock lens press, drag, release, cancel, tap, keyboard, reduced motion, DOM fallback, Option A static dock, and real setter chain passed.');

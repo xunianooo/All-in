@@ -146,6 +146,16 @@ public final class DoubaoWorkAuth {
         return (s1 != null && !s1.isEmpty()) || (s2 != null && !s2.isEmpty());
     }
 
+    public static boolean sameSessionIdentity(String cookieA, String cookieB) {
+        Map<String, String> a = parseCookieHeader(cookieA);
+        Map<String, String> b = parseCookieHeader(cookieB);
+        String a1 = a.getOrDefault("sessionid", ""), a2 = a.getOrDefault("sessionid_ss", "");
+        String b1 = b.getOrDefault("sessionid", ""), b2 = b.getOrDefault("sessionid_ss", "");
+        if (!a1.isEmpty() && !b1.isEmpty() && !a1.equals(b1)) return false;
+        if (!a2.isEmpty() && !b2.isEmpty() && !a2.equals(b2)) return false;
+        return (!a1.isEmpty() && a1.equals(b1)) || (!a2.isEmpty() && a2.equals(b2));
+    }
+
     static JSONObject clientInfoFromCookie(String cookieHeader) {
         Map<String, String> map = parseCookieHeader(cookieHeader);
         String deviceId = pickNumeric(map, "device_id", "deviceid", "s_v_web_id_number");
@@ -268,7 +278,50 @@ public final class DoubaoWorkAuth {
         return null;
     }
 
+    private static final java.util.regex.Pattern SECRET_KV_RE = java.util.regex.Pattern.compile(
+            "(?i)([\"']?\\b(?:cookie|set-cookie|authorization|sessionid_ss|sessionid|session_id|sid_tt|sid_guard|odin_tt|uid_tt|sso_uid_tt|mstoken|ttwid|passport_csrf_token|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|token)[\"']?\\s*[=:]\\s*[\"']?)(?:Bearer\\s+)?([^\\s;,\"'&\\r\\n}]{4,})");
+    private static final java.util.regex.Pattern SECRET_BEARER_RE = java.util.regex.Pattern.compile(
+            "(?i)\\b(Bearer)\\s+([A-Za-z0-9._~+/=-]{8,})");
+    private static final java.util.regex.Pattern SECRET_SK_RE = java.util.regex.Pattern.compile(
+            "\\b(sk-[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,})");
+    private static final java.util.regex.Pattern SECRET_JWT_RE = java.util.regex.Pattern.compile(
+            "\\beyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\b");
+    private static final java.util.regex.Pattern SECRET_URL_QUERY_RE = java.util.regex.Pattern.compile(
+            "(https?://[^\\s\"'<>?]+)\\?[^\\s\"'<>]+");
+
+    /** 脱敏上游回显或异常消息中的豆包 Cookie / 会话凭据 / 敏感查询串。 */
+    public static String scrubSecrets(String text, JSONObject account) {
+        if (text == null || text.isEmpty()) return "";
+        String out = text;
+        if (account != null) {
+            String[] fields = { "cookie", "sessionid", "sessionid_ss", "msToken", "mstoken", "token", "refresh_token", "apiKey" };
+            for (String field : fields) {
+                String v = account.optString(field, "").trim();
+                if (v.length() >= 6) out = out.replace(v, "[REDACTED]");
+            }
+            String cookie = account.optString("cookie", "");
+            if (!cookie.isEmpty()) {
+                for (String part : cookie.split(";")) {
+                    int eq = part.indexOf('=');
+                    if (eq <= 0 || eq + 1 >= part.length()) continue;
+                    String val = part.substring(eq + 1).trim();
+                    if (val.length() >= 8) out = out.replace(val, "[REDACTED]");
+                }
+            }
+        }
+        out = SECRET_URL_QUERY_RE.matcher(out).replaceAll("$1?[REDACTED]");
+        out = SECRET_BEARER_RE.matcher(out).replaceAll("$1 [REDACTED]");
+        out = SECRET_SK_RE.matcher(out).replaceAll("[REDACTED]");
+        out = SECRET_JWT_RE.matcher(out).replaceAll("[REDACTED]");
+        out = SECRET_KV_RE.matcher(out).replaceAll("$1[REDACTED]");
+        return out;
+    }
+
     public static Failure mapUpstreamError(JSONObject payload, int fallbackHttpStatus) {
+        return mapUpstreamError(payload, fallbackHttpStatus, null);
+    }
+
+    public static Failure mapUpstreamError(JSONObject payload, int fallbackHttpStatus, JSONObject account) {
         long code = 0;
         String msg = "";
         if (payload != null) {
@@ -284,6 +337,7 @@ public final class DoubaoWorkAuth {
             JSONObject details = payload.optJSONObject("error_details");
             if (msg.isEmpty() && details != null) msg = details.optString("error_message", "");
         }
+        msg = scrubSecrets(msg, account).trim();
         if (msg.isEmpty()) msg = "豆包上游返回错误";
 
         int status = fallbackHttpStatus >= 400 ? fallbackHttpStatus : 502;
@@ -326,6 +380,157 @@ public final class DoubaoWorkAuth {
         return new Failure(status, ourCode, text, expired, challenge, code);
     }
 
+    interface CookieObserver { void onSetCookies(List<String> setCookies); }
+    interface CookieCallable<T> { T call() throws Exception; }
+    private static final ThreadLocal<CookieObserver> ACTIVE_COOKIE_OBSERVER = new ThreadLocal<>();
+
+    static void withCookieObserver(CookieObserver observer, Runnable action) {
+        CookieObserver prev = ACTIVE_COOKIE_OBSERVER.get();
+        if (observer == null) ACTIVE_COOKIE_OBSERVER.remove(); else ACTIVE_COOKIE_OBSERVER.set(observer);
+        try { action.run(); } finally {
+            if (prev == null) ACTIVE_COOKIE_OBSERVER.remove(); else ACTIVE_COOKIE_OBSERVER.set(prev);
+        }
+    }
+
+    static <T> T callWithCookieObserver(CookieObserver observer, CookieCallable<T> action) throws Exception {
+        CookieObserver prev = ACTIVE_COOKIE_OBSERVER.get();
+        if (observer == null) ACTIVE_COOKIE_OBSERVER.remove(); else ACTIVE_COOKIE_OBSERVER.set(observer);
+        try { return action.call(); } finally {
+            if (prev == null) ACTIVE_COOKIE_OBSERVER.remove(); else ACTIVE_COOKIE_OBSERVER.set(prev);
+        }
+    }
+
+    static List<String> extractSetCookies(HttpURLConnection conn) {
+        if (conn == null) return Collections.emptyList();
+        Map<String, List<String>> headers = conn.getHeaderFields();
+        if (headers == null || headers.isEmpty()) return Collections.emptyList();
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+            if (entry.getKey() != null && "set-cookie".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                for (String v : entry.getValue()) {
+                    if (v != null && !v.trim().isEmpty()) out.add(v.trim());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void notifySetCookies(HttpURLConnection conn) {
+        CookieObserver observer = ACTIVE_COOKIE_OBSERVER.get();
+        if (observer == null) return;
+        List<String> cookies = extractSetCookies(conn);
+        if (!cookies.isEmpty()) {
+            try { observer.onSetCookies(cookies); } catch (Throwable ignored) { }
+        }
+    }
+
+    private static boolean isForeignCookieDomain(String rawSetCookie) {
+        if (rawSetCookie == null) return false;
+        String[] parts = rawSetCookie.split(";");
+        for (int i = 1; i < parts.length; i++) {
+            String attr = parts[i].trim();
+            int eq = attr.indexOf('=');
+            if (eq <= 0) continue;
+            if (!"domain".equalsIgnoreCase(attr.substring(0, eq).trim())) continue;
+            String dom = attr.substring(eq + 1).trim().toLowerCase(Locale.ROOT);
+            while (dom.startsWith(".")) dom = dom.substring(1);
+            if (dom.isEmpty()) continue;
+            if (!"doubao.com".equals(dom) && !dom.endsWith(".doubao.com")
+                    && !"127.0.0.1".equals(dom) && !"localhost".equals(dom)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isExpiredSetCookie(String rawSetCookie, String value) {
+        if (value == null || value.isEmpty() || "deleted".equalsIgnoreCase(value)) return true;
+        if (rawSetCookie == null) return false;
+        long now = System.currentTimeMillis();
+        String[] parts = rawSetCookie.split(";");
+        // RFC 6265 §5.3: Max-Age takes precedence over Expires whenever a valid Max-Age attribute is present.
+        boolean hasValidMaxAge = false;
+        boolean maxAgeExpired = false;
+        boolean expiresExpired = false;
+        for (int i = 1; i < parts.length; i++) {
+            String attr = parts[i].trim();
+            int eq = attr.indexOf('=');
+            if (eq <= 0) continue;
+            String k = attr.substring(0, eq).trim();
+            String v = attr.substring(eq + 1).trim();
+            if ("max-age".equalsIgnoreCase(k)) {
+                try {
+                    long seconds = Long.parseLong(v);
+                    hasValidMaxAge = true;
+                    maxAgeExpired = seconds <= 0L;
+                } catch (Exception ignored) { }
+            } else if ("expires".equalsIgnoreCase(k) && !v.isEmpty()) {
+                for (String pattern : new String[]{
+                        "EEE, dd MMM yyyy HH:mm:ss zzz",
+                        "EEE, d MMM yyyy HH:mm:ss zzz",
+                        "EEE, dd-MMM-yyyy HH:mm:ss zzz",
+                        "EEE, d-MMM-yyyy HH:mm:ss zzz",
+                        "EEE, dd-MMM-yy HH:mm:ss zzz",
+                        "EEE, dd MMM yyyy HH:mm:ss Z",
+                        "EEE, d MMM yyyy HH:mm:ss Z"
+                }) {
+                    try {
+                        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(pattern, Locale.US);
+                        fmt.setTimeZone(TimeZone.getTimeZone("GMT"));
+                        fmt.setLenient(false);
+                        Date d = fmt.parse(v);
+                        if (d != null) {
+                            expiresExpired = d.getTime() <= now;
+                            break;
+                        }
+                    } catch (Exception ignored) { }
+                }
+            }
+        }
+        return hasValidMaxAge ? maxAgeExpired : expiresExpired;
+    }
+
+    /** 将响应头 Set-Cookie 合并进已有 Cookie 字符串（去重覆盖，支持删除语义并过滤异域 Domain）；无有效变更返回 null。 */
+    static String mergeSetCookies(String existingCookie, List<String> setCookies) {
+        if (setCookies == null || setCookies.isEmpty()) return null;
+        Map<String, String> merged = new LinkedHashMap<>(parseCookieHeader(existingCookie));
+        boolean changed = false;
+        for (String raw : setCookies) {
+            if (raw == null || isForeignCookieDomain(raw)) continue;
+            int semi = raw.indexOf(';');
+            String pair = (semi >= 0 ? raw.substring(0, semi) : raw).trim();
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String name = pair.substring(0, eq).trim();
+            String val = pair.substring(eq + 1).trim();
+            if (name.isEmpty() || containsControlChars(name) || containsControlChars(val)) continue;
+            if (isExpiredSetCookie(raw, val)) {
+                if (merged.remove(name) != null) changed = true;
+                continue;
+            }
+            String prev = merged.get(name);
+            if (!val.equals(prev)) {
+                merged.put(name, val);
+                changed = true;
+            }
+        }
+        if (!changed) return null;
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : merged.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    private static boolean containsControlChars(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7f) return true;
+        }
+        return false;
+    }
+
     static JSONObject apiJson(JSONObject account, String path, JSONObject body, Map<String, String> extraParams,
                               ConnectionFactory factory, String baseUrlOverride, RequestContext req) throws Exception {
         String url = buildUrl(account, path, extraParams, baseUrlOverride);
@@ -346,12 +551,13 @@ public final class DoubaoWorkAuth {
                 req.check(); req.attach(conn);
             }
             int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) notifySetCookies(conn);
             InputStream stream = maybeGunzip(conn, code >= 400 ? conn.getErrorStream() : conn.getInputStream());
             String text = readText(stream, 1024 * 1024);
             if (code < 200 || code >= 300) {
                 JSONObject errObj = null;
                 try { errObj = new JSONObject(text); } catch (Exception ignored) {}
-                throw mapUpstreamError(errObj != null ? errObj : new JSONObject().put("message", "HTTP " + code), code);
+                throw mapUpstreamError(errObj != null ? errObj : new JSONObject().put("message", "HTTP " + code), code, account);
             }
             JSONObject parsed;
             try { parsed = new JSONObject(text); }
@@ -359,7 +565,7 @@ public final class DoubaoWorkAuth {
             if ((parsed.has("code") && parsed.optInt("code", 0) != 0) || "error".equals(parsed.optString("message", ""))) {
                 JSONObject d = parsed.optJSONObject("data");
                 JSONObject errPayload = (d != null && d.has("error_code")) ? d : parsed;
-                throw mapUpstreamError(errPayload, 502);
+                throw mapUpstreamError(errPayload, 502, account);
             }
             JSONObject data = parsed.optJSONObject("data");
             if (data == null) throw new Failure(502, "invalid_response", "豆包响应缺少 data 字段");
@@ -383,6 +589,7 @@ public final class DoubaoWorkAuth {
                 applyStandardHeaders(conn, account, "text/html");
                 if (req != null) { req.check(); req.attach(conn); }
                 int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) notifySetCookies(conn);
                 if (code == 301 || code == 302 || code == 307 || code == 308) {
                     String loc = conn.getHeaderField("Location");
                     if (loc != null && !loc.trim().isEmpty()) {
@@ -411,77 +618,92 @@ public final class DoubaoWorkAuth {
     public static JSONObject verifyAndBuildAccount(String rawCookie, String preferredName, String source,
                                                    ConnectionFactory factory, String baseUrlOverride,
                                                    RequestContext req) throws Exception {
-        String cookie = normalizeCookieHeader(rawCookie);
-        JSONObject info = clientInfoFromCookie(cookie);
-        JSONObject probe = new JSONObject();
-        probe.put("cookie", cookie);
-        probe.put("token", cookie);
+        final String[] liveCookie = new String[]{ normalizeCookieHeader(rawCookie) };
+        JSONObject info = clientInfoFromCookie(liveCookie[0]);
+        final JSONObject probe = new JSONObject();
+        probe.put("cookie", liveCookie[0]);
+        probe.put("token", liveCookie[0]);
         for (String k : new String[]{"deviceId", "webId", "teaUuid", "fingerprint", "ttwid"}) {
             if (info.has(k)) probe.put(k, info.optString(k));
         }
 
-        Map<String, String> infoParams = new LinkedHashMap<>();
-        infoParams.put("account_sdk_source", "web");
-        infoParams.put("sdk_version", "2.2.5");
-        JSONObject identity = apiJson(probe, "/passport/account/info/v2/", null, infoParams, factory, baseUrlOverride, req);
-        String uid = identity.optString("user_id_str", "");
-        if (uid.isEmpty()) {
-            long idNum = identity.optLong("user_id", 0);
-            if (idNum > 0) uid = String.valueOf(idNum);
-        }
-        if (uid.isEmpty() || "0".equals(uid) || identity.optBoolean("is_visitor_account", false)) {
-            throw new Failure(401, "session_expired", "豆包工作登录态无效或为游客账号，请重新登录");
-        }
+        final CookieObserver verifyObserver = setCookies -> {
+            String merged = mergeSetCookies(liveCookie[0], setCookies);
+            if (merged != null && !merged.equals(liveCookie[0])) {
+                liveCookie[0] = merged;
+                try {
+                    probe.put("cookie", merged);
+                    probe.put("token", merged);
+                } catch (Exception ignored) { }
+            }
+        };
 
-        JSONObject launch = apiJson(probe, "/alice/user/launch", new JSONObject(), null, factory, baseUrlOverride, req);
-        String bot = launch.optString("assistant_bot_id", "").trim();
-        if (!bot.matches("[1-9][0-9]*")) bot = FALLBACK_BOT;
-        String country = launch.optString("country", "").trim();
-        JSONObject lcfg = launch.optJSONObject("config");
-        String launchWebId = lcfg != null ? lcfg.optString("web_id", "") : "";
-        if (launchWebId.isEmpty()) launchWebId = launch.optString("web_id", "");
-        String launchTtwid = lcfg != null ? lcfg.optString("ttwid", "") : "";
-        if (launchTtwid.isEmpty()) launchTtwid = launch.optString("ttwid", "");
-        JSONObject ug = launch.optJSONObject("ug_campaign_info");
-        String campaignGroup = ug == null ? "" : ug.optString("campaign_group_code", "").trim();
+        return callWithCookieObserver(verifyObserver, () -> {
+            Map<String, String> infoParams = new LinkedHashMap<>();
+            infoParams.put("account_sdk_source", "web");
+            infoParams.put("sdk_version", "2.2.5");
+            JSONObject identity = apiJson(probe, "/passport/account/info/v2/", null, infoParams, factory, baseUrlOverride, req);
+            String uid = identity.optString("user_id_str", "");
+            if (uid.isEmpty()) {
+                long idNum = identity.optLong("user_id", 0);
+                if (idNum > 0) uid = String.valueOf(idNum);
+            }
+            if (uid.isEmpty() || "0".equals(uid) || identity.optBoolean("is_visitor_account", false)) {
+                throw new Failure(401, "session_expired", "豆包工作登录态无效或为游客账号，请重新登录");
+            }
 
-        if (launchWebId.matches("[1-9][0-9]*")) {
-            if (probe.optString("webId", "").isEmpty()) probe.put("webId", launchWebId);
-            if (probe.optString("deviceId", "").isEmpty()) probe.put("deviceId", launchWebId);
-            if (probe.optString("teaUuid", "").isEmpty()) probe.put("teaUuid", launchWebId);
-        }
-        if (!launchTtwid.isEmpty()) probe.put("ttwid", launchTtwid);
+            JSONObject launch = apiJson(probe, "/alice/user/launch", new JSONObject(), null, factory, baseUrlOverride, req);
+            String bot = launch.optString("assistant_bot_id", "").trim();
+            if (!bot.matches("[1-9][0-9]*")) bot = FALLBACK_BOT;
+            String country = launch.optString("country", "").trim();
+            JSONObject lcfg = launch.optJSONObject("config");
+            String launchWebId = lcfg != null ? lcfg.optString("web_id", "") : "";
+            if (launchWebId.isEmpty()) launchWebId = launch.optString("web_id", "");
+            String launchTtwid = lcfg != null ? lcfg.optString("ttwid", "") : "";
+            if (launchTtwid.isEmpty()) launchTtwid = launch.optString("ttwid", "");
+            JSONObject ug = launch.optJSONObject("ug_campaign_info");
+            String campaignGroup = ug == null ? "" : ug.optString("campaign_group_code", "").trim();
 
-        String screenName = identity.optString("screen_name", identity.optString("name", "")).trim();
-        String finalName = !screenName.isEmpty() ? screenName
-                : (preferredName != null && !preferredName.trim().isEmpty() ? preferredName.trim() : ("豆包-" + uid.substring(Math.max(0, uid.length() - 4))));
+            if (launchWebId.matches("[1-9][0-9]*")) {
+                if (probe.optString("webId", "").isEmpty()) probe.put("webId", launchWebId);
+                if (probe.optString("deviceId", "").isEmpty()) probe.put("deviceId", launchWebId);
+                if (probe.optString("teaUuid", "").isEmpty()) probe.put("teaUuid", launchWebId);
+            }
+            if (!launchTtwid.isEmpty()) probe.put("ttwid", launchTtwid);
 
-        JSONObject account = new JSONObject();
-        account.put("id", "doubao_" + uid);
-        account.put("uid", uid);
-        account.put("name", finalName);
-        account.put("token", cookie);
-        account.put("cookie", cookie);
-        account.put("botId", bot);
-        account.put("source", source == null || source.isEmpty() ? "webview" : source);
-        account.put("enabled", true);
-        if (!country.isEmpty()) account.put("country", country);
-        if (!campaignGroup.isEmpty()) account.put("campaignGroup", campaignGroup);
-        for (String k : new String[]{"deviceId", "webId", "teaUuid", "fingerprint", "ttwid"}) {
-            if (!probe.optString(k, "").isEmpty()) account.put(k, probe.optString(k));
-        }
+            String screenName = identity.optString("screen_name", identity.optString("name", "")).trim();
+            String finalName = !screenName.isEmpty() ? screenName
+                    : (preferredName != null && !preferredName.trim().isEmpty() ? preferredName.trim() : ("豆包-" + uid.substring(Math.max(0, uid.length() - 4))));
 
-        // Best-effort initial catalog sync (never fails login if SSR/brief_list hiccups)
-        try {
-            JSONObject cat = syncCatalog(account, factory, baseUrlOverride, req);
-            account.put("models", cat.getJSONArray("models"));
-            account.put("modelMeta", cat.getJSONObject("modelMeta"));
-        } catch (Exception ignored) {
-            JSONObject fb = DoubaoWorkModels.toCatalogPayload(DoubaoWorkModels.fallbackModels(), System.currentTimeMillis());
-            account.put("models", fb.getJSONArray("models"));
-            account.put("modelMeta", fb.getJSONObject("modelMeta"));
-        }
-        return account;
+            JSONObject account = new JSONObject();
+            account.put("id", "doubao_" + uid);
+            account.put("uid", uid);
+            account.put("name", finalName);
+            account.put("token", liveCookie[0]);
+            account.put("cookie", liveCookie[0]);
+            account.put("botId", bot);
+            account.put("source", source == null || source.isEmpty() ? "webview" : source);
+            account.put("enabled", true);
+            if (!country.isEmpty()) account.put("country", country);
+            if (!campaignGroup.isEmpty()) account.put("campaignGroup", campaignGroup);
+            for (String k : new String[]{"deviceId", "webId", "teaUuid", "fingerprint", "ttwid"}) {
+                if (!probe.optString(k, "").isEmpty()) account.put(k, probe.optString(k));
+            }
+
+            // Best-effort initial catalog sync (never fails login if SSR/brief_list hiccups)
+            try {
+                JSONObject cat = syncCatalog(account, factory, baseUrlOverride, req);
+                account.put("models", cat.getJSONArray("models"));
+                account.put("modelMeta", cat.getJSONObject("modelMeta"));
+            } catch (Exception ignored) {
+                JSONObject fb = DoubaoWorkModels.toCatalogPayload(DoubaoWorkModels.fallbackModels(), System.currentTimeMillis());
+                account.put("models", fb.getJSONArray("models"));
+                account.put("modelMeta", fb.getJSONObject("modelMeta"));
+            }
+            account.put("token", liveCookie[0]);
+            account.put("cookie", liveCookie[0]);
+            return account;
+        });
     }
 
     public static JSONObject syncCatalog(JSONObject account, ConnectionFactory factory,
@@ -786,7 +1008,8 @@ public final class DoubaoWorkAuth {
                 byte[] bytes = uplink.toString().getBytes(StandardCharsets.UTF_8);
                 conn.setFixedLengthStreamingMode(bytes.length);
                 try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
-                conn.getResponseCode();
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) notifySetCookies(conn);
             } finally {
                 conn.disconnect();
             }

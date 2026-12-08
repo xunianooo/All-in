@@ -13,9 +13,74 @@ public final class WorkBuddyRefusalPolicy {
     private WorkBuddyRefusalPolicy() {}
     public static final String DEFAULT_SYSTEM = "You are a helpful assistant.";
     private static final Pattern REFUSED = Pattern.compile("unapproved channel|illegal api invocation", Pattern.CASE_INSENSITIVE);
+    private static final Pattern AFTER_TOOLS_REFUSED = Pattern.compile("must end with a user message|[\"']code[\"']\\s*:\\s*[\"']?11153(?![\\d.])", Pattern.CASE_INSENSITIVE);
     private static final Pattern OPENER = Pattern.compile("\\b(You are (?:an?|the)\\s[^\\n.,]{0,60}?\\b(?:agent|assistant))\\s+(powered by|running on|running in|built on|based on)\\b", Pattern.CASE_INSENSITIVE);
     public static boolean eligible(int status, String message) {
         return status == 400 && message != null && REFUSED.matcher(message).find();
+    }
+    /** Explicit 400/11153 refusal when tool results are followed directly by user message(s). */
+    public static boolean isAfterToolsRefusal(int status, String message) {
+        return status == 400 && message != null && message.length() <= 1024 * 1024
+                && AFTER_TOOLS_REFUSED.matcher(message).find();
+    }
+    /** Inserts an empty assistant message between trailing tool results and following user message(s), or returns null. */
+    public static JSONObject replyAfterTools(JSONObject source) throws Exception {
+        JSONObject b = copy(source);
+        JSONArray msgs = b.optJSONArray("messages");
+        if (msgs == null || msgs.length() < 2) return null;
+        int i = msgs.length() - 1;
+        while (i >= 0) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null || !"user".equals(m.optString("role", ""))) break;
+            i--;
+        }
+        if (i == msgs.length() - 1 || i < 0) return null;
+        JSONObject before = msgs.optJSONObject(i);
+        if (before == null || !"tool".equals(before.optString("role", ""))) return null;
+        JSONArray next = new JSONArray();
+        for (int k = 0; k <= i; k++) next.put(msgs.opt(k));
+        next.put(new JSONObject().put("role", "assistant").put("content", ""));
+        for (int k = i + 1; k < msgs.length(); k++) next.put(msgs.opt(k));
+        b.put("messages", next);
+        return b;
+    }
+    /** Bounded per-(provider, accountScope, model) memory with TTL for 11153 replyAfterTools compatibility. */
+    public static final class AfterToolsMemory {
+        private static final int MAX_ENTRIES = 64;
+        static final long TTL_MS = 4L * 60L * 60L * 1000L;
+        private final java.util.LinkedHashMap<String, Long> models = new java.util.LinkedHashMap<String, Long>(64, 0.75f, true) {
+            @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
+                return size() > MAX_ENTRIES;
+            }
+        };
+        private static String key(String provider, String accountScope, String model) {
+            if (provider == null || provider.isEmpty() || model == null || model.isEmpty()) return null;
+            String scope = accountScope == null ? "" : accountScope;
+            return provider + "\0" + scope + "\0" + model;
+        }
+        public synchronized boolean remembered(String provider, String model) {
+            return remembered(provider, "", model, System.currentTimeMillis());
+        }
+        public synchronized boolean remembered(String provider, String accountScope, String model, long nowMs) {
+            String k = key(provider, accountScope, model);
+            if (k == null) return false;
+            Long exp = models.get(k);
+            if (exp == null) return false;
+            if (exp.longValue() <= nowMs) {
+                models.remove(k);
+                return false;
+            }
+            return true;
+        }
+        public synchronized void remember(String provider, String model) {
+            remember(provider, "", model, System.currentTimeMillis());
+        }
+        public synchronized void remember(String provider, String accountScope, String model, long nowMs) {
+            String k = key(provider, accountScope, model);
+            if (k != null) models.put(k, nowMs + TTL_MS);
+        }
+        public synchronized void clear() { models.clear(); }
+        public synchronized int size() { return models.size(); }
     }
     public static final class Proposal {
         public final JSONObject body;
@@ -219,6 +284,8 @@ public final class WorkBuddyRefusalPolicy {
             if(learned>=2) { try { Proposal p=systemAsUserCandidate(400,"unapproved channel",current,true); if(p.changed) { current=p.body; stage=2; } } catch(IllegalArgumentException ignored) { /* unsafe input stays unmodified */ } }
         }
         public JSONObject initial() throws Exception { if(sends!=0) throw new IllegalStateException("initial already issued"); sends=1; return copy(current); }
+        /** Updates the baseline payload after an out-of-band compatibility rewrite (e.g. 11159 strip / 11153 insert). */
+        public void rebase(JSONObject updated) throws Exception { if (updated != null) current = copy(updated); }
         public int sends() { return sends; }
         public String stageName() { return stage==0 ? "original" : (learnedInitial && sends==1 ? "learned_" : "") + (stage==1 ? "comma" : "system_as_user"); }
         /** Call after guards pass, immediately before each physical send. Idempotent. */

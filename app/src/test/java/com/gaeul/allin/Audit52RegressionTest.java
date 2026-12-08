@@ -41,9 +41,11 @@ public final class Audit52RegressionTest {
         }
         final long[] consumed={0};InputStream giant=new InputStream(){public int read(){if(consumed[0]++>=64L*1024*1024)return -1;return 'x';}public int read(byte[] b,int o,int n){int m=(int)Math.min(n,64L*1024*1024-consumed[0]);if(m<=0)return -1;Arrays.fill(b,o,o+m,(byte)'x');consumed[0]+=m;return m;}};
         wire=consume(GatewayStreamReadOfflineTest.stream(ResponsesGatewayOfflineTest.gateway(1),giant,new GatewayStreamReadOfflineTest.Connection(),null,null));
-        check(wire.contains("framing size or memory limit"),"oversized no-newline SSE gives deterministic size error");check(consumed[0]<1024*1024,"bounded reader rejects before reading entire giant line");
+        check(wire.contains("framing size or memory limit"),"oversized no-newline SSE gives deterministic size error");check(consumed[0]<BoundedSseReader.MAX_LINE_CHARS+65536L,"bounded reader rejects before reading entire giant line");
         String line="data: "+String.join("",Collections.nCopies(1024,"x"))+"\n";
-        List<InputStream> frames=new ArrayList<>();for(int i=0;i<600;i++)frames.add(new ByteArrayInputStream(line.getBytes(StandardCharsets.UTF_8)));
+        int eventLines=(BoundedSseReader.MAX_EVENT_CHARS/1024)+32;
+        byte[] lineBytes=line.getBytes(StandardCharsets.UTF_8);
+        List<InputStream> frames=new ArrayList<>(eventLines);for(int i=0;i<eventLines;i++)frames.add(new ByteArrayInputStream(lineBytes));
         InputStream event=new java.io.SequenceInputStream(Collections.enumeration(frames));
         wire=consume(GatewayStreamReadOfflineTest.stream(ResponsesGatewayOfflineTest.gateway(1),event,new GatewayStreamReadOfflineTest.Connection(),null,null));
         check(wire.contains("framing size or memory limit"),"multi-data accumulation has an event cap");check(BoundedSseReader.activeBytes()==0,"all framing reservations released after errors and close");

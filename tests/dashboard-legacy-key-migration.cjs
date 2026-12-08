@@ -18,7 +18,7 @@ const setupCode = slice('    let setupState =', '    // 页面启动初始化');
 
 // ---------------------------------------------------------------- static guard
 const migration = setupCode.slice(
-  setupCode.indexOf('    function showWeakKeyBanner()'),
+  setupCode.indexOf('    function showWeakKeyBanner('),
   setupCode.indexOf('    function openSetupWizard('));
 assert(migration.length > 500, 'migration block must exist');
 assert(migration.includes('/api/server-key'), 'migration writes the gateway key through /api/server-key');

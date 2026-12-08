@@ -3,9 +3,12 @@ package com.gaeul.allin;
 import com.gaeul.allin.json.JSONArray;
 import com.gaeul.allin.json.JSONObject;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * 上下文保护器（Context Guard）——对齐 yetone/magpie 的 maxInputTokens / maxOutputTokens 语义。
@@ -27,6 +30,54 @@ public class ContextGuard {
     public static final int DEFAULT_KEEP_RECENT = 12;
     public static final int DEFAULT_RESERVE_TOKENS = 4096;
     private static final String TRUNCATE_MARKER = "\n\n…[内容过长，已由掌上网关截断]";
+    private static final BigInteger BIG_LONG_MAX = BigInteger.valueOf(Long.MAX_VALUE);
+    private static final BigInteger BIG_LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal BD_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+    private static final BigDecimal BD_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final Pattern STRICT_DECIMAL = Pattern.compile("^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$");
+
+    static long parseSaturatedLong(Object raw, long defaultValue) {
+        if (raw == null || raw == JSONObject.NULL) return defaultValue;
+        if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+            return ((Number) raw).longValue();
+        }
+        if (raw instanceof BigInteger) {
+            BigInteger bi = (BigInteger) raw;
+            if (bi.compareTo(BIG_LONG_MAX) >= 0) return Long.MAX_VALUE;
+            if (bi.compareTo(BIG_LONG_MIN) <= 0) return Long.MIN_VALUE;
+            return bi.longValue();
+        }
+        if (raw instanceof BigDecimal) {
+            return saturateBigDecimal((BigDecimal) raw);
+        }
+        if (raw instanceof Number) {
+            double d = ((Number) raw).doubleValue();
+            if (!Double.isFinite(d)) return defaultValue;
+            if (d >= (double) Long.MAX_VALUE) return Long.MAX_VALUE;
+            if (d <= (double) Long.MIN_VALUE) return Long.MIN_VALUE;
+            return (long) d;
+        }
+        if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            if (s.isEmpty() || s.length() > 128 || !STRICT_DECIMAL.matcher(s).matches()) {
+                return defaultValue;
+            }
+            try {
+                return saturateBigDecimal(new BigDecimal(s));
+            } catch (NumberFormatException ignored) {
+                return defaultValue;
+            }
+        }
+        return defaultValue;
+    }
+
+    private static long saturateBigDecimal(BigDecimal bd) {
+        if (bd.signum() == 0) return 0L;
+        if (bd.compareTo(BD_LONG_MAX) >= 0) return Long.MAX_VALUE;
+        if (bd.compareTo(BD_LONG_MIN) <= 0) return Long.MIN_VALUE;
+        if (bd.abs().compareTo(BigDecimal.ONE) < 0) return 0L;
+        return bd.longValue();
+    }
 
     /** 用户可自由设置的网关上下文参数 */
     public static class Config {
@@ -42,7 +93,7 @@ public class ContextGuard {
         /** 给输出预留的 token，计算输入预算时扣除 */
         public int reserveTokens = DEFAULT_RESERVE_TOKENS;
         /** 上游读超时（秒） */
-        public int requestTimeoutSeconds = 120;
+        public int requestTimeoutSeconds = 180;
         /** 上游连接超时（秒） */
         public int connectTimeoutSeconds = 30;
 
@@ -50,14 +101,20 @@ public class ContextGuard {
             Config c = new Config();
             if (o == null) return c;
             c.enabled = o.optBoolean("enabled", true);
-            c.maxContextTokens = clamp(o.optInt("maxContextTokens", 0), 0, 2000000);
-            c.maxOutputTokens = clamp(o.optInt("maxOutputTokens", 0), 0, 2000000);
-            c.maxBodyBytes = clamp(o.optInt("maxBodyBytes", DEFAULT_MAX_BODY_BYTES), 0, 64 * 1024 * 1024);
-            c.keepRecent = clamp(o.optInt("keepRecent", DEFAULT_KEEP_RECENT), 0, 500);
-            c.reserveTokens = clamp(o.optInt("reserveTokens", DEFAULT_RESERVE_TOKENS), 0, 200000);
-            c.requestTimeoutSeconds = clamp(o.optInt("requestTimeoutSeconds", 120), 15, 900);
-            c.connectTimeoutSeconds = clamp(o.optInt("connectTimeoutSeconds", 30), 5, 300);
+            c.maxContextTokens = clampLong(parseSaturatedLong(o.opt("maxContextTokens"), 0L), 0, 2000000);
+            c.maxOutputTokens = clampLong(parseSaturatedLong(o.opt("maxOutputTokens"), 0L), 0, 2000000);
+            c.maxBodyBytes = clampLong(parseSaturatedLong(o.opt("maxBodyBytes"), DEFAULT_MAX_BODY_BYTES), 0, IngressBody.MAX_LIMIT);
+            c.keepRecent = clampLong(parseSaturatedLong(o.opt("keepRecent"), DEFAULT_KEEP_RECENT), 0, 500);
+            c.reserveTokens = clampLong(parseSaturatedLong(o.opt("reserveTokens"), DEFAULT_RESERVE_TOKENS), 0, 200000);
+            c.requestTimeoutSeconds = clampLong(parseSaturatedLong(o.opt("requestTimeoutSeconds"), 180L), 15, 900);
+            c.connectTimeoutSeconds = clampLong(parseSaturatedLong(o.opt("connectTimeoutSeconds"), 30L), 5, 300);
             return c;
+        }
+
+        private static int clampLong(long v, int lo, int hi) {
+            if (v < (long) lo) return lo;
+            if (v > (long) hi) return hi;
+            return (int) v;
         }
 
         public JSONObject toJson() {
@@ -519,17 +576,19 @@ public class ContextGuard {
         if (cfg.maxOutputTokens <= 0) return;
         int cap = cfg.maxOutputTokens;
         boolean touched = false;
-        if (p.has("max_tokens")) {
-            int cur = p.optInt("max_tokens", cap);
+        boolean hasMaxTokens = p.has("max_tokens") && !p.isNull("max_tokens");
+        boolean hasMaxCompletion = p.has("max_completion_tokens") && !p.isNull("max_completion_tokens");
+        if (hasMaxTokens) {
+            long cur = parseSaturatedLong(p.opt("max_tokens"), cap);
             if (cur > cap) {
                 p.put("max_tokens", cap);
                 touched = true;
             }
-        } else if (!p.has("max_completion_tokens")) {
+        } else if (!hasMaxCompletion) {
             p.put("max_tokens", cap);
             touched = true;
         }
-        if (p.has("max_completion_tokens") && p.optInt("max_completion_tokens", cap) > cap) {
+        if (hasMaxCompletion && parseSaturatedLong(p.opt("max_completion_tokens"), cap) > cap) {
             p.put("max_completion_tokens", cap);
             touched = true;
         }

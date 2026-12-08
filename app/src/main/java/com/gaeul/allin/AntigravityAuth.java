@@ -187,16 +187,39 @@ public class AntigravityAuth {
             "gemini-2.5-flash-thinking", "gemini-2.5-pro"
     };
 
-    /** Antigravity 据以回假 429 的 system prompt 片段（小写） */
+    /** Antigravity 据以回假 429 的 system prompt 片段（小写，对齐 0.2.6 全量 13 条） */
     private static final String[] TURNED_AWAY = {
             "x-anthropic-billing-header:",
             "built on anthropic's claude agent sdk",
             "you are codex, an agent based on gpt-5",
             "you are codex, a coding agent based on gpt-5",
-            "hermes agent, an intelligent ai assistant created by nous research"
+            "rfc 2119 keywords: must, required, should, recommended, may, optional.",
+            "you are hermes agent",
+            "an intelligent ai assistant created by nous research",
+            "you are opencode",
+            "you are a coding agent running in the codex cli",
+            "a coding assistant running inside pi",
+            "you are an ai agent powered by deepseek harness",
+            "you are claude code, anthropic's official cli for claude",
+            "the browser provides no implicit dom, route, or screenshot context."
     };
 
-    private static final String ZERO_WIDTH = "\u200b";
+    /** Antigravity 在用户轮次也会触发假 429 的片段（仅 Codex GPT-5 2 条） */
+    private static final int[] USER_TURNED_AWAY_IDX = { 2, 3 };
+
+    /** 避免 gemini-4-argon 浅答的整段语义改写（上游 #1028） */
+    private static final String REWORD_FROM_DSH_AT =
+            "Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @\"...\" quotes a path containing spaces.";
+    private static final String REWORD_TO_DSH_AT =
+            "When the user writes @ followed by a path, they are pointing at that file or folder. Relative paths start at the workspace root; absolute paths are host paths. A path ending in a slash is a folder, so list it if its contents matter; otherwise it is a file, so open it with the read tool before relying on it. Paths with spaces appear as @\"...\".";
+
+    private static final java.util.regex.Pattern RE_YOURE = java.util.regex.Pattern.compile("^(you)\\s+are", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern RE_SDK = java.util.regex.Pattern.compile("^(built\\s+on\\s+)anthropic's(\\s+)(claude\\s+agent\\s+sdk)$", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern RE_BASED_ON = java.util.regex.Pattern.compile("based(\\s+)on", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern RE_KEYWORDS = java.util.regex.Pattern.compile("(key)(words)", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern RE_CREATED_BY = java.util.regex.Pattern.compile("created(\\s+)by", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern RE_INSIDE = java.util.regex.Pattern.compile("inside", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern RE_PROVIDES = java.util.regex.Pattern.compile("provides", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     /** 连接建立阶段的尝试次数（本机网络对 Google 的握手成功率约五成） */
     public static volatile int HANDSHAKE_TRIES = 8;
@@ -253,8 +276,8 @@ public class AntigravityAuth {
         }
     }
 
-    private static final int MAX_HTTP_LINE = 8192;
-    private static final int MAX_HTTP_HEAD = 65536;
+    private static final int MAX_HTTP_LINE = 32768;
+    private static final int MAX_HTTP_HEAD = 131072;
     private static final java.util.regex.Pattern HTTP_STATUS =
             java.util.regex.Pattern.compile("HTTP/1\\.[01] ([1-5][0-9]{2})(?: .*)?");
 
@@ -2113,6 +2136,10 @@ public class AntigravityAuth {
                 break;
             } catch (Exception e) {
                 lastErr = e;
+                int errStatus = codeAssistStatus(e);
+                if (errStatus == HttpURLConnection.HTTP_UNAUTHORIZED || errStatus == HttpURLConnection.HTTP_FORBIDDEN) {
+                    throw e;
+                }
                 if (marksTierRefused(t, e)) {
                     TIER_REFUSED.put(accKey + "\u0000" + t, System.currentTimeMillis());
                 }
@@ -2267,49 +2294,192 @@ public class AntigravityAuth {
         return id.startsWith("chat_") || id.startsWith("tab_");
     }
 
-    // ---------------------------------------------------------------- 提示词打散
+    // ---------------------------------------------------------------- 提示词语义改写（O(n) 单遍，避免移动端正则回溯）
+
+    private static boolean isInvisible(char c) {
+        return c == '\u00ad' || c == '\u180e'
+                || (c >= '\u200b' && c <= '\u200f')
+                || (c >= '\u2060' && c <= '\u2064')
+                || c == '\ufeff';
+    }
+
+    private static String stripInvisible(String s) {
+        int len = s.length();
+        boolean any = false;
+        for (int i = 0; i < len; i++) {
+            if (isInvisible(s.charAt(i))) { any = true; break; }
+        }
+        if (!any) return s;
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (!isInvisible(c)) sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 将输入单遍归一化：跳过隐形字符，并将任意连续空白折叠为单个空格（同时记录每个归一化字符
+     * 在原串中的起止偏移），既能匹配穿插隐形字符或跨行断词的提示词，又保持严格 O(n) 无回溯。
+     */
+    private static final class NormalizedScan {
+        final String lower;
+        final int[] origStart;
+        final int[] origEnd;
+        final int length;
+        NormalizedScan(String src) {
+            int n = src.length();
+            StringBuilder sb = new StringBuilder(n);
+            int[] starts = new int[n];
+            int[] ends = new int[n];
+            int out = 0;
+            int i = 0;
+            while (i < n) {
+                char c = src.charAt(i);
+                if (isInvisible(c)) {
+                    i++;
+                    continue;
+                }
+                if (Character.isWhitespace(c)) {
+                    int s = i;
+                    i++;
+                    while (i < n && (Character.isWhitespace(src.charAt(i)) || isInvisible(src.charAt(i)))) {
+                        i++;
+                    }
+                    // 跳过开头处附带的前置隐形字符不会污染空格；向后吃掉连续空白/隐形字符
+                    starts[out] = s;
+                    ends[out] = i;
+                    sb.append(' ');
+                    out++;
+                } else {
+                    starts[out] = i;
+                    ends[out] = i + 1;
+                    sb.append(Character.toLowerCase(c));
+                    out++;
+                    i++;
+                }
+            }
+            this.lower = sb.toString();
+            this.origStart = starts;
+            this.origEnd = ends;
+            this.length = out;
+        }
+    }
+
+    private static String rewordMatchedRule(int ruleIndex, String cleanSegment) {
+        switch (ruleIndex) {
+            case 0: // x-anthropic-billing-header:
+                return "";
+            case 1: // built on anthropic's claude agent sdk
+                return RE_SDK.matcher(cleanSegment).replaceFirst("$1the$2$3 by Anthropic");
+            case 2: // you are codex, an agent based on gpt-5
+            case 3: // you are codex, a coding agent based on gpt-5
+                return RE_BASED_ON.matcher(cleanSegment).replaceFirst("built$1on");
+            case 4: // rfc 2119 keywords: ...
+                return RE_KEYWORDS.matcher(cleanSegment).replaceFirst("$1 $2");
+            case 5: // you are hermes agent
+            case 7: // you are opencode
+            case 8: // you are a coding agent running in the codex cli
+            case 10: // you are an ai agent powered by deepseek harness
+            case 11: // you are claude code, anthropic's official cli for claude
+                return RE_YOURE.matcher(cleanSegment).replaceFirst("$1're");
+            case 6: // an intelligent ai assistant created by nous research
+                return RE_CREATED_BY.matcher(cleanSegment).replaceFirst("built$1by");
+            case 9: // a coding assistant running inside pi
+                return RE_INSIDE.matcher(cleanSegment).replaceFirst("within");
+            case 12: // the browser provides no implicit dom, route, or screenshot context.
+                return RE_PROVIDES.matcher(cleanSegment).replaceFirst("gives");
+            default:
+                return cleanSegment;
+        }
+    }
+
+    private static String cloakRules(String text, int[] ruleIndices) {
+        if (text == null || text.isEmpty()) return text;
+        NormalizedScan scan = new NormalizedScan(text);
+        if (scan.length == 0) return text;
+        List<int[]> matches = null;
+        for (int idx : ruleIndices) {
+            String pat = TURNED_AWAY[idx];
+            int from = 0;
+            while (true) {
+                int hit = scan.lower.indexOf(pat, from);
+                if (hit < 0) break;
+                int origFrom = scan.origStart[hit];
+                int origTo = scan.origEnd[hit + pat.length() - 1];
+                if (idx == 0) {
+                    // x-anthropic-billing-header: 整行删除（含末尾换行）
+                    while (origTo < text.length() && text.charAt(origTo) != '\n') origTo++;
+                    if (origTo < text.length() && text.charAt(origTo) == '\n') origTo++;
+                }
+                if (matches == null) matches = new ArrayList<int[]>(4);
+                matches.add(new int[]{ origFrom, origTo, idx });
+                if (idx == 0) {
+                    int nextFrom = hit + pat.length();
+                    while (nextFrom < scan.length && scan.origStart[nextFrom] < origTo) nextFrom++;
+                    from = nextFrom;
+                    continue;
+                }
+                from = hit + pat.length();
+            }
+        }
+        if (matches == null || matches.isEmpty()) return text;
+        Collections.sort(matches, new java.util.Comparator<int[]>() {
+            @Override
+            public int compare(int[] a, int[] b) {
+                if (a[0] != b[0]) return Integer.compare(a[0], b[0]);
+                return Integer.compare(b[1], a[1]);
+            }
+        });
+        StringBuilder out = new StringBuilder(text.length() + 32);
+        int prev = 0;
+        for (int[] m : matches) {
+            if (m[0] < prev) continue;
+            out.append(text, prev, m[0]);
+            String clean = stripInvisible(text.substring(m[0], m[1]));
+            out.append(rewordMatchedRule(m[2], clean));
+            prev = m[1];
+        }
+        out.append(text, prev, text.length());
+        return out.toString();
+    }
+
+    private static final int[] ALL_TURNED_AWAY_IDX = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
 
     /** system prompt 里有没有 Antigravity 会拒绝的词 */
     public static boolean turnsAway(String system) {
         if (system == null || system.isEmpty()) return false;
-        String low = system.toLowerCase();
+        NormalizedScan scan = new NormalizedScan(system);
         for (String line : TURNED_AWAY) {
-            if (low.contains(line)) return true;
+            if (scan.lower.indexOf(line) >= 0) return true;
         }
         return false;
     }
 
     /**
-     * 在每个命中片段的第一个字符后插一个 U+200B。Google 的检查过不去，
-     * 模型照读（upstream antigravityCloak 同款做法）。
+     * 对系统提示词执行 13 条语义改写（并清理隐形字符），替换已失效的零宽字符方案。
      */
     public static String cloak(String system) {
-        if (!turnsAway(system)) return system;
-        String low = system.toLowerCase();
-        List<Integer> at = new ArrayList<Integer>();
-        for (String line : TURNED_AWAY) {
-            int i = 0;
-            while (true) {
-                int j = low.indexOf(line, i);
-                if (j < 0) break;
-                at.add(j + 1);
-                i = j + line.length();
-            }
+        return cloakRules(system, ALL_TURNED_AWAY_IDX);
+    }
+
+    /** 仅对用户轮次执行 2 条 Codex GPT-5 语义改写（防用户粘贴 AGENTS.md 触发裸 429）。 */
+    public static String cloakUser(String text) {
+        return cloakRules(text, USER_TURNED_AWAY_IDX);
+    }
+
+    /** 对已知引发 gemini-4-argon 浅答的固定段落做等价语义改写。 */
+    public static String reword(String system) {
+        if (system == null || system.isEmpty()) return system;
+        if (system.contains(REWORD_FROM_DSH_AT)) {
+            return system.replace(REWORD_FROM_DSH_AT, REWORD_TO_DSH_AT);
         }
-        if (at.isEmpty()) return system;
-        Collections.sort(at);
-        StringBuilder sb = new StringBuilder(system.length() + at.size() * 3);
-        int prev = 0;
-        int last = -1;
-        for (Integer idx : at) {
-            if (idx == last) continue;
-            last = idx;
-            sb.append(system, prev, idx);
-            sb.append(ZERO_WIDTH);
-            prev = idx;
-        }
-        sb.append(system.substring(prev));
-        return sb.toString();
+        return system;
+    }
+
+    /** 发送给 Antigravity 的系统提示词总入口（先 cloak 再 reword）。 */
+    public static String outgoingSystem(String system) {
+        return reword(cloak(system));
     }
 
     /** Antigravity 那个假 429 的识别（额度其实没动） */

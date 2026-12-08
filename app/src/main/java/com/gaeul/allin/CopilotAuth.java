@@ -267,7 +267,11 @@ public class CopilotAuth {
     public static final class ExchangeResult {
         public final Tok token;
         public final int status;
-        ExchangeResult(Tok token, int status) { this.token = token; this.status = status; }
+        public final long retryAfterMs;
+        ExchangeResult(Tok token, int status) { this(token, status, 0L); }
+        ExchangeResult(Tok token, int status, long retryAfterMs) {
+            this.token = token; this.status = status; this.retryAfterMs = Math.max(0L, retryAfterMs);
+        }
         public boolean needsSignIn() { return status == 401; }
     }
     public static final class TypedAuthException extends Exception {
@@ -275,8 +279,11 @@ public class CopilotAuth {
         public final boolean needsSignIn;
         public final long retryAfterMs;
         TypedAuthException(int status, boolean needsSignIn) {
+            this(status, needsSignIn, 0L);
+        }
+        TypedAuthException(int status, boolean needsSignIn, long retryAfterMs) {
             super("Copilot token exchange failed (HTTP " + status + ")");
-            this.status = status; this.needsSignIn = needsSignIn; this.retryAfterMs = 0L;
+            this.status = status; this.needsSignIn = needsSignIn; this.retryAfterMs = Math.max(0L, retryAfterMs);
         }
     }
     interface CandidateTransport { ExchangeResult exchange(String refresh) throws Exception; }
@@ -295,12 +302,36 @@ public class CopilotAuth {
         if (result == null || result.token == null || result.token.token == null || result.token.token.isEmpty()
                 || result.status < 200 || result.status >= 300) {
             int status = result == null ? 0 : result.status;
-            throw new TypedAuthException(status, status == 401);
+            long retryAfter = result == null ? 0L : result.retryAfterMs;
+            throw new TypedAuthException(status, status == 401, retryAfter);
         }
         copy.put("access", result.token.token);
         copy.put("token", result.token.token);
         copy.put("expires", result.token.expires);
         return copy;
+    }
+    /** 对齐 magpie copilot_tos.go：解析 Retry-After / X-Ratelimit-Reset 及 403/429 风控冷却，防止后台高频重打 GitHub。 */
+    static long parseExchangeCooldownMs(int status, String retryAfterHeader, String rateResetHeader, String errorBody, long nowMs) {
+        if (status != 403 && status != 429) return 0L;
+        if (retryAfterHeader != null && !retryAfterHeader.trim().isEmpty()) {
+            try {
+                long secs = Long.parseLong(retryAfterHeader.trim());
+                if (secs > 0L) return Math.min(24L * 3_600_000L, secs * 1000L);
+            } catch (NumberFormatException ignored) { }
+        }
+        if (rateResetHeader != null && !rateResetHeader.trim().isEmpty()) {
+            try {
+                long resetEpochSec = Long.parseLong(rateResetHeader.trim());
+                long delta = resetEpochSec * 1000L - nowMs;
+                if (delta > 0L) return Math.min(24L * 3_600_000L, delta);
+            } catch (NumberFormatException ignored) { }
+        }
+        String lower = errorBody == null ? "" : errorBody.toLowerCase(java.util.Locale.ROOT);
+        if (status == 403 && (lower.contains("terms") || lower.contains("policy") || lower.contains("suspended")
+                || lower.contains("abusive") || lower.contains("disabled") || lower.contains("no_copilot"))) {
+            return 3_600_000L; // 1 小时
+        }
+        return status == 403 ? 5L * 60_000L : 2L * 60_000L;
     }
     public static Tok exchange(String githubToken) { return exchangeResult(githubToken).token; }
     public static ExchangeResult exchangeResult(String githubToken) {
@@ -313,7 +344,15 @@ public class CopilotAuth {
             conn.setRequestProperty("Editor-Plugin-Version", PLUGIN_VERSION);
             conn.setRequestProperty("Authorization", "Bearer " + githubToken);
             int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) { conn.disconnect(); return new ExchangeResult(null, code); }
+            if (code < 200 || code >= 300) {
+                String retryAfter = conn.getHeaderField("Retry-After");
+                String rateReset = conn.getHeaderField("X-Ratelimit-Reset");
+                String errBody = "";
+                try { errBody = text(conn); } catch (Exception ignored) { }
+                conn.disconnect();
+                long cooldown = parseExchangeCooldownMs(code, retryAfter, rateReset, errBody, System.currentTimeMillis());
+                return new ExchangeResult(null, code, cooldown);
+            }
             String raw = text(conn);
             JSONObject j = new JSONObject(raw);
             String token = j.optString("token", "");

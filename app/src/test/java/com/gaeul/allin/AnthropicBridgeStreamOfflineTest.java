@@ -103,7 +103,7 @@ public final class AnthropicBridgeStreamOfflineTest {
         AnthropicBridge.StreamState bounded = new AnthropicBridge.StreamState("fixture");
         bounded.onChunk(chunk("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"one\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"y\",\"function\":{\"name\":\"two\"}}]}}]}"));
         StringBuilder huge = new StringBuilder();
-        for (int i = 0; i < 1100000; i++) huge.append('x');
+        for (int i = 0; i < 8 * 1024 * 1024 + 1024; i++) huge.append('x');
         JSONObject call = new JSONObject().put("index", 1).put("function", new JSONObject().put("arguments", huge.toString()));
         JSONObject c = new JSONObject().put("choices", new com.gaeul.allin.json.JSONArray().put(new JSONObject().put("delta", new JSONObject().put("tool_calls", new com.gaeul.allin.json.JSONArray().put(call)))));
         require(bounded.onChunk(c).toString().contains("event: error") && bounded.isFailed(), "deferred buffer overflow must fail");

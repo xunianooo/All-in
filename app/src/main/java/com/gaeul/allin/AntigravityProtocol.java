@@ -128,6 +128,41 @@ public final class AntigravityProtocol {
         return text;
     }
 
+    private static final java.util.regex.Pattern TOS_DISABLED_RE = java.util.regex.Pattern.compile(
+            "(?i)disabled\\s+in\\s+this\\s+account\\s+for\\s+violation\\s+of\\s+terms\\s+of\\s+service|violating\\s+the\\s+terms\\s+of\\s+service");
+
+    /**
+     * 极严判定 Google Antigravity 403 ToS 停用：
+     * 必须为 HTTP 403 + 合法 JSON error 对象 + 排除 Scope 不足与地区限制 + 精准命中 ToS 停用文案。
+     */
+    static boolean isTermsOfServiceDisabled(int status, String safeBody) {
+        if (status != 403 || safeBody == null || safeBody.isEmpty()) return false;
+        String trimmed = safeBody.trim();
+        if (!trimmed.startsWith("{")) return false;
+        JSONObject root;
+        try { root = new JSONObject(trimmed); } catch (Exception ignored) { return false; }
+        JSONObject error = root.optJSONObject("error");
+        if (error == null) return false;
+        String message = error.optString("message", "");
+        if (message.isEmpty()) return false;
+        JSONArray details = error.optJSONArray("details");
+        if (details != null) {
+            for (int i = 0; i < Math.min(details.length(), 16); i++) {
+                JSONObject detail = details.optJSONObject(i);
+                if (detail != null && "ACCESS_TOKEN_SCOPE_INSUFFICIENT".equals(detail.optString("reason", ""))) {
+                    return false;
+                }
+            }
+        }
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("not currently available in your location")
+                || lower.contains("unsupported country")
+                || lower.contains("unsupported region")) {
+            return false;
+        }
+        return TOS_DISABLED_RE.matcher(message).find();
+    }
+
     /** Display-only Google error facts; no routing, cooldown, refresh or retry decisions. */
     static void describeRefusal(JSONObject into, int status, String safeBody) {
         JSONObject root;
@@ -161,6 +196,10 @@ public final class AntigravityProtocol {
             into.put("failureLayer", "inference").put("failureLayerLabel", "服务资格与地区")
                     .put("failureLabel", "Google 拒绝服务资格或地区 (403)")
                     .put("advice", "Google 按服务资格或地区拒绝本次调用；这不证明凭据过期。若同账号在 Magpie 可用，请对照授权范围、项目与应用实际网络出口，避免连续重试。");
+        } else if (TOS_DISABLED_RE.matcher(message).find()) {
+            into.put("failureLayer", "account").put("failureLayerLabel", "账号停用")
+                    .put("failureLabel", "已被 Google 停用 (403 ToS)")
+                    .put("advice", "Google 明确报告该账号因违反服务条款被停用，网关已暂停对其路由（最长 30 天，不修改原配置与备份）；若已申诉恢复，可在面板点击解除停用或重新登录。");
         } else {
             into.put("failureLayer", "inference").put("failureLayerLabel", "访问权限与资格")
                     .put("advice", "Google 拒绝本次调用。仅凭 403 无法区分服务资格、授权范围或模型权限；请结合上游原因核对，不要直接删除账号。");

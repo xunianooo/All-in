@@ -57,4 +57,32 @@ for(const dark of [true,false]){
  const page='<!doctype html><html><head>'+setup+head+'</head><body><pre id="result">'+(dark?'dark':'light')+'</pre><script>document.getElementById("result").textContent=document.documentElement.getAttribute("data-theme");</script></body></html>';
  assert.equal(dom(page,100).match(/id="result"[^>]*>([^<]+)/)?.[1],dark?'dark':'light');checks++;
 }
-console.log('Startup theme: '+checks+' browser scenarios passed; early false bridge, manual modes, live reconciliation and desktop fallback.');
+// Exercise the actual early bootstrap and settings code with independently failing storage operations.
+const motionStart=source.indexOf("    const MOTION_KEY = 'allin_motion_mode';",end-4000);
+const motionEnd=source.indexOf('    // ==================== 每日用量热力图',motionStart);
+assert(motionStart>0&&motionEnd>motionStart);
+const motion=source.slice(motionStart,motionEnd);
+for(const scenario of ['existing-write-fails','read-fails','read-fails-after-start']){
+ const setup=`<script>
+ let stored='standard',failRead=${scenario==='read-fails'},failWrite=${scenario==='existing-write-fails'},system=false,systemListener;
+ Object.defineProperty(window,'localStorage',{value:{getItem:key=>{if(key==='allin_motion_mode'&&failRead)throw Error('read');return key==='allin_motion_mode'?stored:null;},setItem:(key,value)=>{if(failWrite)throw Error('write');stored=value;}}});
+ window.matchMedia=query=>({get matches(){return query.includes('motion')&&system;},addEventListener:(type,fn)=>{if(query.includes('motion'))systemListener=fn;}});
+ </script>`;
+ const exercise=`<script>${motion}
+ try {
+ const check=(ok,label)=>{if(!ok)throw Error(label)};
+ check(document.documentElement.dataset.motionMode==='${scenario==='read-fails'?'auto':'standard'}','startup mode');
+ ${scenario==='read-fails-after-start'?'failRead=true;':''}
+ setReducedMotionEnabled(true);
+ check(document.documentElement.dataset.motion==='reduced'&&motionModeNow()==='reduced','manual mode after storage error');
+ check(document.getElementById('reduced-motion-toggle').checked,'toggle reflects manual choice');
+ system=true;systemListener();system=false;systemListener();
+ check(document.documentElement.dataset.motion==='reduced'&&motionModeNow()==='reduced','system event overwrote manual choice');
+ check(document.getElementById('motion-hint').innerText.includes('已开启'),'manual hint lost');
+ ${scenario==='existing-write-fails'?"check(stored==='standard'&&window.__motionStorageFailed,'failed write did not preserve old stored value');":''}
+ document.getElementById('result').textContent='PASS';
+ }catch(e){document.getElementById('result').textContent='FAIL '+e.message;}</script>`;
+ const page='<!doctype html><html><head>'+setup+head+'</head><body><input type="checkbox" id="reduced-motion-toggle"><p id="motion-hint"></p><pre id="result">WAIT</pre>'+exercise+'</body></html>';
+ assert.equal(dom(page,500).match(/id="result"[^>]*>([^<]+)/)?.[1],'PASS',scenario);checks++;
+}
+console.log('Startup theme and motion: '+checks+' browser scenarios passed, including storage failures.');

@@ -22,6 +22,10 @@ public final class NativeAnthropicPolicyOfflineTest {
         check(!NativeAnthropicPolicy.requiresNative(plain), "plain conversion");
         JSONObject signed = request("[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"signed-value\"}]");
         check(NativeAnthropicPolicy.requiresNative(signed), "empty thinking");
+        JSONObject unsignedThinking = request("[{\"type\":\"thinking\",\"thinking\":\"bridge reasoning\",\"signature\":\"\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Tokyo\"}}]");
+        check(!NativeAnthropicPolicy.requiresNative(unsignedThinking), "unsigned bridge thinking must allow cross-protocol turn 2");
+        JSONObject opaqueThinking = request("[{\"type\":\"thinking\",\"thinking\":\"x\",\"signature\":\"\",\"extra\":17}]");
+        check(NativeAnthropicPolicy.requiresNative(opaqueThinking), "thinking with opaque extra field stays native");
         check(new JSONObject(NativeAnthropicPolicy.maskRequest(signed.toString(), session, config, null))
                 .getJSONArray("messages").getJSONObject(0).getJSONArray("content").getJSONObject(0)
                 .getString("signature").equals("signed-value"), "signature preserved");

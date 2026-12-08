@@ -554,6 +554,7 @@ public final class CatPawAuth {
         } catch (Exception invalid) { throw new Failure(502, null, true); }
         StringBuilder text = new StringBuilder();
         StringBuilder reasoning = new StringBuilder();
+        java.util.LinkedHashMap<String, JSONObject> latestToolUses = new java.util.LinkedHashMap<String, JSONObject>();
         JSONObject usage = null;
         boolean contentSeen = false;
         boolean visibleText = false;
@@ -593,30 +594,61 @@ public final class CatPawAuth {
                 if (msg.has("content")) malformed = true;
                 continue;
             }
+            StringBuilder frameText = new StringBuilder();
+            StringBuilder frameReasoning = new StringBuilder();
+            boolean frameSawText = false;
+            boolean frameSawReasoning = false;
             for (int k = 0; k < content.length(); k++) {
                 JSONObject c = content.optJSONObject(k);
                 if (c == null) { malformed = true; continue; }
-                if (!"text".equals(c.optString("type"))) continue;
+                String partType = c.optString("type");
+                if ("tool_use".equals(partType)) {
+                    String useId = c.optString("toolCallId", "").trim();
+                    String useName = c.optString("toolName", "").trim();
+                    if (!useName.isEmpty()) {
+                        String key = !useId.isEmpty() ? useId : (useName + "#" + k);
+                        Object rawParams = c.has("toolParams") && !c.isNull("toolParams") ? c.opt("toolParams") : new JSONObject();
+                        latestToolUses.put(key, new JSONObject().put("id", useId).put("name", useName).put("params", rawParams));
+                        contentSeen = true;
+                    }
+                    continue;
+                }
+                if (!"text".equals(partType)) continue;
                 if (c.has("text")) {
                     if (!(c.opt("text") instanceof String)) { malformed = true; continue; }
-                    String current=c.getString("text"), head=current.replaceFirst("^\\s+", "");
-                    // npm 0.2.2: only an initial, model-less frame is the
-                    // balance gate. A model quoting these words is an answer.
-                    boolean modelless=msg.isNull("model") && msg.isNull("modelDisplayName");
-                    if (!visibleText && modelless && head.startsWith("当前余额不足以完成本次操作")) throw new Failure(402,null,true);
-                    text.setLength(0); text.append(current); contentSeen = true;
-                    if (!head.isEmpty() && !(modelless && "当前余额不足以完成本次操作".startsWith(head))) visibleText=true;
+                    frameText.append(c.getString("text"));
+                    frameSawText = true;
+                    contentSeen = true;
                 }
                 if (c.has("reasoningContent")) {
                     if (!(c.opt("reasoningContent") instanceof String)) { malformed = true; continue; }
-                    reasoning.setLength(0); reasoning.append(c.getString("reasoningContent")); contentSeen = true;
+                    frameReasoning.append(c.getString("reasoningContent"));
+                    frameSawReasoning = true;
+                    contentSeen = true;
                 }
+            }
+            if (frameSawText) {
+                String current = frameText.toString(), head = current.replaceFirst("^\\s+", "");
+                // npm 0.2.2: only an initial, model-less frame is the
+                // balance gate. A model quoting these words is an answer.
+                boolean modelless = msg.isNull("model") && msg.isNull("modelDisplayName");
+                if (!visibleText && modelless && head.startsWith("当前余额不足以完成本次操作")) throw new Failure(402, null, true);
+                text.setLength(0); text.append(current);
+                if (!head.isEmpty() && !(modelless && "当前余额不足以完成本次操作".startsWith(head))) visibleText = true;
+            }
+            if (frameSawReasoning) {
+                reasoning.setLength(0); reasoning.append(frameReasoning);
             }
         }
         if (!contentSeen) throw new Failure(502, null, true);
         JSONObject out = new JSONObject();
         out.put("text", text.toString());
         out.put("reasoning", reasoning.toString());
+        if (!latestToolUses.isEmpty()) {
+            JSONArray usesArr = new JSONArray();
+            for (JSONObject u : latestToolUses.values()) usesArr.put(u);
+            out.put("toolUses", usesArr);
+        }
         out.put("turnComplete", done && !malformed);
         if(done && !malformed && usage!=null)out.put("usage",usage);
         return out;

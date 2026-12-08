@@ -39,7 +39,15 @@ public final class Audit53RegressionTest {
             switch(m.getName()){case "getUri":return uri;case "getMethod":return NanoHTTPD.Method.valueOf(method);case "getHeaders":return h;case "getInputStream":return in;case "getParameters":return params;case "getParms":return Collections.emptyMap();case "getRemoteIpAddress":return remote;default:return null;}
         });
     }
-    static NanoHTTPD.Response request(GatewayServer g,String path,String method,String body)throws Exception{return g.serve(session(path,method,body,"127.0.0.1",Collections.emptyMap()));}
+    static NanoHTTPD.Response request(GatewayServer g,String path,String method,String body)throws Exception {
+        NanoHTTPD.IHTTPSession request = session(path, method, body, "127.0.0.1", Collections.emptyMap());
+        if (GatewayAccessPolicy.model(path)) {
+            JSONObject server = cfg(g).getJSONObject("server");
+            request.getHeaders().remove("x-all-in-management");
+            request.getHeaders().put("authorization", "Bearer " + server.getString("authKey"));
+        }
+        return g.serve(request);
+    }
     static String body(NanoHTTPD.Response r)throws Exception{try{return ResponsesGatewayOfflineTest.read(r.getData());}finally{r.close();}}
     static final AtomicInteger oauthSends=new AtomicInteger();
     static final String ATTACK="<script>window.__audit53=1</script>&\"'";
@@ -125,8 +133,16 @@ public final class Audit53RegressionTest {
         long initial=BoundedSseReader.activeBytes();check(initial==0,"L1 starts with zero framing reservations");
         String full=String.join("",Collections.nCopies(BoundedSseReader.MAX_LINE_CHARS,"x"))+"\n";
         List<BoundedSseReader> readers=new ArrayList<>();
+        int slots=(int)(BoundedSseReader.MAX_ACTIVE_BYTES/((long)BoundedSseReader.MAX_LINE_CHARS*BoundedSseReader.BYTES_PER_CHAR));
         try{
-            for(int i=0;i<8;i++){BoundedSseReader br=new BoundedSseReader(new StringReader(full));readers.add(br);check(br.readLine().length()==BoundedSseReader.MAX_LINE_CHARS,"L1 max legal line "+i);}
+            for(int i=0;i<slots;i++){BoundedSseReader br=new BoundedSseReader(new StringReader(full));readers.add(br);check(br.readLine().length()==BoundedSseReader.MAX_LINE_CHARS,"L1 max legal line "+i);}
+            long remainingBytes=BoundedSseReader.MAX_ACTIVE_BYTES-BoundedSseReader.activeBytes();
+            if(remainingBytes>0L){
+                int remChars=(int)(remainingBytes/BoundedSseReader.BYTES_PER_CHAR);
+                String tail=String.join("",Collections.nCopies(remChars,"x"))+"\n";
+                BoundedSseReader rem=new BoundedSseReader(new StringReader(tail));readers.add(rem);
+                check(rem.readLine().length()==remChars,"L1 remainder legal line");
+            }
             check(BoundedSseReader.activeBytes()==BoundedSseReader.MAX_ACTIVE_BYTES,"L1 all active budget accounted");
             BoundedSseReader extra=new BoundedSseReader(new StringReader("x\n"));boolean rejected=false;try{extra.readLine();}catch(IOException e){rejected=true;}finally{extra.close();}
             check(rejected&&BoundedSseReader.activeBytes()==BoundedSseReader.MAX_ACTIVE_BYTES,"L1 oversubscription fails closed without leak");

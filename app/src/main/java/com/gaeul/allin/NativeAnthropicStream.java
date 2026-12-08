@@ -18,7 +18,7 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         void onComplete(boolean success);
         default void onFailure(String lastEvent, String reason, Throwable cause) {}
     }
-    private static final int MAX_FRAME = 4 * 1024 * 1024;
+    private static final int MAX_FRAME = 8 * 1024 * 1024;
     private static final int MAX_OPEN_BLOCKS = 128;
     private static final byte[] ERROR = ("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"upstream_error\",\"message\":\"Invalid or incomplete upstream stream\"}}\n\n").getBytes(StandardCharsets.UTF_8);
     private final InputStream upstream;

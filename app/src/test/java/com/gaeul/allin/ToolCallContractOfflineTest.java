@@ -415,7 +415,7 @@ public final class ToolCallContractOfflineTest {
         String name = "lookup_weather";
         String prefix = "{\"blob\":\"";
         String suffix = "\"}";
-        int maxArgument = 1024 * 1024 - ID_A.length() - name.length();
+        int maxArgument = 8 * 1024 * 1024 - ID_A.length() - name.length();
         for (int extra : new int[]{0, 1}) {
             String args = prefix + "x".repeat(maxArgument - prefix.length() - suffix.length() + extra) + suffix;
             StringBuilder raw = new StringBuilder();

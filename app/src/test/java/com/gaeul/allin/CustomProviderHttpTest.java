@@ -102,6 +102,48 @@ public final class CustomProviderHttpTest {
             }
         }
     }
+    static void structuredToolOutput() throws Exception {
+        JSONArray text = new JSONArray()
+                .put(new JSONObject().put("type", "input_text").put("text", "9193"))
+                .put(new JSONObject().put("type", "input_text").put("text", "second part"));
+        JSONArray media = new JSONArray(text.toString())
+                .put(new JSONObject().put("type", "input_image").put("file_id", "file-image-fixture"))
+                .put(new JSONObject().put("type", "input_file").put("file_id", "file-document-fixture"));
+        JSONArray invalid = new JSONArray().put(new JSONObject().put("type", "input_text").put("text", 42));
+        for (String upstream : new String[]{"openai", "anthropic", "responses"}) {
+            for (boolean stream : new boolean[]{false, true}) {
+                for (JSONArray output : new JSONArray[]{text, media, invalid}) {
+                    try (Peer peer = new Peer(upstream)) {
+                        GatewayServer gateway = RoutingSetupOfflineTest.server(config(provider(upstream, "auto", peer.base())));
+                        gateway.setVendorConnectionsForTests(url -> (HttpURLConnection) new URL(url).openConnection());
+                        JSONObject request = ingress("responses", stream, true);
+                        request.getJSONArray("input").getJSONObject(1).put("output", output);
+                        NanoHTTPD.Response response = call(gateway, "/v1/responses", "POST", request, false);
+                        int status = response.getStatus().getRequestStatus();
+                        String payload = GatewayAccessBoundaryOfflineTest.body(response);
+                        if (output == invalid) {
+                            check(status == 400 && peer.calls.get() == 0, "invalid tool output sent upstream");
+                        } else if (output == media && !"responses".equals(upstream)) {
+                            check(status == 400 && payload.contains("media requires a native Responses route")
+                                    && peer.calls.get() == 0, "translated tool media sent upstream");
+                        } else {
+                            check(status == 200 && payload.contains("PASS9193") && peer.calls.get() == 1,
+                                    "structured tool output failed for " + upstream + " stream=" + stream + " status=" + status);
+                            if ("responses".equals(upstream)) {
+                                JSONObject result = peer.received.getJSONArray("input").getJSONObject(1);
+                                check("call_1".equals(result.getString("call_id"))
+                                        && output.similar(result.getJSONArray("output")), "native tool output array changed");
+                            } else {
+                                check(peer.received.toString().contains("9193\\nsecond part"),
+                                        "converted tool output lost a text part");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     static void management() throws Exception {
         Path dir=Files.createTempDirectory("custom-api-http-");
         try(Peer peer=new Peer("openai")) {
@@ -242,5 +284,5 @@ public final class CustomProviderHttpTest {
             try(java.util.stream.Stream<Path> walk=Files.walk(dir)){walk.sorted(Comparator.reverseOrder()).forEach(p->{try{Files.deleteIfExists(p);}catch(IOException e){throw new UncheckedIOException(e);}});}
         }
     }
-    public static void main(String[] args)throws Exception {headersAndRejections();management();matrix();relayIntegrationRegressions();System.out.println("CustomProviderHttpTest PASS "+checks+" assertions; 18 protocol/SSE/tool-result paths, 6 auth paths, management/CAS/catalog/security, 9 relay integration regressions");}
+    public static void main(String[] args)throws Exception {headersAndRejections();management();matrix();structuredToolOutput();relayIntegrationRegressions();System.out.println("CustomProviderHttpTest PASS "+checks+" assertions; 18 protocol/SSE/tool-result paths, 6 auth paths, management/CAS/catalog/security, 9 relay integration regressions");}
 }

@@ -75,7 +75,9 @@ public final class GatewayWiringAuditHttpTest {
                 server.setMiniMaxRefreshForTests(token->{ throw new AssertionError("fresh fixture token must not refresh"); });
             } else {
                 provider.put("keys",new JSONArray().put("fixture-key"));
-                if("zcode".equals(providerId)) provider.put("accounts",new JSONArray().put(new JSONObject().put("id","gift-account").put("jwt","fixture-jwt").put("device","fixture-device")));
+                if("zcode".equals(providerId)) provider.put("accounts",new JSONArray()
+                        .put(new JSONObject().put("id","gift-account").put("jwt","fixture-jwt").put("device","fixture-device"))
+                        .put(new JSONObject().put("id","paid-account").put("token","fixture-key").put("plan","pro")));
             }
             if(guard>0) cfg.put("guard",new JSONObject().put("enabled",true).put("maxOutputTokens",guard));
             else cfg.put("guard",new JSONObject().put("enabled",true).put("maxOutputTokens",0));

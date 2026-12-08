@@ -77,7 +77,13 @@ final class CatPawStream extends InputStream {
     private final JSONArray tools;
     private final Object toolChoice;
     private final PrivacyMasker.Session mask;
+    private final boolean toolsActive;
     private boolean holdingToolPrefix;
+    private int emittedOffset;
+    private boolean emittedAnyProse;
+    private final CatPawToolBridge.ObjectMemo scanMemo = new CatPawToolBridge.ObjectMemo();
+    private final JSONArray streamedTextCalls = new JSONArray();
+    private final LinkedHashMap<String, JSONObject> nativeToolUses = new LinkedHashMap<String, JSONObject>();
 
     private CatPawStream(Reply reply, String model, RequestContext request, JSONArray tools,
                          Object toolChoice, PrivacyMasker.Session mask) {
@@ -87,41 +93,85 @@ final class CatPawStream extends InputStream {
         this.tools = tools;
         this.toolChoice = toolChoice;
         this.mask = mask;
-        holdingToolPrefix = tools != null && tools.length() > 0;
+        this.toolsActive = CatPawToolBridge.offersTools(tools, toolChoice);
+        this.holdingToolPrefix = this.toolsActive;
         reader = new InputStreamReader(reply.input, StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT));
     }
 
-    private String visibleText(String next) {
-        if (!holdingToolPrefix) return next;
-        String head = text.trim();
-        // Hold possible tool envelopes, including a fence split across vendor deltas.
-        if (head.isEmpty() || head.startsWith("{") || head.startsWith("[")
-                || head.startsWith("```") || "```".startsWith(head)) return "";
-        holdingToolPrefix = false;
-        return text;
+    private String visibleText(String next) throws Exception {
+        if (!toolsActive) {
+            if (!next.isEmpty()) emittedAnyProse = true;
+            return next;
+        }
+        if (holdingToolPrefix) {
+            String head = text.trim();
+            // Hold possible whole-reply tool envelopes, including a fence split across vendor deltas.
+            if (head.isEmpty() || head.startsWith("{") || head.startsWith("[")
+                    || head.startsWith("```") || "```".startsWith(head)) return "";
+            holdingToolPrefix = false;
+            emittedOffset = 0;
+        }
+        CatPawToolBridge.StreamStepResult step = CatPawToolBridge.streamStep(text, emittedOffset, tools, toolChoice, scanMemo);
+        emittedOffset = step.next;
+        for (int i = 0; i < step.calls.length(); i++) {
+            streamedTextCalls.put(step.calls.getJSONObject(i));
+        }
+        if (!step.emit.isEmpty()) emittedAnyProse = true;
+        return step.emit;
     }
 
     private String line()throws IOException {StringBuilder s=new StringBuilder();while(true){request.check();int c=reader.read();if(c<0){if(s.length()!=0)throw new IOException("CatPaw truncated SSE line");return null;}if(c=='\n')return s.toString();if(c!='\r')s.append((char)c);if(s.length()>MAX_LINE)throw new IOException("CatPaw frame too large");}}
     private String chunk(JSONObject delta,String finish){return "data: "+new JSONObject().put("id",id).put("object","chat.completion.chunk").put("created",created).put("model",model).put("choices",new JSONArray().put(new JSONObject().put("index",0).put("delta",delta).put("finish_reason",finish==null?JSONObject.NULL:finish)))+"\n\n";}
     private void emit(JSONObject delta){String s=role?"":chunk(new JSONObject().put("role","assistant"),null);role=true;pending=new ByteArrayInputStream((s+chunk(delta,null)).getBytes(StandardCharsets.UTF_8));}
+    private JSONArray nativeUsesArray() {
+        JSONArray arr = new JSONArray();
+        for (JSONObject u : nativeToolUses.values()) arr.put(u);
+        return arr;
+    }
     private void done() throws Exception {
-        if (text.trim().isEmpty()) throw new IOException("CatPaw turn produced no answer or tool call");
         if (!text.isEmpty() && Character.isHighSurrogate(text.charAt(text.length() - 1)))
             throw new IOException("CatPaw incomplete Unicode");
+        JSONArray nativeCalls = toolsActive ? CatPawToolBridge.parseNativeToolUses(nativeUsesArray(), tools, toolChoice) : new JSONArray();
+        // 125 空回答拦截红线：既无可见正文又无合法原生 tool_use 时报错，但不误杀纯原生 tool_use 回复
+        if (text.trim().isEmpty() && nativeCalls.length() == 0) {
+            throw new IOException("CatPaw turn produced no answer or tool call");
+        }
         StringBuilder out = new StringBuilder();
         if (!role) out.append(chunk(new JSONObject().put("role", "assistant"), null));
-        JSONArray calls = holdingToolPrefix ? CatPawToolBridge.parse(text, tools, toolChoice) : new JSONArray();
-        if (calls.length() > 0) {
-            CatPawToolBridge.unmaskArguments(calls, mask);
-            for (int i = 0; i < calls.length(); i++) {
-                JSONObject call = calls.getJSONObject(i).put("index", i);
+        JSONArray textCalls = new JSONArray();
+        String tailProse = "";
+        if (toolsActive) {
+            if (holdingToolPrefix) {
+                CatPawToolBridge.SplitResult split = CatPawToolBridge.splitReply(text, tools, toolChoice);
+                textCalls = split.calls;
+                tailProse = split.prose;
+            } else {
+                for (int i = 0; i < streamedTextCalls.length(); i++) textCalls.put(streamedTextCalls.getJSONObject(i));
+                if (emittedOffset < text.length()) {
+                    CatPawToolBridge.StreamStepResult tail = CatPawToolBridge.streamStep(text + "\n", emittedOffset, tools, toolChoice, scanMemo, true);
+                    for (int i = 0; i < tail.calls.length(); i++) textCalls.put(tail.calls.getJSONObject(i));
+                    String rawEmit = tail.emit;
+                    if (rawEmit.endsWith("\n") && !text.endsWith("\n")) rawEmit = rawEmit.substring(0, rawEmit.length() - 1);
+                    tailProse = rawEmit;
+                }
+            }
+        }
+        JSONArray finalCalls = nativeCalls.length() > 0 ? nativeCalls : textCalls;
+        if (!emittedAnyProse && tailProse.trim().isEmpty() && finalCalls.length() == 0) {
+            throw new IOException("CatPaw turn produced no answer or tool call");
+        }
+        if (!tailProse.isEmpty()) {
+            out.append(chunk(new JSONObject().put("content", tailProse), null));
+        }
+        if (finalCalls.length() > 0) {
+            CatPawToolBridge.unmaskArguments(finalCalls, mask);
+            for (int i = 0; i < finalCalls.length(); i++) {
+                JSONObject call = finalCalls.getJSONObject(i).put("index", i);
                 out.append(chunk(new JSONObject().put("tool_calls", new JSONArray().put(call)), null));
             }
-        } else if (holdingToolPrefix && !text.isEmpty()) {
-            out.append(chunk(new JSONObject().put("content", text), null));
         }
-        out.append(chunk(new JSONObject(), calls.length() == 0 ? "stop" : "tool_calls"));
+        out.append(chunk(new JSONObject(), finalCalls.length() == 0 ? "stop" : "tool_calls"));
         if(usage!=null)out.append("data: ").append(CatPawUsage.chunk(id,created,model,usage)).append("\n\n");
         out.append("data: [DONE]\n\n");
         terminal = true;
@@ -143,7 +193,7 @@ final class CatPawStream extends InputStream {
             JSONObject reported=CatPawUsage.fromFrame(frame);if(reported!=null)usage=reported;
             JSONObject message=frame.optJSONObject("message");if(message==null){if(!frame.isNull("message"))throw new IOException("CatPaw invalid message");continue;}JSONArray parts=message.optJSONArray("content");if(parts==null){if(message.has("content"))throw new IOException("CatPaw invalid content");if(businessFinished(frame,message))finished=true;continue;}
             StringBuilder t=new StringBuilder(),r=new StringBuilder();boolean hasText=false,hasReason=false;
-            for(int i=0;i<parts.length();i++){JSONObject p=parts.optJSONObject(i);if(p==null)throw new IOException("CatPaw invalid part");if(!"text".equals(p.optString("type")))continue;if(p.has("text")&&!p.isNull("text")){if(!(p.opt("text")instanceof String))throw new IOException("CatPaw invalid text");t.append(p.getString("text"));hasText=true;}if(p.has("reasoningContent")&&!p.isNull("reasoningContent")){if(!(p.opt("reasoningContent")instanceof String))throw new IOException("CatPaw invalid reasoning");r.append(p.getString("reasoningContent"));hasReason=true;}}
+            for(int i=0;i<parts.length();i++){JSONObject p=parts.optJSONObject(i);if(p==null)throw new IOException("CatPaw invalid part");String pType=p.optString("type");if("tool_use".equals(pType)){String useId=p.optString("toolCallId","").trim(),useName=p.optString("toolName","").trim();if(!useName.isEmpty()){String key=!useId.isEmpty()?useId:(useName+"#"+i);Object rawParams=p.has("toolParams")&&!p.isNull("toolParams")?p.opt("toolParams"):new JSONObject();nativeToolUses.put(key,new JSONObject().put("id",useId).put("name",useName).put("params",rawParams));}continue;}if(!"text".equals(pType))continue;if(p.has("text")&&!p.isNull("text")){if(!(p.opt("text")instanceof String))throw new IOException("CatPaw invalid text");t.append(p.getString("text"));hasText=true;}if(p.has("reasoningContent")&&!p.isNull("reasoningContent")){if(!(p.opt("reasoningContent")instanceof String))throw new IOException("CatPaw invalid reasoning");r.append(p.getString("reasoningContent"));hasReason=true;}}
             JSONObject d=new JSONObject();if(hasText){String current=t.toString(),head=current.replaceFirst("^\\s+","");boolean modelless=message.isNull("model")&&message.isNull("modelDisplayName");if(text.isEmpty()&&modelless&&head.startsWith("当前余额不足以完成本次操作"))throw new CatPawAuth.Failure(402,null,true);boolean held=text.isEmpty()&&modelless&&!head.isEmpty()&&"当前余额不足以完成本次操作".startsWith(head);if(!held){String next=delta(text,current);if(!next.isEmpty()){text+=next;String visible=visibleText(next);if(!visible.isEmpty())d.put("content",visible);}}}
             if(hasReason){String next=delta(reasoning,r.toString());if(!next.isEmpty()){d.put("reasoning_content",next);reasoning+=next;}}
             finished=businessFinished(frame,message);

@@ -397,13 +397,11 @@ public final class MiniMaxAccountApiHardeningOfflineTest {
         check(MiniMaxAuth.parseAccessExpiresAtMs(new JSONObject().put("expires_in", 120.5), now) == -1L, "fractional expires_in rejected");
         check(MiniMaxAuth.parseAccessExpiresAtMs(new JSONObject().put("expires_in", "3600"), now) == -1L, "string expires_in rejected");
 
-        // refreshChecked rejects missing/invalid expires_in and omitted/unchanged refresh_token as OUTCOME_UNKNOWN
+        // refreshChecked rejects missing/invalid expires_in as OUTCOME_UNKNOWN
         for (String badBody : new String[]{
                 "{\"access_token\":\"acc\",\"refresh_token\":\"rt_new\"}",
                 "{\"access_token\":\"acc\",\"refresh_token\":\"rt_new\",\"expires_in\":0}",
-                "{\"access_token\":\"acc\",\"refresh_token\":\"rt_new\",\"expires_in\":999999999999}",
-                "{\"access_token\":\"acc\",\"expires_in\":3600}",
-                "{\"access_token\":\"acc\",\"refresh_token\":\"rt_old\",\"expires_in\":3600}"
+                "{\"access_token\":\"acc\",\"refresh_token\":\"rt_new\",\"expires_in\":999999999999}"
         }) {
             boolean rejectedUnknown = false;
             try {
@@ -411,7 +409,32 @@ public final class MiniMaxAccountApiHardeningOfflineTest {
             } catch (MiniMaxAuth.RefreshFailure rf) {
                 rejectedUnknown = rf.kind == MiniMaxAuth.RefreshFailure.Kind.OUTCOME_UNKNOWN && !rf.definitelyNotSent();
             }
-            check(rejectedUnknown, "refreshChecked rejects invalid time/rotation as OUTCOME_UNKNOWN: " + badBody);
+            check(rejectedUnknown, "refreshChecked rejects invalid expires_in as OUTCOME_UNKNOWN: " + badBody);
+        }
+        // Aligned with opencode-minimax-auth 0.2.13: omitted or unchanged refresh_token keeps the existing value.
+        for (String reuseBody : new String[]{
+                "{\"access_token\":\"acc_reuse\",\"expires_in\":3600}",
+                "{\"access_token\":\"acc_reuse\",\"refresh_token\":\"rt_old\",\"expires_in\":3600}"
+        }) {
+            MiniMaxAuth.SignIn reused;
+            try {
+                reused = MiniMaxAuth.refreshChecked("rt_old", u -> new MockConn(u, 200, reuseBody, null, null));
+            } catch (MiniMaxAuth.RefreshFailure unexpected) {
+                throw new AssertionError("refreshChecked should allow omitted/unchanged refresh_token: " + reuseBody, unexpected);
+            }
+            check("acc_reuse".equals(reused.access) && "rt_old".equals(reused.refresh) && reused.expires > now,
+                    "refreshChecked keeps existing refresh_token when omitted/unchanged: " + reuseBody);
+        }
+        // Transient HTTP 429/502/503 returns TRANSIENT_REFUSAL (fenceReleasable=true, not signedOut).
+        for (int transientStatus : new int[]{429, 500, 502, 503}) {
+            boolean transientOk = false;
+            try {
+                MiniMaxAuth.refreshChecked("rt_old", u -> new MockConn(u, transientStatus, "{\"error\":\"rate_limit\"}", null, null));
+            } catch (MiniMaxAuth.RefreshFailure rf) {
+                transientOk = rf.kind == MiniMaxAuth.RefreshFailure.Kind.TRANSIENT_REFUSAL
+                        && rf.fenceReleasable() && !rf.signedOut && !rf.definitelyNotSent();
+            }
+            check(transientOk, "refreshChecked classifies HTTP " + transientStatus + " as TRANSIENT_REFUSAL");
         }
     }
 

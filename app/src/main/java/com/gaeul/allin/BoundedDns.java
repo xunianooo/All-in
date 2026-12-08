@@ -25,7 +25,7 @@ final class BoundedDns {
     static InetAddress[] resolve(String host,long deadline)throws IOException {
         if(Thread.currentThread().isInterrupted())throw new IOException("Outbound DNS cancelled");
         remainingMillis(deadline); // An already-expired caller must not occupy a DNS slot.
-        if(host.indexOf(':')>=0||host.matches("[0-9]+(?:\\.[0-9]+){3}"))return new InetAddress[]{InetAddress.getByName(host)};
+        if(host.indexOf(':')>=0||isValidIpv4Literal(host))return new InetAddress[]{InetAddress.getByName(host)};
         final Resolver current=resolver;Future<InetAddress[]> task;
         try{task=POOL.submit(()->{remainingMillis(deadline);return current.resolve(host);});}
         catch(RejectedExecutionException full){REJECTIONS.incrementAndGet();throw new IOException("Outbound DNS concurrency limit reached");}
@@ -38,6 +38,16 @@ final class BoundedDns {
         catch(TimeoutException e){TIMEOUTS.incrementAndGet();throw new SocketTimeoutException("Outbound DNS/connect deadline exceeded");}
         catch(ExecutionException e){if(e.getCause() instanceof IOException)throw (IOException)e.getCause();throw new IOException("Outbound DNS failed");}
         finally{task.cancel(true);}
+    }
+    private static boolean isValidIpv4Literal(String host) {
+        if (host == null || !host.matches("[0-9]{1,3}(?:\\.[0-9]{1,3}){3}")) return false;
+        String[] parts = host.split("\\.");
+        if (parts.length != 4) return false;
+        for (String part : parts) {
+            int n = Integer.parseInt(part);
+            if (n < 0 || n > 255) return false;
+        }
+        return true;
     }
     static int remainingMillis(long deadline)throws SocketTimeoutException {
         long left=deadline-System.nanoTime();if(left<=0)throw new SocketTimeoutException("Outbound DNS/connect deadline exceeded");

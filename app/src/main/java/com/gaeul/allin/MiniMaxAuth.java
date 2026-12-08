@@ -330,7 +330,9 @@ public class MiniMaxAuth {
             if (bd.scale() > 0) return -1L;
             try { secs = bd.longValueExact(); } catch (ArithmeticException overflow) { return -1L; }
         } else if (raw instanceof java.math.BigInteger) {
-            try { secs = ((java.math.BigInteger) raw).longValueExact(); } catch (ArithmeticException overflow) { return -1L; }
+            java.math.BigInteger bi = (java.math.BigInteger) raw;
+            if (bi.bitLength() > 63) return -1L;
+            secs = bi.longValue();
         } else {
             double d = ((Number) raw).doubleValue();
             if (!Double.isFinite(d) || d != Math.floor(d) || d < MIN_ACCESS_TTL_SECONDS || d > MAX_ACCESS_TTL_SECONDS) {
@@ -481,9 +483,9 @@ public class MiniMaxAuth {
         return result;
     }
 
-    /** Typed MiniMax OAuth refresh failure distinguishing provably unsent, explicit reject, and unknown outcome. */
+    /** Typed MiniMax OAuth refresh failure distinguishing provably unsent, transient edge refusal, explicit reject, and unknown outcome. */
     static final class RefreshFailure extends java.io.IOException {
-        enum Kind { NOT_SENT, EXPLICIT_REJECT, OUTCOME_UNKNOWN }
+        enum Kind { NOT_SENT, TRANSIENT_REFUSAL, EXPLICIT_REJECT, OUTCOME_UNKNOWN }
         final Kind kind;
         final int httpStatus;
         final String oauthError;
@@ -494,15 +496,22 @@ public class MiniMaxAuth {
             this.kind = kind == null ? Kind.OUTCOME_UNKNOWN : kind;
             this.httpStatus = httpStatus;
             this.oauthError = oauthError == null ? "" : oauthError;
-            // Aligned with npm MiniMax 0.2.9: invalid_grant with HTTP 400 signs the account out.
+            // Aligned with npm MiniMax 0.2.13: invalid_grant with HTTP 400 signs the account out.
             this.signedOut = this.kind == Kind.EXPLICIT_REJECT
                     && httpStatus == 400 && "invalid_grant".equalsIgnoreCase(this.oauthError);
         }
 
         boolean definitelyNotSent() { return kind == Kind.NOT_SENT; }
 
+        /** 未发出或上游明确返回 408/429/5xx 瞬时边缘拒收（未消费一次性凭据）时可安全释放预登记。 */
+        boolean fenceReleasable() { return kind == Kind.NOT_SENT || kind == Kind.TRANSIENT_REFUSAL; }
+
         static RefreshFailure notSent(String message, Throwable cause) {
             return new RefreshFailure(Kind.NOT_SENT, 0, "", message, cause);
+        }
+
+        static RefreshFailure transientRefusal(int status, String message) {
+            return new RefreshFailure(Kind.TRANSIENT_REFUSAL, status, "", message, null);
         }
 
         static RefreshFailure explicitReject(int status, String oauthError, String message) {
@@ -560,8 +569,20 @@ public class MiniMaxAuth {
 
             if (status < 200 || status >= 300) {
                 String err = j == null ? "" : j.optString("error", "").trim();
-                if (!err.isEmpty() && status >= 400 && status < 500) {
-                    throw RefreshFailure.explicitReject(status, err, "MiniMax refresh rejected (" + status + " " + err + ")");
+                String errLower = err.toLowerCase(java.util.Locale.ROOT);
+                boolean authErr = status == 401 || status == 403
+                        || "invalid_grant".equals(errLower) || "invalid_token".equals(errLower)
+                        || "expired_token".equals(errLower) || "unauthorized_client".equals(errLower)
+                        || "access_denied".equals(errLower) || "invalid_client".equals(errLower);
+                boolean transientErr = status == 408 || status == 429 || (status >= 500 && status <= 599)
+                        || (status == 400 && isTransientOAuthError(errLower));
+                if (authErr) {
+                    throw RefreshFailure.explicitReject(status, err.isEmpty() ? ("http_" + status) : err,
+                            "MiniMax refresh rejected (" + status + (err.isEmpty() ? "" : " " + err) + ")");
+                }
+                if (transientErr) {
+                    throw RefreshFailure.transientRefusal(status,
+                            "MiniMax refresh temporarily unavailable (HTTP " + status + (err.isEmpty() ? "" : " " + err) + ")");
                 }
                 throw RefreshFailure.outcomeUnknown(status, "MiniMax refresh failed (HTTP " + status + ")", null);
             }
@@ -570,7 +591,16 @@ public class MiniMaxAuth {
             }
             String err = j.optString("error", "").trim();
             if (!err.isEmpty()) {
-                throw RefreshFailure.explicitReject(status, err, "MiniMax refresh rejected (" + err + ")");
+                String errLower = err.toLowerCase(java.util.Locale.ROOT);
+                if ("invalid_grant".equals(errLower) || "invalid_token".equals(errLower)
+                        || "expired_token".equals(errLower) || "unauthorized_client".equals(errLower)
+                        || "access_denied".equals(errLower) || "invalid_client".equals(errLower)) {
+                    throw RefreshFailure.explicitReject(status, err, "MiniMax refresh rejected (" + err + ")");
+                }
+                if (isTransientOAuthError(errLower)) {
+                    throw RefreshFailure.transientRefusal(status, "MiniMax refresh temporarily refused (" + err + ")");
+                }
+                throw RefreshFailure.outcomeUnknown(status, "MiniMax refresh returned error (" + err + ")", null);
             }
             String access = j.optString("access_token", "");
             if (access.isEmpty()) {
@@ -580,13 +610,11 @@ public class MiniMaxAuth {
             if (expiresAt <= 0L) {
                 throw RefreshFailure.outcomeUnknown(status, "MiniMax refresh returned invalid expires_in", null);
             }
+            // 对齐上游 @magpie-community/opencode-minimax-auth 0.2.13：服务端省略或未轮换 refresh_token 时沿用旧值，不再误判未知锁号。
             String nr = j.optString("refresh_token", "").trim();
-            if (nr.isEmpty() || nr.equals(refreshToken)) {
-                throw RefreshFailure.outcomeUnknown(status, "MiniMax refresh did not rotate refresh_token", null);
-            }
             SignIn si = new SignIn();
             si.access = access;
-            si.refresh = nr;
+            si.refresh = nr.isEmpty() ? refreshToken : nr;
             si.expires = expiresAt;
             return si;
         } catch (RefreshFailure rf) {
@@ -599,6 +627,13 @@ public class MiniMaxAuth {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    private static boolean isTransientOAuthError(String errLower) {
+        return "temporarily_unavailable".equals(errLower) || "server_error".equals(errLower)
+                || "rate_limit".equals(errLower) || "rate_limit_exceeded".equals(errLower)
+                || "too_many_requests".equals(errLower) || "service_unavailable".equals(errLower)
+                || "busy".equals(errLower);
     }
 
     /** 用 refresh_token 换新 access；返回 null 表示被登出（invalid_grant/400）或失败 */

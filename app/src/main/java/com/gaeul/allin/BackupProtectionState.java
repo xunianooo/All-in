@@ -109,10 +109,35 @@ final class BackupProtectionState {
     static byte[] capture(File filesDir, byte[] configBytes,
                           Map<String, String> nativeRecordsOverride,
                           MiniMaxRefreshJournal journalOverride) throws Exception {
+        if (filesDir != null) {
+            RefreshFenceDirectoryCoordinator coordinator = RefreshFenceDirectoryCoordinator.forDirectory(filesDir);
+            synchronized (coordinator) {
+                return captureLocked(filesDir, configBytes, nativeRecordsOverride, journalOverride, coordinator);
+            }
+        }
+        return captureLocked(null, configBytes, nativeRecordsOverride, journalOverride, null);
+    }
+
+    private static byte[] captureLocked(File filesDir, byte[] configBytes,
+                                        Map<String, String> nativeRecordsOverride,
+                                        MiniMaxRefreshJournal journalOverride,
+                                        RefreshFenceDirectoryCoordinator coordinator) throws Exception {
         JSONObject root = EncryptedConfigBackup.validateConfig(configBytes);
-        Map<String, String> nativeRecords = nativeRecordsOverride != null ? nativeRecordsOverride
-                : (filesDir == null ? Collections.<String, String>emptyMap()
-                : AccountTransferProtection.readAllFromDirectory(filesDir));
+        Map<String, String> nativeRecords;
+        if (nativeRecordsOverride != null) {
+            nativeRecords = nativeRecordsOverride;
+        } else if (filesDir == null) {
+            nativeRecords = Collections.<String, String>emptyMap();
+        } else {
+            LinkedHashMap<String, String> merged = new LinkedHashMap<String, String>(
+                    AccountTransferProtection.readAllFromDirectory(filesDir));
+            if (coordinator != null) {
+                for (Map.Entry<String, String> e : coordinator.memorySpentOverlay().entrySet()) {
+                    putMonotonic(merged, e.getKey(), e.getValue());
+                }
+            }
+            nativeRecords = merged;
+        }
         MiniMaxRefreshJournal mmJournal = journalOverride != null ? journalOverride
                 : (filesDir != null ? new MiniMaxRefreshJournal(filesDir) : null);
         // Fail closed unconditionally if MiniMax journal, any archive, or its key is damaged.
@@ -269,36 +294,63 @@ final class BackupProtectionState {
         JSONObject config = EncryptedConfigBackup.validateConfig(configBytes);
         if (!filesDir.isDirectory()) throw new IOException("protection directory unavailable");
 
-        // Phase 1 (Fail-closed pre-validation BEFORE any write): validate legacy baseline fence,
-        // MiniMax journal/key integrity, and every target provider compartment upfront.
-        File legacyFile = new File(filesDir, AccountTransferProtection.FILE);
-        Map<String, String> legacyRecords = legacyFile.exists()
-                ? AccountTransferProtection.read(legacyFile)
-                : Collections.<String, String>emptyMap();
-        MiniMaxRefreshJournal mmJournal = journalOverride != null ? journalOverride : new MiniMaxRefreshJournal(filesDir);
-        mmJournal.verifyReadable();
+        RefreshFenceDirectoryCoordinator coordinator = RefreshFenceDirectoryCoordinator.forDirectory(filesDir);
+        synchronized (coordinator) {
+            // Phase 1 (Fail-closed pre-validation BEFORE any write): validate legacy baseline fence,
+            // MiniMax journal/key integrity, and every target provider compartment upfront.
+            File legacyFile = new File(filesDir, AccountTransferProtection.FILE);
+            Map<String, String> legacyRecords = legacyFile.exists()
+                    ? AccountTransferProtection.read(legacyFile)
+                    : Collections.<String, String>emptyMap();
+            MiniMaxRefreshJournal mmJournal = journalOverride != null ? journalOverride : new MiniMaxRefreshJournal(filesDir);
+            mmJournal.verifyReadable();
 
-        JSONObject fences = protection.getJSONObject("fences");
-        if (fences.length() == 0) return;
+            JSONObject fences = protection.getJSONObject("fences");
+            Map<String, Map<String, String>> memSpent = coordinator.memorySpentByProvider();
+            if (fences.length() == 0 && memSpent.isEmpty()) return;
 
-        List<PreparedMerge> plan = new ArrayList<PreparedMerge>();
-        for (Iterator<String> pit = fences.keys(); pit.hasNext(); ) {
-            String provider = pit.next();
-            JSONObject incomingObj = fences.getJSONObject(provider);
-            if (incomingObj.length() == 0) continue;
-            LinkedHashMap<String, String> incoming = new LinkedHashMap<String, String>();
-            for (Iterator<String> dit = incomingObj.keys(); dit.hasNext(); ) {
-                String digest = dit.next();
-                incoming.put(digest, incomingObj.getString(digest));
+            Map<String, LinkedHashMap<String, String>> mergedByProvider = new LinkedHashMap<String, LinkedHashMap<String, String>>();
+            for (Iterator<String> pit = fences.keys(); pit.hasNext(); ) {
+                String provider = pit.next();
+                JSONObject incomingObj = fences.getJSONObject(provider);
+                if (incomingObj.length() == 0) continue;
+                LinkedHashMap<String, String> incoming = new LinkedHashMap<String, String>();
+                for (Iterator<String> dit = incomingObj.keys(); dit.hasNext(); ) {
+                    String digest = dit.next();
+                    incoming.put(digest, incomingObj.getString(digest));
+                }
+                mergedByProvider.put(provider, incoming);
             }
-            plan.add(prepareProviderCompartment(filesDir, provider, incoming, legacyRecords));
-        }
+            for (Map.Entry<String, Map<String, String>> memEntry : memSpent.entrySet()) {
+                String provider = memEntry.getKey();
+                if (!validProvider(provider)) continue;
+                LinkedHashMap<String, String> incoming = mergedByProvider.get(provider);
+                if (incoming == null) {
+                    incoming = new LinkedHashMap<String, String>();
+                    mergedByProvider.put(provider, incoming);
+                }
+                for (Map.Entry<String, String> e : memEntry.getValue().entrySet()) {
+                    putMonotonic(incoming, e.getKey(), e.getValue());
+                }
+            }
+            if (mergedByProvider.isEmpty()) return;
 
-        // Phase 2 (Commit monotonic writes after full pre-validation passed).
-        for (PreparedMerge item : plan) {
-            commitProviderCompartment(filesDir, item, legacyRecords);
-            if ("minimax-code".equals(item.provider)) {
-                mergeMiniMaxJournal(filesDir, config, item.incoming, mmJournal);
+            List<PreparedMerge> plan = new ArrayList<PreparedMerge>();
+            for (Map.Entry<String, LinkedHashMap<String, String>> entry : mergedByProvider.entrySet()) {
+                plan.add(prepareProviderCompartment(filesDir, entry.getKey(), entry.getValue(), legacyRecords));
+            }
+
+            // Phase 2 (Commit monotonic writes after full pre-validation passed).
+            // Always invalidate cached disk views afterwards while preserving any retiring instance's inFlight.
+            try {
+                for (PreparedMerge item : plan) {
+                    commitProviderCompartment(filesDir, item, legacyRecords);
+                    if ("minimax-code".equals(item.provider)) {
+                        mergeMiniMaxJournal(filesDir, config, item.incoming, mmJournal);
+                    }
+                }
+            } finally {
+                coordinator.invalidateDiskCachePreservingInFlight();
             }
         }
     }

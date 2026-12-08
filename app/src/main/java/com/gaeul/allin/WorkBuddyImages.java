@@ -32,7 +32,7 @@ final class WorkBuddyImages {
     static final String DEFAULT_CN_MODEL = "hunyuan-image-alpha";
     static final String DEFAULT_AI_MODEL = "hy-image-3.5";
     static final int MAX_RESPONSE_BYTES = 24 * 1024 * 1024;
-    static final int MAX_MULTIPART_IMAGE_BYTES = 8 * 1024 * 1024;
+    static final int MAX_MULTIPART_IMAGE_BYTES = 20 * 1024 * 1024;
 
     private static final Pattern BOUNDARY = Pattern.compile("(?i)(?:^|;)\\s*boundary=(?:\"([^\"]+)\"|([^;\\s]+))");
     private static final Pattern DISPOSITION = Pattern.compile("(?i)^Content-Disposition: *form-data; *name=\"([^\"]+)\"(?:; *filename=\"([^\"]*)\")? *$");
@@ -482,13 +482,13 @@ final class WorkBuddyImages {
                 continue;
             }
             if (file != null && end - from > MAX_MULTIPART_IMAGE_BYTES)
-                throw new Failure(413, "Uploaded image exceeds 8 MiB limit");
+                throw new Failure(413, "Uploaded image exceeds 20 MiB limit");
             if (file == null && end - from > 16 * 1024)
                 throw new Failure(413, "Multipart text field exceeds 16 KiB limit");
             byte[] data = raw.substring(from, end).getBytes(StandardCharsets.ISO_8859_1);
             if (file != null) {
                 if (data.length == 0 || data.length > MAX_MULTIPART_IMAGE_BYTES) {
-                    throw new Failure(400, "Uploaded image is empty or exceeds 8 MiB limit");
+                    throw new Failure(400, "Uploaded image is empty or exceeds 20 MiB limit");
                 }
                 if (mime.isEmpty()) mime = "image/png";
                 if (!mime.matches("image/(jpeg|png|webp|heic|heif)")) {
@@ -599,7 +599,7 @@ final class WorkBuddyImages {
             int end = value.length();
             while (end > comma + 1 && value.charAt(end - 1) == '=') end--;
             long encoded = end - comma - 1L;
-            if (encoded * 3 / 4 > MAX_MULTIPART_IMAGE_BYTES) throw new Failure(413, "Image exceeds 8 MiB limit");
+            if (encoded * 3 / 4 > MAX_MULTIPART_IMAGE_BYTES) throw new Failure(413, "Image exceeds 20 MiB limit");
             if (encoded == 0 || value.length() - end > 2 || encoded % 4 == 1)
                 throw new Failure(400, "Invalid image base64");
             return;

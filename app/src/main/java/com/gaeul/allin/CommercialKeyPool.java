@@ -175,24 +175,56 @@ public final class CommercialKeyPool {
         }
         return add(now,fallbackMs);
     }
+    private static final java.util.regex.Pattern MODEL_UNRECOGNIZED_CN = java.util.regex.Pattern.compile(
+            "模型.{0,12}(?:不认识|无法识别)|(?:不认识|无法识别).{0,12}模型");
+    private static final java.util.regex.Pattern AGY_MODEL_QUOTA_RE = java.util.regex.Pattern.compile(
+            "agy bridge:\\s*antigravity quota reached:\\s*(?:individual|third-party)\\s+quota reached");
+    private static final java.util.regex.Pattern MODEL_AT_CAPACITY_RE = java.util.regex.Pattern.compile(
+            "\\bmodel(?:\\s*[:=]\\s*|\\s+)['\"`]?[a-z0-9_.:/@+-]{1,64}['\"`]?\\s+(?:is\\s+)?(?:currently\\s+)?(?:(?:at|out\\s+of)\\s+capacity|overloaded)");
+
     /** Input is normalized code/message, not logged; handoff and unknown execution always block replay. */
     public static Decision classify(int status, String code, String message, boolean handedOff) {
         if (handedOff || status<=0) return new Decision(false,false,Scope.NONE);
         String text=((code==null?"":code)+" "+(message==null?"":message)).toLowerCase(Locale.ROOT);
         boolean overflow=contains(text,"context_length","context length","context window");
-        boolean modelMissing=!overflow && contains(text,"invalid_model","invalid model","model_not_found","model not found","unknown model","model does not exist","no such model","unsupported_model","unsupported model","model_not_available","model unavailable","模型不存在","不认识的模型","无此模型");
-        if (modelMissing) return new Decision(false,status==400 || status==403 || status==404 || status==422,Scope.NONE);
+        boolean modelMissing=!overflow && (contains(text,"invalid_model","invalid model","model_not_found","model not found","unknown model","model does not exist","no such model","unsupported_model","unsupported model","model_not_available","model unavailable","模型不存在","不认识的模型","不认识这个模型","无此模型")
+                || MODEL_UNRECOGNIZED_CN.matcher(text).find());
+        if (modelMissing) {
+            boolean fallback = status==400 || status==403 || status==404 || status==422;
+            return new Decision(false,fallback,fallback?Scope.KEY_MODEL:Scope.NONE);
+        }
         boolean invalid=overflow || contains(text,"invalid parameter")
                 || ((status==400 || status==422) && contains(text,"invalid_request","invalid request"));
         if (invalid) return new Decision(false,false,Scope.NONE);
-        boolean shared=contains(text,"organization","organisation","project","shared quota","provider outage","service unavailable","capacity","overloaded");
+        // 显式组织/项目共享配额或全站宕机始终优先冷却 PROVIDER；
+        // 通用 "service unavailable"/"overloaded" 包装词不抢占明确单模型容量限流（无模型词时仍走 PROVIDER）。
+        boolean explicitOrgOrOutage = contains(text,
+                "organization_rate_limit", "organization rate limit", "organization quota", "organization_quota", "organization limit",
+                "org_rate_limit", "org rate limit",
+                "organisation_rate_limit", "organisation rate limit", "organisation quota", "organisation_quota", "organisation limit",
+                "project_rate_limit", "project rate limit", "project quota", "project_quota", "project limit",
+                "shared quota", "shared_quota", "provider outage");
+        boolean shared = explicitOrgOrOutage || contains(text, "service unavailable", "overloaded", "capacity");
         boolean rate=status==429;
-        boolean quota=status==402 && contains(text,"quota","balance","credit","insufficient_quota","insufficient balance","1113");
+        boolean quota=(status==402 && contains(text,"quota","balance","credit","insufficient_quota","insufficient balance","1113"))
+                || (status==403 && contains(text,"insufficient_quota","insufficient balance","quota exceeded"));
         boolean auth=status==401 || (status==403 && contains(text,"auth","api key","api_key","credential","invalid key"));
-        if (shared && (rate || quota || status==503 || status==502)) return new Decision(false,true,Scope.PROVIDER);
+        boolean modelQuota = rate && (contains(text,"model_rate","model rate","model rate limit","per-model","per model","exhausted your capacity on this model")
+                || AGY_MODEL_QUOTA_RE.matcher(text).find());
+        boolean modelScopedTerm = contains(text, "this model", "for model", "for this model", "on model", "on this model",
+                "requested model", "model capacity", "model_capacity", "model_at_capacity",
+                "model_capacity_exceeded", "model is currently at capacity", "model is at capacity",
+                "model is currently overloaded", "model is overloaded")
+                || MODEL_AT_CAPACITY_RE.matcher(text).find();
+        boolean modelCapacity = (rate || status == 503 || status == 502)
+                && (contains(text, "capacity", "overloaded"))
+                && modelScopedTerm;
+        boolean sharedHit = rate || status == 503 || status == 502;
+        if (explicitOrgOrOutage && (sharedHit || quota)) return new Decision(false, true, Scope.PROVIDER);
+        if (modelQuota || modelCapacity) return new Decision(true, true, Scope.KEY_MODEL);
+        if (shared && sharedHit) return new Decision(false, true, Scope.PROVIDER);
         if (rate || quota || auth) {
-            boolean model=rate && contains(text,"model_rate","model rate","model rate limit","per-model","per model");
-            return new Decision(true,true,model?Scope.KEY_MODEL:Scope.KEY);
+            return new Decision(true,true,Scope.KEY);
         }
         return new Decision(false,false,Scope.NONE);
     }

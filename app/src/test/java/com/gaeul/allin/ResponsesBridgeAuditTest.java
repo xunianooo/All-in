@@ -30,6 +30,21 @@ public class ResponsesBridgeAuditTest {
         String out=read(ResponsesBridge.chatStreamToResponses(new ByteArrayInputStream(raw.getBytes(StandardCharsets.UTF_8)),"m"));
         check(out.contains("你好"),"utf8 corrupted");
         check(out.contains("response.completed") && !out.contains("response.failed"),"finish then EOF must complete");
+        boolean delta = false, done = false;
+        for (String line : out.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            JSONObject event = new JSONObject(line.substring(6));
+            String type = event.getString("type");
+            if ("response.output_text.delta".equals(type)) {
+                check(event.getJSONArray("logprobs").length() == 0, "projected delta logprobs");
+                delta = true;
+            }
+            if ("response.output_text.done".equals(type)) {
+                check(event.getJSONArray("logprobs").length() == 0, "projected completion logprobs");
+                done = true;
+            }
+        }
+        check(delta && done, "both text events were projected");
     }
     static void requestValidation() throws Exception {
         String[] bad={"{\"input\":\"x\",\"stream\":\"true\"}","{\"input\":\"x\",\"max_output_tokens\":\"10\"}","{\"input\":\"x\",\"text\":42}","{\"input\":\"x\",\"max_output_tokens\":0}"};

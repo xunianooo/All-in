@@ -20,6 +20,7 @@ public final class TraeAuth {
     private static final ScheduledThreadPoolExecutor DEADLINES=new ScheduledThreadPoolExecutor(1,new ThreadFactory(){public Thread newThread(Runnable r){Thread t=new Thread(r,"trae-http-deadline");t.setDaemon(true);return t;}});
     static { DEADLINES.setRemoveOnCancelPolicy(true); }
     private static volatile String fixtureBase;
+    static boolean hasFixtureBase() { return fixtureBase != null; }
     // Test-only hook: no arbitrary host or TLS downgrade beyond loopback fixtures.
     static void setFixtureBase(String base) throws Exception {
         if(base!=null) { URL u=new URL(base); if(!"http".equals(u.getProtocol()) || !"127.0.0.1".equals(u.getHost()) || u.getPort()<1 || !u.getPath().isEmpty() || u.getUserInfo()!=null || u.getQuery()!=null || u.getRef()!=null) throw new IllegalArgumentException("loopback fixture only"); }
@@ -80,6 +81,7 @@ public final class TraeAuth {
         if(code.startsWith("browser_"))message="网页登录凭据未通过官方核验，账号尚未入池，请重新发起授权";
         else if("requires_relogin".equals(code))message="Trae 拒绝本次设备绑定，账号尚未入池，请重新发起授权";
         else if("invalid_device".equals(code)||"device_proof_failed".equals(code))message="本机设备签名未完成，账号尚未入池，请反馈诊断码";
+        else if("transient_http".equals(code))message="Trae 服务暂时不可用，账号尚未入池，请稍后重新发起授权";
         else if("network_error".equals(code)||code.startsWith("outbound_"))message="设备绑定请求未能发出，请检查 All In 的网络设置后重新授权";
         else message="设备绑定未完成，结果未知不会自动重试；账号尚未入池，请重新发起授权";
         return message+" ["+bindingDiagnostic(e)+"]";
@@ -147,7 +149,8 @@ public final class TraeAuth {
             if(!token.isEmpty())throw new Failure("outcome_unknown","CONFLICTING_TOKEN_RESPONSE");
             String code=businessCode(r.json); boolean reject=(r.status==400||r.status==401||r.status==403||r.status>=200&&r.status<300) && !code.isEmpty() && !code.equals("0");
             String diagnostic=(i==0?"SOLO_":"IDE_")+responseDiagnostic(r);
-            if(!reject)throw new Failure("outcome_unknown",diagnostic);
+            boolean transientHttp=(r.status==408||r.status==429||(r.status>=500&&r.status<=599));
+            if(!reject)throw new Failure(transientHttp?"transient_http":"outcome_unknown",diagnostic);
             rejected=rejected.isEmpty()?diagnostic:rejected+"_THEN_"+diagnostic;
         } throw new Failure("requires_relogin",rejected,true);
     }
@@ -209,7 +212,8 @@ public final class TraeAuth {
                 && safeCredential(credentials,"token") && safeCredential(credentials,"refresh")) {
             if(ctx!=null)ctx.check();
             JSONObject out=copy(account);out.put("token",token);out.put("refresh",next);
-            out.put("expires",tokenExpiry(result,token));out.put("clientId",client);
+            long expiry=tokenExpiry(result,token);if(expiry>0)out.put("expires",expiry);
+            out.put("clientId",client);
             out.put("bound",false);out.put("authMode","browser");out.put("browserSessionVerified",true);
             return out;
         }
@@ -217,7 +221,8 @@ public final class TraeAuth {
         // the refresh credential: never replay it or publish the old refresh token as new.
         boolean rejected=token.isEmpty() && r.json!=null && !code.isEmpty() && !code.equals("0")
                 && (r.status==400 || r.status==401 || r.status==403 || r.status>=200&&r.status<300);
-        throw new Failure(rejected?"requires_relogin":"outcome_unknown","BROWSER_"+responseDiagnostic(r));
+        boolean transientHttp=token.isEmpty() && (r.status==408 || r.status==429 || (r.status>=500 && r.status<=599));
+        throw new Failure(rejected?"requires_relogin":(transientHttp?"transient_http":"outcome_unknown"),"BROWSER_"+responseDiagnostic(r));
     }
     public static JSONObject refresh(JSONObject account,NetworkPolicy.Snapshot network,RequestContext ctx) throws Exception {
         if(verifiedBrowserAccount(account)) {
@@ -240,7 +245,19 @@ public final class TraeAuth {
         Response r=http(MODEL_HOST+path,"POST",body==null?new JSONObject():body,headers(account),network,ctx); if(r.status<200||r.status>=300)throw new Failure("http_"+r.status); if(r.json==null)throw new Failure("invalid_response"); return r.json;
     }
     static String ugDevice(JSONObject a) throws Exception { String id=a.optString("deviceId",""); if(id.matches("[0-9]{15}"))return id; String uid=a.optString("uid",""); if(id.isEmpty()&&uid.isEmpty())throw new Failure("invalid_device"); byte[] d=MessageDigest.getInstance("SHA-256").digest(("trae-cn-device\0"+id+"\0"+uid).getBytes(StandardCharsets.UTF_8)); byte[] first=Arrays.copyOf(d,15); return new BigInteger(1,first).mod(new BigInteger("900000000000000")).add(new BigInteger("100000000000000")).toString(); }
-    private static Map<String,String> ugHeaders(JSONObject a) throws Exception { Map<String,String> h=headers(a);h.put("Accept","application/json");h.put("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TRAE-SOLO-CN/0.1.69 Chrome/120.0.6099.291 Electron/28.2.10 Safari/537.36");h.put("x-device-id",ugDevice(a));h.put("x-device-brand",BRAND);h.put("x-device-type","Windows");h.put("x-os-version","10.0.22631");h.put("x-app-version","0.1.69");return h; }
+    private static Map<String,String> ugHeaders(JSONObject a) throws Exception {
+        Map<String,String> h=new LinkedHashMap<>();
+        h.put("Content-Type","application/json");
+        h.put("Accept","application/json");
+        h.put("Authorization","Cloud-IDE-JWT "+a.optString("token",""));
+        h.put("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TRAE-SOLO-CN/0.1.69 Chrome/120.0.6099.291 Electron/28.2.10 Safari/537.36");
+        h.put("x-device-id",ugDevice(a));
+        h.put("x-device-brand",BRAND);
+        h.put("x-device-type","Windows");
+        h.put("x-os-version","10.0.22631");
+        h.put("x-app-version","0.1.69");
+        return h;
+    }
     private static JSONObject checkinCall(JSONObject a,String path,NetworkPolicy.Snapshot network,RequestContext ctx) throws Exception { JSONObject body=new JSONObject();body.put("req_source",1);Response r=http(AUTH_HOST+path,"POST",body,ugHeaders(a),network,ctx);if(r.status<200||r.status>=300)throw new Failure("http_"+r.status);if(r.json==null)throw new Failure("invalid_response");return r.json; }
     public static JSONObject checkin(JSONObject a,NetworkPolicy.Snapshot network,RequestContext ctx,boolean claim) throws Exception {
         String base="/trae/api/v2/ug/checkin_credits/"; JSONObject first=checkinCall(a,base+"status",network,ctx);String code=businessCode(first);if(!code.isEmpty()&&!code.equals("0"))throw new Failure("checkin_status_rejected");JSONObject out=new JSONObject();out.put("status",first);

@@ -102,7 +102,7 @@ public final class AllInRawHeaderDeadlineTest {
                 if (closed) throw new IOException("scripted stream closed");
                 if (pending.size() == 0) return -1;
                 byte[] scripted = pending.toByteArray();
-                int count = Math.min(length, scripted.length);
+                int count = nanosPerByte > 0L ? 1 : Math.min(length, scripted.length);
                 System.arraycopy(scripted, 0, bytes, offset, count);
                 pending.reset();
                 pending.write(scripted, count, scripted.length - count);
@@ -291,8 +291,8 @@ public final class AllInRawHeaderDeadlineTest {
     }
 
     static void verifyBudgetInvariant() {
-        if (AllInRawHeaderInputStream.HEADER_DEADLINE_MILLIS != NanoHTTPD.SOCKET_READ_TIMEOUT * 2L)
-            throw new AssertionError("header budget drifted from the socket read timeout: "
+        if (AllInRawHeaderInputStream.HEADER_DEADLINE_MILLIS != 30_000L)
+            throw new AssertionError("header budget drifted from 30s target: "
                     + AllInRawHeaderInputStream.HEADER_DEADLINE_MILLIS);
         if (AllInRawHeaderInputStream.HEADER_DEADLINE_MILLIS <= NanoHTTPD.SOCKET_READ_TIMEOUT)
             throw new AssertionError("header budget must exceed the per-read socket timeout");
@@ -309,7 +309,7 @@ public final class AllInRawHeaderDeadlineTest {
                 long elapsed = awaitClose(socket, expectedMillis + 6000L);
                 if (elapsed < 0)
                     throw new AssertionError("header budget not enforced; dripped bytes=" + sent.get());
-                if (sent.get() >= 8190)
+                if (sent.get() >= AllInRawHeaderInputStream.MAX_HEADER - 2)
                     throw new AssertionError("connection ended by the size guard, not the budget: " + sent.get());
                 if (elapsed + 120L < expectedMillis)
                     throw new AssertionError("closed before the budget elapsed: " + elapsed + " ms, sent=" + sent.get());

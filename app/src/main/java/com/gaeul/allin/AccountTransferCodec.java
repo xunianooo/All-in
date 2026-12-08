@@ -183,13 +183,23 @@ final class AccountTransferCodec {
             try {
                 String encoded=raw.getString("refresh");new BoundedStrictJson(encoded).run();JSONObject state=new JSONObject(encoded);
                 if((state.has("jwt")&&!(state.opt("jwt") instanceof String))||(state.has("key")&&!(state.opt("key") instanceof String)))throw invalid("ZCode凭据字段类型错误");
-                String jwt=state.optString("jwt"),key=state.optString("key");
-                if(jwt.isEmpty()&&key.isEmpty())throw invalid("ZCode状态封装缺少会话或API Key");
+                String jwt=state.optString("jwt"),key=state.optString("key"),bizToken=state.optString("token");
+                JSONObject loc=state.optJSONObject("loc");
+                boolean hasPat=loc!=null && !loc.optString("origin").isEmpty() && !loc.optString("org").isEmpty()
+                        && !loc.optString("project").isEmpty() && !loc.optString("apiKeyId").isEmpty() && !bizToken.isEmpty();
+                if(jwt.isEmpty()&&key.isEmpty()&&!hasPat)throw invalid("ZCode状态封装缺少会话或API Key");
                 JSONObject base=copy(raw);base.remove("refresh");base.remove("access");base.remove("token");base.remove("key");
                 for(String field:new String[]{"site","device","plan","uid"})if(state.has(field))base.put(field,state.opt(field));
+                if(hasPat) {
+                    base.put("pat",true).put("bizToken",bizToken).put("patOrigin",loc.optString("origin")).put("patOrg",loc.optString("org"))
+                            .put("patProject",loc.optString("project")).put("patApiKeyId",loc.optString("apiKeyId"));
+                }
                 if(!jwt.isEmpty()) {
                     JSONObject session=copy(base).put("type","oauth").put("jwt",jwt).put("token",jwt).put("access",jwt);
                     add(d,session,provider,"accounts",src,protection);
+                } else if(hasPat) {
+                    JSONObject patAcc=copy(base).put("type","oauth");
+                    add(d,patAcc,provider,"accounts",src,protection);
                 }
                 if(!key.isEmpty()) {
                     JSONObject paid=new JSONObject().put("type","api").put("key",key).put("label",raw.optString("name","ZCode订阅Key"));
@@ -249,6 +259,13 @@ final class AccountTransferCodec {
             alias(a,"access","accessToken","access_token");alias(a,"refresh","refreshToken","refresh_token");
             alias(a,"idToken","id_token");alias(a,"accountId","account_id");alias(a,"authMode","auth_mode");
             alias(a,"key","apiKey","api_key","OPENAI_API_KEY");
+            if(!a.has("lastRefresh")&&a.has("last_refresh")) {
+                long parsedLr=TraeAuth.expiry(a.opt("last_refresh"));
+                if(parsedLr>0L) a.put("lastRefresh",parsedLr);
+            } else if(a.has("lastRefresh")&&!(a.opt("lastRefresh") instanceof Number)) {
+                long parsedLr=TraeAuth.expiry(a.opt("lastRefresh"));
+                if(parsedLr>0L) a.put("lastRefresh",parsedLr);
+            }
             if("success".equals(a.optString("type")))a.put("type","oauth");
             if(!a.has("uid"))for(String key:new String[]{"userId","userID"})if(a.has(key)){a.put("uid",a.optString(key));break;}
             if("qoder_cn".equals(e.provider)&&!a.has("expiresAt")&&a.has("expires"))a.put("expiresAt",a.opt("expires"));
@@ -281,7 +298,7 @@ final class AccountTransferCodec {
                 if(n<0 || (v instanceof Number&&((Number)v).doubleValue()!=n))throw invalid("时间字段格式不正确");a.put(k,n);
             }
             if(KEY_PROVIDERS.contains(e.provider)&&"oauth".equals(a.optString("type")))throw invalid("此条是OAuth会话，不能作为该API供应商的Key，请使用对应账号供应商");
-            boolean api="keys".equals(e.kind)||KEY_PROVIDERS.contains(e.provider)||"api".equals(a.optString("type"))||"apikey".equals(a.optString("type"));
+            boolean api="keys".equals(e.kind)||KEY_PROVIDERS.contains(e.provider)||"api".equals(a.optString("type"))||"apikey".equals(a.optString("type"))||"apikey".equalsIgnoreCase(a.optString("authMode"));
             if(api && !a.optString("key").isEmpty()) {
                 e.kind="keys";JSONObject key=copy(a).put("key",a.getString("key"));
                 for(String k:new String[]{"label","name","enabled","off","site"})if(a.has(k))key.put(k,a.opt(k));
@@ -314,6 +331,10 @@ final class AccountTransferCodec {
                 if(a.optString("access").isEmpty())a.put("access",a.getString("token"));
                 if(a.optString("authMode").isEmpty())a.put("authMode","chatgpt");
                 a.put("type","chatgpt".equals(a.optString("authMode"))?"oauth":"apikey");
+                if(a.optLong("expires",0L)<=0L) {
+                    long derivedExp=CodexAuth.extractAccessExpiresAtMs(a.optString("access",""),a.optString("idToken",""),0L);
+                    if(derivedExp>0L) a.put("expires",derivedExp);
+                }
                 if(a.optString("accountId").isEmpty())e.warning="缺少订阅账号标识，使用前可能需要重新授权";
             }
             if("zcode".equals(e.provider)) {

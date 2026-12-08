@@ -75,7 +75,9 @@ final class TokenMaintenanceRuntime {
     private void workBuddyAheadAndRecover(Context target) throws Exception {
         long now = System.currentTimeMillis();
         long nowSec = now / 1000L;
-        String agedAccess = syntheticJwt(nowSec - 26 * 3600L, nowSec + 27 * 86400L);
+        // The background renewal window is ten days before expiry, with account jitter.
+        long agedAccessExpiry = nowSec + 9 * 86400L;
+        String agedAccess = syntheticJwt(nowSec - 20 * 86400L, agedAccessExpiry);
         final String freshAccess = syntheticJwt(nowSec, nowSec + 28 * 86400L);
         JSONObject account = new JSONObject()
                 .put("id", ACCOUNT)
@@ -85,7 +87,7 @@ final class TokenMaintenanceRuntime {
                 .put("access", agedAccess)
                 .put("token", agedAccess)
                 .put("refresh", WB_REFRESH)
-                .put("expires", (nowSec + 27 * 86400L) * 1000L)
+                .put("expires", agedAccessExpiry * 1000L)
                 .put("refreshExpiresAt", now + 29 * 86400_000L);
         JSONArray providers = new JSONArray().put(new JSONObject()
                 .put("id", WORKBUDDY)

@@ -79,10 +79,15 @@ public class GatewayService extends Service {
         int target = ForegroundServicePolicy.typeForSdk(Build.VERSION.SDK_INT, wantsAudio);
         if (foreground && FOREGROUND_TYPE_MASK != target) {
             int previousType = FOREGROUND_TYPE_MASK;
-            if (!startForegroundNotification()) {
-                // A rejected type update does not cancel an already established foreground service.
-                foreground = true; TYPED_FOREGROUND_OK = Build.VERSION.SDK_INT >= 29;
+            boolean previousTyped = TYPED_FOREGROUND_OK;
+            String previousStartError = foregroundStartError;
+            String previousErrorType = errorType;
+            if (!startForegroundNotification(true)) {
+                // A rejected optional type upgrade does not cancel an already established foreground service.
+                foreground = true; TYPED_FOREGROUND_OK = previousTyped;
                 FOREGROUND_TYPE_MASK = previousType;
+                foregroundStartError = previousStartError;
+                errorType = previousErrorType;
                 backgroundKeepAlive.refresh(false, fromRetry); return;
             }
         }
@@ -237,12 +242,30 @@ public class GatewayService extends Service {
         GatewayService owner = current;
         return owner != null && !owner.disposed && owner.running;
     }
-    static LocalBridge.Endpoint bridgeEndpoint() {
+    private static GatewayServer runningListener() {
         GatewayService owner = current;
-        if (owner == null || owner.disposed || !owner.running) return null;
-        GatewayServer listener = owner.server;
+        return owner == null || owner.disposed || !owner.running ? null : owner.server;
+    }
+
+    static LocalBridge.Endpoint bridgeEndpoint() {
+        GatewayServer listener = runningListener();
         LocalBridge.Endpoint endpoint = listener == null ? null : listener.bridgeEndpoint();
         return endpoint != null && endpoint.port == GatewayPort.current() ? endpoint : null;
+    }
+
+    static int lanManagementPort() {
+        GatewayServer listener = runningListener();
+        if (listener == null || listener.listenPlan().loopback() || listener.managementAccessQuarantined()) return 0;
+        LocalBridge.Endpoint endpoint = listener.bridgeEndpoint();
+        return endpoint == null ? 0 : endpoint.port;
+    }
+
+    static boolean rotateQuarantinedManagementCredential() throws java.io.IOException {
+        synchronized (ENGINE_SERIAL) {
+            GatewayServer listener = runningListener();
+            if (listener == null) throw new java.io.IOException("gateway unavailable");
+            return listener.rotateQuarantinedManagementCredential();
+        }
     }
 
     public static boolean isGatewayEnabled(Context context) {
@@ -663,6 +686,7 @@ public class GatewayService extends Service {
         if (reason == null) return "unknown";
         if ("periodic".equals(reason) || "start".equals(reason) || "alarm".equals(reason)
                 || "boot".equals(reason) || "manual".equals(reason)
+                || "job".equals(reason) || "resume".equals(reason)
                 || "network".equals(reason) || "accessibility".equals(reason)) return reason;
         return "external";
     }
@@ -700,6 +724,10 @@ public class GatewayService extends Service {
     }
 
     private boolean startForegroundNotification() {
+        return startForegroundNotification(false);
+    }
+
+    private boolean startForegroundNotification(boolean optionalTypeUpgrade) {
         createNotificationChannel();
         try {
             Intent notificationIntent = new Intent(this, MainActivity.class);
@@ -713,9 +741,10 @@ public class GatewayService extends Service {
             Intent repairIntent = new Intent(this, KeepAliveReceiver.class)
                     .setAction(KeepAliveReceiver.ACTION_TICK)
                     .putExtra(KeepAliveReceiver.EXTRA_REPAIR, true);
+            // Independent requestCode 3427 avoids colliding with KeepAliveScheduler.quickPending (3426).
             PendingIntent repairPending = PendingIntent.getBroadcast(
                     this,
-                    3426,
+                    3427,
                     repairIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT | flags
             );
@@ -773,13 +802,16 @@ public class GatewayService extends Service {
         } catch (Throwable t) {
             Throwable cause = t;
             while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
-            foregroundStartError = cause.getClass().getSimpleName();
-            errorType = foregroundStartError;
-            foreground = false;
-            TYPED_FOREGROUND_OK = false;
-            FOREGROUND_TYPE_MASK = 0;
-            KeepAliveScheduler.recordStartRestricted(this);
-            Log.w("Magpie", "Foreground promotion failed: " + foregroundStartError);
+            String errName = cause.getClass().getSimpleName();
+            if (!optionalTypeUpgrade) {
+                foregroundStartError = errName;
+                errorType = errName;
+                foreground = false;
+                TYPED_FOREGROUND_OK = false;
+                FOREGROUND_TYPE_MASK = 0;
+                KeepAliveScheduler.recordStartRestricted(this);
+            }
+            Log.w("Magpie", "Foreground promotion failed: " + errName);
             return false;
         }
     }
@@ -943,8 +975,21 @@ public class GatewayService extends Service {
         }
     }
 
+    private android.content.BroadcastReceiver dozeExitReceiver;
+
+    private boolean isDeviceIdle() {
+        if (Build.VERSION.SDK_INT < 23) return false;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isDeviceIdleMode();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private boolean tokenMaintenanceNetworkReady(GatewayServer gateway) {
         if (disposed || !running || server != gateway || !isGatewayEnabled(this)) return false;
+        if (isDeviceIdle()) return false;
         try {
             ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
             return connectivity != null && validatedInternet(connectivity.getNetworkCapabilities(connectivity.getActiveNetwork()));
@@ -1001,9 +1046,36 @@ public class GatewayService extends Service {
         } catch (Throwable t) {
             Log.w("Magpie", "NetworkCallback: " + t.getClass().getSimpleName());
         }
+        try {
+            if (dozeExitReceiver == null) {
+                android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+                    @Override public void onReceive(Context ctx, Intent intent) {
+                        if (disposed || isDeviceIdle()) return;
+                        GatewayServer gateway = server;
+                        if (gateway != null) gateway.signalTokenMaintenance();
+                    }
+                };
+                android.content.IntentFilter filter = new android.content.IntentFilter();
+                filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+                filter.addAction(Intent.ACTION_SCREEN_ON);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                } else {
+                    registerReceiver(receiver, filter);
+                }
+                dozeExitReceiver = receiver;
+            }
+        } catch (Throwable t) {
+            Log.w("Magpie", "DozeExitReceiver: " + t.getClass().getSimpleName());
+        }
     }
 
     private void unregisterNetworkCallback() {
+        android.content.BroadcastReceiver receiver = dozeExitReceiver;
+        dozeExitReceiver = null;
+        if (receiver != null) {
+            try { unregisterReceiver(receiver); } catch (Throwable ignored) { }
+        }
         Object ref = networkCallbackRef;
         networkCallbackRef = null;
         if (ref == null || Build.VERSION.SDK_INT < 24) return;
@@ -1020,9 +1092,11 @@ public class GatewayService extends Service {
         if (!foreground) { notifyStateChanged(); stopSelf(); return START_NOT_STICKY; }
         if (!isGatewayEnabled(this)) {
             KeepAliveScheduler.cancel(this);
+            RootKeepAlive.syncDesiredState(this, false);
             stopSelf();
             return START_NOT_STICKY;
         }
+        RootKeepAlive.syncDesiredState(this, true);
         KeepAliveScheduler.schedule(this);
         boolean manual = intent != null && intent.getBooleanExtra(EXTRA_MANUAL_START, false);
         if (manual && checkQueued.get()) scheduleManualFollowup();
@@ -1031,8 +1105,12 @@ public class GatewayService extends Service {
     }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
-        if (isGatewayEnabled(this)) KeepAliveScheduler.schedule(this);
-        else KeepAliveScheduler.cancel(this);
+        if (isGatewayEnabled(this)) {
+            KeepAliveScheduler.schedule(this);
+            KeepAliveScheduler.scheduleQuickCheck(this, 2500L);
+        } else {
+            KeepAliveScheduler.cancel(this);
+        }
         super.onTaskRemoved(rootIntent);
     }
 
@@ -1146,6 +1224,10 @@ public class GatewayService extends Service {
                     final GatewayService owner = current;
                     if (PENDING_STOPS.get() != 0) throw new IllegalStateException("gateway stopping");
                     com.gaeul.allin.json.JSONObject restoreConfig = EncryptedConfigBackup.validateConfig(replacement);
+                    com.gaeul.allin.json.JSONObject restoredServer = restoreConfig.optJSONObject("server");
+                    if (restoredServer != null && GatewayManagementCredential.matches(restoredServer.optString("authKey", "").trim())) {
+                        throw new IllegalArgumentException("备份中的推理口令与本机管理凭据相同");
+                    }
                     if (protection != null) BackupProtectionState.validate(protection);
                     Object restoreNetwork = restoreConfig.opt("network");
                     if (restoreConfig.has("network") && !(restoreNetwork instanceof com.gaeul.allin.json.JSONObject))
@@ -1154,10 +1236,25 @@ public class GatewayService extends Service {
                     final boolean enabled = isGatewayEnabled(app);
                     if (enabled && (owner == null || owner.disposed)) throw new IllegalStateException("gateway unavailable");
                     final java.io.File config = new java.io.File(app.getFilesDir(), "config.json");
+                    final byte[][] preRestoreBytes = new byte[1][];
                     BackupRestoreTransaction.Engine engine = new BackupRestoreTransaction.Engine() {
                         public byte[] readCurrent() throws Exception {
                             GatewayServer own = owner == null ? null : owner.server;
-                            return own != null ? own.backupDurableConfig() : BackupFiles.readFile(config, EncryptedConfigBackup.MAX_CONFIG_BYTES);
+                            byte[] cur = own != null ? own.backupDurableConfig() : BackupFiles.readFile(config, EncryptedConfigBackup.MAX_CONFIG_BYTES);
+                            if (cur != null) {
+                                String existingKey = "";
+                                try {
+                                    com.gaeul.allin.json.JSONObject incoming = new com.gaeul.allin.json.JSONObject(
+                                            new String(cur, java.nio.charset.StandardCharsets.UTF_8));
+                                    com.gaeul.allin.json.JSONObject existingServer = incoming.optJSONObject("server");
+                                    if (existingServer != null) existingKey = existingServer.optString("authKey", "").trim();
+                                } catch (com.gaeul.allin.json.JSONException damaged) {
+                                    // Damaged bytes still need the ordinary backup rescue path.
+                                }
+                                GatewayManagementCredential.preserveQuarantine(existingKey);
+                            }
+                            preRestoreBytes[0] = cur == null ? null : cur.clone();
+                            return cur;
                         }
                         public void retireAndStop() throws Exception {
                             if (owner == null) return;
@@ -1204,6 +1301,24 @@ public class GatewayService extends Service {
                                 protection != null
                                         ? () -> BackupProtectionState.mergeMonotonically(app.getFilesDir(), incomingConfig, protection)
                                         : () -> BackupProtectionState.fenceLegacyBackupOneUseTokens(app.getFilesDir(), incomingConfig));
+                        com.gaeul.allin.json.JSONObject beforeRestoreConfig = null;
+                        if (preRestoreBytes[0] != null) {
+                            try {
+                                beforeRestoreConfig = new com.gaeul.allin.json.JSONObject(
+                                        new String(preRestoreBytes[0], java.nio.charset.StandardCharsets.UTF_8));
+                            } catch (Throwable ignored) { }
+                        }
+                        GatewayServer liveServer = null;
+                        if (owner != null) {
+                            synchronized (owner.lifecycle) { liveServer = owner.server; }
+                        }
+                        if (liveServer != null) {
+                            liveServer.reconcileAntigravityRests(beforeRestoreConfig, restoreConfig);
+                        } else {
+                            AccountRestStore diskRests = new AccountRestStore();
+                            diskRests.bindFile(new java.io.File(app.getFilesDir(), "account_rests.json"));
+                            AccountRestStore.reconcileAntigravity(diskRests, beforeRestoreConfig, restoreConfig);
+                        }
                     } catch (Exception failure) {
                         if (owner != null) {
                             synchronized (owner.lifecycle) {
@@ -1235,7 +1350,10 @@ public class GatewayService extends Service {
         foreground = false;
         try { stopForeground(true); } catch (Throwable ignored) { }
         releaseLocksNow();
-        if (!isGatewayEnabled(this)) KeepAliveScheduler.cancel(this);
+        if (!isGatewayEnabled(this)) {
+            KeepAliveScheduler.cancel(this);
+            RootKeepAlive.syncDesiredState(this, false);
+        }
         notifyStateChanged();
         super.onDestroy();
     }
@@ -1261,6 +1379,22 @@ public class GatewayService extends Service {
         if (wakeNext) {
             GatewayService next = current;
             if (next != null && !next.disposed && isGatewayEnabled(next)) next.enqueue("manual");
+        }
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        GatewayServer s = server;
+        if (s != null) {
+            try { s.onTrimMemory(level); } catch (Throwable ignored) { }
+        }
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        GatewayServer s = server;
+        if (s != null) {
+            try { s.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE); } catch (Throwable ignored) { }
         }
     }
 

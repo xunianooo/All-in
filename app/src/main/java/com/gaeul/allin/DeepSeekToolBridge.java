@@ -7,7 +7,7 @@ import java.util.regex.*;
 /** Prompt-based tool calling for DeepSeek Web; no tools are executed here. */
 public final class DeepSeekToolBridge {
     private DeepSeekToolBridge() {}
-    public static final int MAX_BLOCK = 65536; // UTF-16 code units, including delimiters
+    public static final int MAX_BLOCK = 2 * 1024 * 1024; // UTF-16 code units, including delimiters
     public interface Listener { void onText(String text); void onToolCall(ToolCall call); }
     public static final class ToolCall {
         public final String id, name, arguments;

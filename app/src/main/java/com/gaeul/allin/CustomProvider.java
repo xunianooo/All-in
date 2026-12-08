@@ -115,11 +115,18 @@ final class CustomProvider {
         } catch(Exception e) { return new JSONArray(); }
     }
     static void apply(HttpURLConnection conn, JSONObject p, String key, boolean stream) {
+        apply(conn, p, key, stream, null);
+    }
+
+    static void apply(HttpURLConnection conn, JSONObject p, String key, boolean stream, String clientAccept) {
         if(!isCustom(p)) return;
         JSONObject valid=validate(p);
         conn.setInstanceFollowRedirects(false);
         conn.setRequestProperty("User-Agent","AllIn-CustomAPI/1.0 (Android)");
-        conn.setRequestProperty("Accept",stream?"text/event-stream":"application/json");
+        String accept = (clientAccept != null && !clientAccept.isEmpty())
+                ? clientAccept
+                : (stream ? "text/event-stream" : "application/json");
+        conn.setRequestProperty("Accept", accept);
         if("anthropic".equals(valid.getString("protocol"))) conn.setRequestProperty("anthropic-version","2023-06-01");
         if("auto".equals(valid.getString("authMode"))) {
             if("anthropic".equals(valid.getString("protocol"))) conn.setRequestProperty("x-api-key",key);

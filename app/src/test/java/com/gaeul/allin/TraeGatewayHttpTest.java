@@ -355,17 +355,17 @@ public final class TraeGatewayHttpTest {
                 check(!r.body.contains("计费")&&!r.body.contains("billed"),"no billing claim for "+c[0]+": "+r.body);
             }
             // Every candidate once, then the code's own status: 4001 is not a quota answer.
-            u.mode="jw200_4001";u.failFirst=5;before=u.count.get();
+            u.mode="jw200_4001";u.failFirst=7;before=u.count.get();
             Result bounded=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
-            check(bounded.status==502&&u.count.get()==before+5,"a named 200 is bounded to one pass: "+bounded.status+" "+(u.count.get()-before));
+            check(bounded.status==502&&u.count.get()==before+7,"a named 200 is bounded to one pass: "+bounded.status+" "+(u.count.get()-before));
             checkRejections(bounded,u,before,200);
-            u.mode="wrong4001";u.failFirst=5;before=u.count.get();
+            u.mode="wrong4001";u.failFirst=7;before=u.count.get();
             Result rejected=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
-            check(rejected.status==400&&u.count.get()==before+5,"upstream 400 stays 400 after all candidates");
+            check(rejected.status==400&&u.count.get()==before+7,"upstream 400 stays 400 after all candidates");
             checkRejections(rejected,u,before,400);
-            u.mode="sse4001";u.failFirst=5;before=u.count.get();
+            u.mode="sse4001";u.failFirst=7;before=u.count.get();
             Result sseRejected=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
-            check(sseRejected.status==400&&u.count.get()==before+5,"priming rejection stays a pre-stream error");
+            check(sseRejected.status==400&&u.count.get()==before+7,"priming rejection stays a pre-stream error");
             checkRejections(sseRejected,u,before,200);
             u.mode="ok";u.failFirst=0;
             check(post(g,"/v1/chat/completions",chat("trae-cn/fixture",false)).status==200,"a named failure leaves no cooldown");
@@ -375,7 +375,7 @@ public final class TraeGatewayHttpTest {
         JSONObject diagnostic=new JSONObject(result.body).getJSONObject("error").getJSONObject("trae");
         check(diagnostic.getBoolean("account_catalog_match") && "trae-api-cn.mchost.guru".equals(diagnostic.getString("host")),"fixed diagnostics host and catalog match");
         JSONArray rejected=diagnostic.getJSONArray("rejections");
-        check(rejected.length()==5,"each rejected candidate recorded once");
+        check(rejected.length()==7,"each rejected candidate recorded once");
         for(int i=0;i<rejected.length();i++) {
             JSONObject item=rejected.getJSONObject(i);
             check(wire(u,first+i).getString("function").equals(item.getString("function"))
@@ -459,19 +459,19 @@ public final class TraeGatewayHttpTest {
             String lower=auth.toLowerCase(Locale.ROOT);
             check(lower.contains("authorization:")&&lower.contains("x-uid:")&&lower.contains("x-ide-token:")&&auth.equals(auth2),"the same account across candidates");
             check(u.seenHeaders.get(seenStart).toLowerCase(Locale.ROOT).contains("connection: close"),"Trae inference disables stale keep-alive reuse");
-            u.failFirst=4;before=u.count.get();seenStart=u.seen.size();
+            u.failFirst=6;before=u.count.get();seenStart=u.seen.size();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
-            check(r.status==200&&u.count.get()==before+5,"every candidate once, then the answer: "+(u.count.get()-before));
-            String[] order={"chat_v3","solo_work_lite","solo_agent","solo_agent_lite","solo_coder"};
+            check(r.status==200&&u.count.get()==before+7,"every candidate once, then the answer: "+(u.count.get()-before));
+            String[] order={"chat_v3","solo_work_lite","solo_agent","solo_agent_lite","solo_coder","builder_v3","builder"};
             for(int i=0;i<order.length;i++) check(order[i].equals(wire(u,seenStart+i).optString("function")),"candidate order "+i+": "+wire(u,seenStart+i).optString("function"));
             u.failFirst=1;before=u.count.get();seenStart=u.seen.size();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
             check(r.status==200&&u.count.get()==before+2,"the remembered function is retried once");
             check("chat_v3".equals(wire(u,seenStart).optString("function")),"the list's function still goes first");
-            check("solo_coder".equals(wire(u,seenStart+1).optString("function")),"the function that answered goes before the rest: "+wire(u,seenStart+1).optString("function"));
-            u.failFirst=5;before=u.count.get();
+            check("builder".equals(wire(u,seenStart+1).optString("function")),"the function that answered goes before the rest: "+wire(u,seenStart+1).optString("function"));
+            u.failFirst=7;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
-            check(r.status==400&&u.count.get()==before+5,"candidates bounded to one pass: "+r.status+" "+(u.count.get()-before));
+            check(r.status==400&&u.count.get()==before+7,"candidates bounded to one pass: "+r.status+" "+(u.count.get()-before));
             u.mode="ok";u.failFirst=0;
             check(post(g,"/v1/chat/completions",chat("trae-cn/fixture",false)).status==200,"a rejected function leaves no cooldown");
             u.mode="sse4001";u.failFirst=1;before=u.count.get();
@@ -505,13 +505,13 @@ public final class TraeGatewayHttpTest {
             u.mode="wrong4008";u.failFirst=1;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
             check(r.status==429&&u.count.get()==before+1,"4008 is a quota answer, not a wrong function: "+r.status+" "+(u.count.get()-before));
-            u.mode="sse4001";u.failFirst=5;before=u.count.get();
+            u.mode="sse4001";u.failFirst=7;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
-            check(r.status==400&&u.count.get()==before+5,"every candidate tried once, then 400: "+r.status+" "+(u.count.get()-before));
-            // 4x 1005 (rate/quota -> 429) followed by trailing 4001 on last candidate must keep 429, not mask as 400.
-            u.mode="mixed1005_4001";u.failFirst=5;before=u.count.get();
+            check(r.status==400&&u.count.get()==before+7,"every candidate tried once, then 400: "+r.status+" "+(u.count.get()-before));
+            // 6x 1005 (rate/quota -> 429) followed by trailing 4001 on last candidate must keep 429, not mask as 400.
+            u.mode="mixed1005_4001";u.failFirst=7;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
-            check(r.status==429&&u.count.get()==before+5&&r.body.contains("1005"),"trailing 4001 must not mask earlier 1005 rate limit: "+r.status+" "+r.body);
+            check(r.status==429&&u.count.get()==before+7&&r.body.contains("1005"),"trailing 4001 must not mask earlier 1005 rate limit: "+r.status+" "+r.body);
             u.mode="ok";u.failFirst=0;
         }
         JSONObject guarded = config(fallback).put("guard", new JSONObject().put("enabled", true).put("maxOutputTokens", 32));

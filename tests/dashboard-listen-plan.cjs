@@ -297,13 +297,13 @@ const watch = node => {
   assert(p.nodes['cred-key-state'].innerHTML.includes('当前只监听本机'), p.nodes['cred-key-state'].innerHTML);
   assert(!p.nodes['cred-key-state'].innerHTML.includes('局域网内任何人可用'));
 
-  // 反例 1：通配监听 + 未设口令 → 保留原有告警文案，不被回环分支误伤。
+  // 反例 1：通配监听 + 未设口令 → 推理不可用，提示先设置独立口令。
   p = page();
   p.c.fetch = async () => response(status(WILDCARD_STATUS));
   vm.runInContext('authKeyKnown=true', p.c);
   await p.c.loadStats();
   keyState = p.nodes['cred-key-state'].innerHTML;
-  assert(keyState.includes('未设口令（局域网内任何人可用）'), keyState);
+  assert(keyState.includes('没有可用的推理口令，请先设置'), keyState);
   assert(!keyState.includes('只监听本机'), keyState);
 
   // 反例 2：通配监听 + 有局域网地址 → 复制 LAN 地址照旧成功，提示为「已复制」。
@@ -337,7 +337,7 @@ const watch = node => {
   await p.c.loadStats();
   assert.equal(p.c.listenPlanNoticeState, null);
   assert(p.nodes['cred-lan-url'].placeholder === '' || p.nodes['cred-lan-url'].placeholder === '未检测到可用的局域网 IPv4 地址');
-  assert(p.nodes['cred-key-state'].innerHTML.includes('未设口令（局域网内任何人可用）'),
+  assert(p.nodes['cred-key-state'].innerHTML.includes('没有可用的推理口令，请先设置'),
     'unknown listener state must not claim it is loopback-only');
 
   console.log('listen plan notice: real endpoint, restart/recovery guidance, read-only, no switches PASS');

@@ -45,9 +45,17 @@ public final class AdvisoryBoundaryOfflineTest {
         Field keyField=routes.get(0).getClass().getDeclaredField("apiKey");keyField.setAccessible(true);
         check(secret.equals(keyField.get(routes.get(0))),"actual gateway route uses the key value, never serialized object JSON: "+provider);
         if("zcode".equals(provider)) {
-            JSONObject withGift=new JSONObject(merged.config.toString());withGift.getJSONArray("providers").getJSONObject(0).put("accounts",new JSONArray().put(new JSONObject().put("id","gift-account").put("enabled",true).put("jwt","synthetic-gift-session")));
-            java.util.List<?> paid=RoutingSetupOfflineTest.candidates(RoutingSetupOfflineTest.server(withGift),"zcode/m");
-            check(paid.size()==1&&secret.equals(keyField.get(paid.get(0))),"ZCode independent paid key never becomes the separate gift JWT");
+            JSONObject withGiftOnly=new JSONObject(merged.config.toString());
+            withGiftOnly.getJSONArray("providers").getJSONObject(0).put("accounts",new JSONArray()
+                    .put(new JSONObject().put("id","gift-account").put("enabled",true).put("jwt","synthetic-gift-session")));
+            java.util.List<?> giftOnlyPaid=RoutingSetupOfflineTest.candidates(RoutingSetupOfflineTest.server(withGiftOnly),"zcode/m");
+            check(giftOnlyPaid.isEmpty(),"ZCode gift-only pool with enabled JWT excludes unannotated orphan keys from Coding Plan");
+
+            JSONObject withExplicitPlan=new JSONObject(withGiftOnly.toString());
+            withExplicitPlan.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts")
+                    .put(new JSONObject().put("id","paid-plan").put("enabled",true).put("token",secret).put("plan","pro"));
+            java.util.List<?> paid=RoutingSetupOfflineTest.candidates(RoutingSetupOfflineTest.server(withExplicitPlan),"zcode/m");
+            check(paid.size()==1&&secret.equals(keyField.get(paid.get(0))),"ZCode explicit paid account never becomes the separate gift JWT");
         }
         List<JSONObject> slots=AccountPoolPolicy.routingAccounts(merged.config.getJSONArray("providers").getJSONObject(0));check(slots.size()==1&&secret.equals(slots.get(0).getString("token")),"route uses correct standalone key");
         for(String flag:new String[]{"enabled","off"}) {JSONObject disabled=new JSONObject(input.toString());disabled.getJSONArray("providers").getJSONObject(0).getJSONArray("keys").getJSONObject(0).put(flag,"off".equals(flag));AccountTransferCodec.Document dd=AccountTransferCodec.parse(disabled.toString().getBytes(StandardCharsets.UTF_8),provider);JSONObject c=AccountTransferPlan.merge(config,dd,Collections.singleton(0),false,System.currentTimeMillis()).config;check(AccountPoolPolicy.routingAccounts(c.getJSONArray("providers").getJSONObject(0)).isEmpty(),"disabled imported key is not routed");check(RoutingSetupOfflineTest.candidates(RoutingSetupOfflineTest.server(c),provider+"/m").isEmpty(),"actual gateway excludes disabled independent key");}
@@ -68,8 +76,8 @@ public final class AdvisoryBoundaryOfflineTest {
     }
     static void boundedAuth(String name)throws Exception {
         Class<?> c="antigravity".equals(name)?AntigravityAuth.class:ZCodeAuth.class;Method m=c.getDeclaredMethod("readAll",InputStream.class);m.setAccessible(true);
-        Generated input=new Generated(8*1024*1024+1);boolean rejected=false;try{invoke(m,null,input);}catch(IOException expected){rejected=true;}
-        check(rejected,name+" control response must reject an oversized stream");check(input.closed,name+" rejected stream is closed");check(input.read<=8*1024*1024+8192,"bounded read does not consume an arbitrary body");
+        Generated input=new Generated(BoundedResponse.MAX_BYTES+1);boolean rejected=false;try{invoke(m,null,input);}catch(IOException expected){rejected=true;}
+        check(rejected,name+" control response must reject an oversized stream");check(input.closed,name+" rejected stream is closed");check(input.read<=BoundedResponse.MAX_BYTES+8192,"bounded read does not consume an arbitrary body");
         String text="{\"message\":\"中文正常\"}";check(text.equals(invoke(m,null,new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)))),"valid Chinese response unchanged");
     }
     static Object nativeBridge()throws Exception {

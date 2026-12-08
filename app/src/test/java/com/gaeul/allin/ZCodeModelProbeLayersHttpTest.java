@@ -81,6 +81,8 @@ public final class ZCodeModelProbeLayersHttpTest {
         try(Fixture gift=new Fixture(); Fixture plan=new Fixture()) {
             ZCodeGift.setFixtureBase("http://127.0.0.1:"+gift.getListeningPort());
             JSONObject cfg=ZCodeGiftUsageHttpTest.config(plan.getListeningPort());
+            cfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts")
+                    .put(new JSONObject().put("id","paid-plan").put("enabled",true).put("token","fixture-key").put("plan","pro"));
             String before=cfg.toString();
             ZCodeGiftUsageHttpTest.Gateway gateway=new ZCodeGiftUsageHttpTest.Gateway(cfg,null);
             gateway.gateway.setVendorConnectionsForTests(url -> NetworkPolicy.openHttp("http://127.0.0.1:"+plan.getListeningPort()+new URL(url).getFile()));

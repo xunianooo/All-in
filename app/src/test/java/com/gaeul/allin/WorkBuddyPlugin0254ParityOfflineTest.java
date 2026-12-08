@@ -235,11 +235,34 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
     private static void verifyTokenMaintenanceForWorkBuddy(Path root) throws Exception {
         long now = System.currentTimeMillis();
         long nowSec = now / 1000L;
-        String agedAccess = jwt(nowSec - 26 * 3600L, nowSec + 27 * 86400L);
+        String aged26hAccess = jwt(nowSec - 26 * 3600L, nowSec + 27 * 86400L);
+        String nearEndAccess = jwt(nowSec - 20 * 86400L, nowSec + 8 * 86400L);
         String freshAccess = jwt(nowSec, nowSec + 28 * 86400L);
 
+        // 4a-0. 方案 B：仅老化 26h 但还有 27 天寿命的号，后台 TokenMaintenance 绝不在夜间批量强刷（避免 Doze 撞网）；
+        // 而距到期 <= 10 天（AHEAD_MS）的冷门号才会由后台兜底续期。
+        Path fAged = root.resolve("maint-wb-aged-skip.json");
+        JSONObject wbAged26h = oauthAccount("m0", aged26hAccess, "r-maint-0", (nowSec + 27 * 86400L) * 1000L, now + 29 * 86400_000L);
+        GatewayServer gwAged = MultiAccountGatewayOfflineTest.gateway(
+                MultiAccountGatewayOfflineTest.config(new JSONArray().put(wbProvider("workbuddy", new JSONArray().put(wbAged26h)))), fAged);
+        AtomicInteger agedBgCalls = new AtomicInteger();
+        gwAged.setTokenRefreshForTests((snap, force) -> {
+            agedBgCalls.incrementAndGet();
+            return WorkBuddyAuth.merge(snap, new JSONObject().put("accessToken", freshAccess).put("refreshToken", "r-maint-0b").put("expiresIn", 28 * 86400));
+        });
+        AtomicLong agedElapsed = new AtomicLong(1000L);
+        try (TokenMaintenance maintAged = gwAged.newTokenMaintenance(() -> true, agedElapsed::get)) {
+            maintAged.sweep();
+            check(agedBgCalls.get() == 0, "background TokenMaintenance must NOT refresh 26h-aged WorkBuddy with 27d left");
+            JSONObject fgRotated = ensure(gwAged, "workbuddy", wbAged26h);
+            check(agedBgCalls.get() == 1 && freshAccess.equals(fgRotated.optString("access")),
+                    "foreground active use still rolls 26h-aged WorkBuddy token");
+        } finally {
+            gwAged.stop();
+        }
+
         Path f = root.resolve("maint-wb.json");
-        JSONObject wb = oauthAccount("m1", agedAccess, "r-maint-1", (nowSec + 27 * 86400L) * 1000L, now + 29 * 86400_000L);
+        JSONObject wb = oauthAccount("m1", nearEndAccess, "r-maint-1", (nowSec + 8 * 86400L) * 1000L, now + 10 * 86400_000L);
         GatewayServer gw = MultiAccountGatewayOfflineTest.gateway(
                 MultiAccountGatewayOfflineTest.config(new JSONArray().put(wbProvider("workbuddy", new JSONArray().put(wb)))), f);
         AtomicInteger calls = new AtomicInteger();
@@ -258,7 +281,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
             online.set(true);
             elapsed.addAndGet(60_000L);
             maint.sweep();
-            check(calls.get() == 1, "online TokenMaintenance refreshes aged WorkBuddy account once");
+            check(calls.get() == 1, "online TokenMaintenance refreshes WorkBuddy within 10d ahead window once");
             JSONObject persisted = new JSONObject(new String(Files.readAllBytes(f), StandardCharsets.UTF_8))
                     .getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0);
             check(freshAccess.equals(persisted.optString("access")) && "r-maint-2".equals(persisted.optString("refresh")),
@@ -269,7 +292,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
 
         // 4b. 后台刷新返回相同 token（免落盘）时必须走指数退避（2m -> 4m -> ...），绝不每 2 分钟死循环
         Path fSame = root.resolve("maint-wb-same.json");
-        JSONObject wbSame = oauthAccount("m2", agedAccess, "r-same-1", (nowSec + 27 * 86400L) * 1000L, now + 29 * 86400_000L);
+        JSONObject wbSame = oauthAccount("m2", nearEndAccess, "r-same-1", (nowSec + 8 * 86400L) * 1000L, now + 10 * 86400_000L);
         GatewayServer gwSame = MultiAccountGatewayOfflineTest.gateway(
                 MultiAccountGatewayOfflineTest.config(new JSONArray().put(wbProvider("workbuddy", new JSONArray().put(wbSame)))), fSame);
         AtomicInteger sameCalls = new AtomicInteger();
@@ -358,7 +381,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
             try {
                 fi.iki.elonen.NanoHTTPD.Response resp = gw.serve(RoutingSetupOfflineTest.request(
                         "127.0.0.1", "/v1/chat/completions", "POST",
-                        VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), null));
+                        VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), "fixture-auth"));
                 try {
                     check(resp.getStatus().getRequestStatus() == 502, "lost inference response remains a transport failure");
                 } finally {
@@ -369,7 +392,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
                 check(chatCalls.get() == 1, "the sent inference was not replayed");
                 try (fi.iki.elonen.NanoHTTPD.Response next = gw.serve(RoutingSetupOfflineTest.request(
                         "127.0.0.1", "/v1/chat/completions", "POST",
-                        VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), null))) {
+                        VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), "fixture-auth"))) {
                     check(next.getStatus().getRequestStatus() == 200, "a separate call uses the saved credentials");
                 }
                 check(chatCalls.get() == 2 && probeCalls.get() == 1 && refreshCalls.get() == 1,
@@ -417,7 +440,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
             try {
                 fi.iki.elonen.NanoHTTPD.Response resp = gw2.serve(RoutingSetupOfflineTest.request(
                         "127.0.0.1", "/v1/chat/completions", "POST",
-                        VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), null));
+                        VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), "fixture-auth"));
                 try {
                     check(resp.getStatus().getRequestStatus() != 200, "non-401 reset must fail without replay");
                 } finally {
@@ -606,7 +629,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         try {
             fi.iki.elonen.NanoHTTPD.Response resp = gw.serve(RoutingSetupOfflineTest.request(
                     "127.0.0.1", "/v1/chat/completions", "POST",
-                    VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), null));
+                    VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), "fixture-auth"));
             String respBody;
             try {
                 check(resp.getStatus().getRequestStatus() == 400, "400 status preserved");
@@ -655,18 +678,23 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
                         && mergedSeconds.optLong("refreshExpiresAt", 0L) == secRefreshEpoch * 1000L,
                 "second-precision expiresAt/refreshExpiresAt must normalize to ms");
 
-        // 7b (#2): 按账号确定性 4h 抖动 + 前后台临界点严格一致
+        // 7b (#2): 按账号确定性 4h 抖动 + 后台(10d)与前台(24h/10d)临界点严格一致
         String long28d = jwt(nowSec - 22 * 3600L, nowSec + 27 * 86400L);
         java.util.Set<Long> distinctJitters = new java.util.HashSet<>();
         for (int i = 0; i < 8; i++) {
-            JSONObject a = oauthAccount("jitter-acc-" + i, long28d, "r-j-" + i, (nowSec + 27 * 86400L) * 1000L, now + 29 * 86400_000L);
+            long expMs = (nowSec + 27 * 86400L) * 1000L;
+            JSONObject a = oauthAccount("jitter-acc-" + i, long28d, "r-j-" + i, expMs, now + 29 * 86400_000L);
             long j = WorkBuddyAuth.aheadJitterMs(a);
             check(j >= 0L && j < WorkBuddyAuth.AHEAD_JITTER_MAX_MS, "jitter bounded in [0, 4h): " + j);
             check(j == WorkBuddyAuth.aheadJitterMs(a), "jitter is deterministic per account");
             distinctJitters.add(j);
-            long deadline = WorkBuddyAuth.scheduledDeadlineMs(a, now);
-            check(!WorkBuddyAuth.needsAheadRenewal(a, deadline - 1L), "not due 1ms before deadline");
-            check(WorkBuddyAuth.needsAheadRenewal(a, deadline), "due exactly at deadline");
+            long bgDeadline = WorkBuddyAuth.scheduledDeadlineMs(a, now);
+            check(bgDeadline == expMs - (WorkBuddyAuth.AHEAD_MS + j),
+                    "background deadline targets expires - (10d + jitter): " + bgDeadline);
+            long fgAgedDeadline = WorkBuddyAuth.accessIssuedAtMs(a) + Math.max(WorkBuddyAuth.LEAD_MS, WorkBuddyAuth.AGED_MS - j);
+            check(!WorkBuddyAuth.needsAheadRenewal(a, fgAgedDeadline - 1L), "foreground not due 1ms before 24h-jitter");
+            check(WorkBuddyAuth.needsAheadRenewal(a, fgAgedDeadline), "foreground due exactly at 24h-jitter");
+            check(WorkBuddyAuth.needsAheadRenewal(a, bgDeadline), "foreground also due at 10d+jitter window");
         }
         check(distinctJitters.size() >= 6, "accounts spread across jitter window: " + distinctJitters.size());
 
@@ -674,8 +702,9 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         Path defDir = Files.createDirectory(root.resolve("deferred-fence"));
         Path defCfg = defDir.resolve("config.json");
         String agedAccess = jwt(nowSec - 26 * 3600L, nowSec + 27 * 86400L);
+        String nearEndForDef = jwt(nowSec - 20 * 86400L, nowSec + 8 * 86400L);
         String freshAccess = jwt(nowSec, nowSec + 28 * 86400L);
-        JSONObject defAcc = oauthAccount("def1", agedAccess, "r-deferred-unique", (nowSec + 27 * 86400L) * 1000L, now + 29 * 86400_000L);
+        JSONObject defAcc = oauthAccount("def1", nearEndForDef, "r-deferred-unique", (nowSec + 8 * 86400L) * 1000L, now + 10 * 86400_000L);
         GatewayServer defGw = MultiAccountGatewayOfflineTest.gateway(
                 MultiAccountGatewayOfflineTest.config(new JSONArray().put(wbProvider("workbuddy", new JSONArray().put(defAcc)))), defCfg);
         AtomicInteger defExchanges = new AtomicInteger();

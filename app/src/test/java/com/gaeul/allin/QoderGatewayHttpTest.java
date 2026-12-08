@@ -1146,9 +1146,9 @@ public final class QoderGatewayHttpTest {
             } finally { refused.close(); }
         }
 
-        // A renewal whose answer is a fault, or is not a token pair, is never replayed either.
+        // A renewal whose answer is an ambiguous 200 or auth refusal is never replayed.
+        // Transient HTTP 500/502/503/429 edge refusals release the pre-send reservation so accounts are not permanently locked.
         Object[][] broken = {
-                {"exchange 500", http(500, SECRET), 502, "Qoder HTTP 500"},
                 {"exchange incomplete", http(200, new JSONObject().put("token", ROTATED).toString()), 502, "incomplete_token_pair"},
                 {"exchange unreadable", http(200, "<html>not a token pair</html>"), 502, "body_unreadable"},
                 {"exchange refused", http(403, SECRET), 401, "sign-in lapsed"},
@@ -1172,6 +1172,19 @@ public final class QoderGatewayHttpTest {
                 check(bad.renewal.calls.get() == 1, renewalCase[0] + " later exchanges=" + bad.renewal.calls.get());
             } finally { bad.close(); }
         }
+        // Transient HTTP 500 during Qoder renewal does not replay the in-flight chat request,
+        // yet releases the fence so a subsequent request can retry renewal instead of permanently locking out.
+        Case transient500 = new Case(http(401, lapsed(SECRET)), null, http(500, SECRET), 0L);
+        try {
+            Result r = transient500.send();
+            check(r.status == 502 && r.body.contains("Qoder HTTP 500"), "exchange 500 status=" + r.status + " body=" + r.body);
+            check(transient500.chat.calls.get() == 1 && transient500.renewal.calls.get() == 1,
+                    "exchange 500 must not replay in-flight request");
+            check(!r.body.contains(SECRET), "exchange 500 leaked upstream body");
+            Result later = transient500.send();
+            check(later.status == 502 && transient500.renewal.calls.get() == 2,
+                    "exchange 500 releases fence so later request can retry renewal; exchanges=" + transient500.renewal.calls.get());
+        } finally { transient500.close(); }
 
         // The rotation is not stored: the request is not asked again, and the spent value stays fenced.
         Case unwritable = new Case(http(401, lapsed(SECRET)), null, renewing(), 0L);
@@ -1186,7 +1199,7 @@ public final class QoderGatewayHttpTest {
             check(unwritable.renewal.calls.get() == 1, "unstored rotation exchange calls=" + unwritable.renewal.calls.get());
             check(!r.body.contains(SECRET), "unstored rotation leaked upstream body");
             Result later = unwritable.send();
-            check(later.status == 401, "unstored rotation later status=" + later.status + " body=" + later.body);
+            check(later.status == 502, "unstored rotation later status=" + later.status + " body=" + later.body);
             check(unwritable.chat.calls.get() == 2, "unstored rotation later calls=" + unwritable.chat.calls.get());
             check(unwritable.renewal.calls.get() == 1, "a value the fence says may be spent must never be exchanged again; exchanges="
                     + unwritable.renewal.calls.get());

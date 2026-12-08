@@ -28,21 +28,48 @@ final class WorkBuddyAuth {
         final int status;
         final int code;
         final boolean refreshRefused;
+        /** 边缘明确返回瞬时限流/不可用（429/502/503 且非 12153/invalid_grant），可安全释放预登记并退避重试。 */
+        final boolean transientEdgeRefusal;
         Failure(String kind,boolean notSent,int status){this(kind,notSent,status,0,status==401);}
         Failure(String kind,boolean notSent,int status,int code,boolean refreshRefused){
+            this(kind,notSent,status,code,refreshRefused,!refreshRefused && (status==408 || status==429 || status==500 || status==502 || status==503 || status==504));
+        }
+        Failure(String kind,boolean notSent,int status,int code,boolean refreshRefused,boolean transientEdgeRefusal){
             super("WorkBuddy "+kind);
             this.notSent=notSent;
             this.status=status;
             this.code=code;
             this.refreshRefused=refreshRefused;
+            this.transientEdgeRefusal=transientEdgeRefusal;
         }
     }
     interface Exchange { JSONObject refresh(String provider,JSONObject account) throws Exception; }
+    private static final java.util.regex.Pattern CLOUD_HOSTED_DOMAIN = java.util.regex.Pattern.compile(
+            "^[a-z0-9-]+\\.(?:sso\\.copilot\\.tencent\\.com|copilot\\.qq\\.com|sso\\.codebuddy\\.cn)$");
     private WorkBuddyAuth() {}
     static String origin(String provider) {
         if("workbuddy".equals(provider))return "https://copilot.tencent.com";
         if("workbuddy-ai".equals(provider))return "https://www.workbuddy.ai";
         throw new IllegalArgumentException("Unsupported WorkBuddy provider");
+    }
+    /** 对齐 opencode-workbuddy-auth 0.2.54 endpointOf：白名单内企业云托管域名定向刷新，iOA 与个人账号保持官方源站。 */
+    static String refreshOrigin(String provider, JSONObject account) {
+        String base = origin(provider);
+        if (!"workbuddy".equals(provider) || account == null || "key".equals(account.optString("source", ""))) return base;
+        String d = account.optString("domain", "").trim().toLowerCase(Locale.ROOT);
+        if (d.isEmpty() || "tencent.sso.copilot.tencent.com".equals(d) || "tencent.sso.codebuddy.cn".equals(d)) return base;
+        return CLOUD_HOSTED_DOMAIN.matcher(d).matches() ? "https://" + d : base;
+    }
+    /** 识别明确的 WorkBuddy access token 失效（响应头 WWW-Authenticate 或响应体明确令牌失效词），放过无关代理裸 401。 */
+    static boolean isExplicitInvalidToken(String wwwAuthenticate, String errorBody) {
+        if (wwwAuthenticate != null && wwwAuthenticate.toLowerCase(Locale.ROOT).contains("invalid_token")) {
+            return true;
+        }
+        if (errorBody == null || errorBody.isEmpty()) return false;
+        String low = errorBody.toLowerCase(Locale.ROOT);
+        return low.contains("invalid_token") || low.contains("invalid token")
+                || low.contains("token_expired") || low.contains("token expired")
+                || low.contains("12153");
     }
     static String providerOfOrigin(String url) {
         if("https://copilot.tencent.com".equals(url))return "workbuddy";
@@ -175,6 +202,12 @@ final class WorkBuddyAuth {
         return left>0L && accessLifetimeMs(account)>=LONG_MS
                 && (left<=aheadWindow || accessAgeMs(account,now)>=agedThreshold);
     }
+    /**
+     * 后台定时保活（TokenMaintenance）的续期截止时间：
+     * 长寿命凭据（>= 20 天）仅在距到期 <= 10 天（AHEAD_MS + 抖动）时由后台兜底续期，
+     * 避免手机夜间休眠期间每 20–24 小时把全池账号拉出来批量撞网；
+     * 前台活跃使用时仍由 {@link #needsAheadRenewal} 按 24h 滚动续期。
+     */
     static long scheduledDeadlineMs(JSONObject account,long now){
         if(!isRefreshable(account,now))return Long.MAX_VALUE;
         long expires=account.optLong("expires",0L);
@@ -182,10 +215,7 @@ final class WorkBuddyAuth {
         long life=accessLifetimeMs(account);
         if(life>=LONG_MS){
             long jitter=aheadJitterMs(account);
-            long aheadDue=expires-(AHEAD_MS+jitter);
-            long iatMs=accessIssuedAtMs(account);
-            long agedDue=iatMs+Math.max(LEAD_MS,AGED_MS-jitter);
-            return iatMs>0L?Math.min(aheadDue,agedDue):aheadDue;
+            return expires-(AHEAD_MS+jitter);
         }
         long lead=(life<=0L || life>LEAD_MS)?LEAD_MS:EARLY_MS;
         return expires-lead;
@@ -227,7 +257,7 @@ final class WorkBuddyAuth {
         JSONObject snapshot=new JSONObject(account.toString());
         String refresh=snapshot.optString("refresh","");
         if(refresh.isEmpty() || !safe(refresh) || (snapshot.optLong("refreshExpiresAt",0)>0 && System.currentTimeMillis()>=snapshot.optLong("refreshExpiresAt",0)))
-            throw new Failure("refresh unavailable; sign in again",true,401);
+            throw new Failure("refresh unavailable; sign in again",true,401,0,false,false);
         JSONObject candidate=merge(snapshot,exchange.refresh(provider,snapshot));
         // A token answer must never silently change the selected owner or slot.
         return candidate;
@@ -250,7 +280,7 @@ final class WorkBuddyAuth {
         return headers;
     }
     private static JSONObject exchange(String provider,JSONObject account)throws Exception {
-        URI u=URI.create(origin(provider));Socket raw=null;SSLSocket tls=null;boolean sent=false;int status=0;
+        URI u=URI.create(refreshOrigin(provider,account));Socket raw=null;SSLSocket tls=null;boolean sent=false;int status=0;
         long deadline=System.nanoTime()+30000000000L;
         try{
             raw=NetworkPolicy.capture().connectTunnel(u.getHost(),443,10000,15000);
@@ -260,24 +290,27 @@ final class WorkBuddyAuth {
             Map<String,String> headers=refreshHeaders(u.getHost(),account);
             StringBuilder request=new StringBuilder("POST ").append(path).append(" HTTP/1.1").append(CRLF);
             for(Map.Entry<String,String> h:headers.entrySet()){if(!safe(h.getValue()))throw new Failure("invalid refresh headers",true,0);request.append(h.getKey()).append(": ").append(h.getValue()).append(CRLF);}
-            request.append(CRLF).append("{}");if(request.length()>32768)throw new Failure("refresh headers too large",true,0);
+            request.append(CRLF).append("{}");if(request.length()>65536)throw new Failure("refresh headers too large",true,0);
             // The refresh credential is in the headers, so mark before the first write.
             sent=true;OutputStream out=tls.getOutputStream();out.write(request.toString().getBytes(StandardCharsets.UTF_8));out.flush();
             InputStream in=new BufferedInputStream(tls.getInputStream());String first=line(in,tls,deadline);String[] parts=first.split(" ",3);if(parts.length<2)throw new IOException("Invalid status");status=Integer.parseInt(parts[1]);
             Map<String,String> response=new HashMap<>();int total=first.length();
-            while(true){String l=line(in,tls,deadline);total+=l.length();if(total>32768)throw new IOException("Headers too large");if(l.isEmpty())break;int colon=l.indexOf(':');if(colon>0)response.put(l.substring(0,colon).toLowerCase(Locale.ROOT),l.substring(colon+1).trim());}
+            while(true){String l=line(in,tls,deadline);total+=l.length();if(total>65536)throw new IOException("Headers too large");if(l.isEmpty())break;int colon=l.indexOf(':');if(colon>0)response.put(l.substring(0,colon).toLowerCase(Locale.ROOT),l.substring(colon+1).trim());}
             ByteArrayOutputStream body=new ByteArrayOutputStream();
             if("chunked".equalsIgnoreCase(response.get("transfer-encoding"))){
-                while(true){String n=line(in,tls,deadline);int semi=n.indexOf(';');int size=Integer.parseInt(semi<0?n:n.substring(0,semi),16);if(size<0||size>1048576-body.size())throw new IOException("Body too large");if(size==0){while(!line(in,tls,deadline).isEmpty()){}break;}readExact(in,tls,deadline,body,size);if(!line(in,tls,deadline).isEmpty())throw new IOException("Invalid chunk");}
+                while(true){String n=line(in,tls,deadline);int semi=n.indexOf(';');int size=Integer.parseInt(semi<0?n:n.substring(0,semi),16);if(size<0||size>2097152-body.size())throw new IOException("Body too large");if(size==0){while(!line(in,tls,deadline).isEmpty()){}break;}readExact(in,tls,deadline,body,size);if(!line(in,tls,deadline).isEmpty())throw new IOException("Invalid chunk");}
             }else if(response.containsKey("content-length")){
-                long length=Long.parseLong(response.get("content-length"));if(length<0||length>1048576)throw new IOException("Body too large");readExact(in,tls,deadline,body,(int)length);
-            }else{byte[] b=new byte[4096];int n;while(true){timeout(tls,deadline);n=in.read(b);if(n<0)break;if(body.size()+n>1048576)throw new IOException("Body too large");body.write(b,0,n);}}
+                long length=Long.parseLong(response.get("content-length"));if(length<0||length>2097152)throw new IOException("Body too large");readExact(in,tls,deadline,body,(int)length);
+            }else{byte[] b=new byte[4096];int n;while(true){timeout(tls,deadline);n=in.read(b);if(n<0)break;if(body.size()+n>2097152)throw new IOException("Body too large");body.write(b,0,n);}}
             String rawBody=new String(body.toByteArray(),StandardCharsets.UTF_8);
             JSONObject envelope=null;
             try{if(!rawBody.trim().isEmpty())envelope=new JSONObject(rawBody);}catch(Exception ignored){}
             int apiCode=envelope==null?0:envelope.optInt("code",0);
+            String envError = envelope == null ? "" : envelope.optString("error", "");
+            String envMsg = envelope == null ? "" : (envelope.optString("msg", "") + " " + envelope.optString("message", ""));
             boolean invalidGrant = status == 401 || apiCode == 12153
-                    || (envelope != null && "invalid_grant".equalsIgnoreCase(envelope.optString("error", "")));
+                    || "invalid_grant".equalsIgnoreCase(envError)
+                    || envMsg.toLowerCase(Locale.ROOT).contains("invalid_grant");
             if(status<200||status>=300)throw new Failure("refresh HTTP "+status+(apiCode!=0?" code "+apiCode:""),false,status,apiCode,invalidGrant);
             if(envelope==null)throw new Failure("invalid refresh JSON",false,status,0,false);
             Object code=envelope.opt("code");
@@ -285,13 +318,13 @@ final class WorkBuddyAuth {
                 throw new Failure("refresh refused"+(apiCode!=0?" ("+apiCode+")":""),false,status,apiCode,invalidGrant);
             }
             JSONObject data=envelope.optJSONObject("data");return data==null?envelope:data;
-        }catch(Exception failure){if(failure instanceof Failure)throw failure;throw new Failure(sent?"refresh result unknown; sign in again":"refresh not sent",!sent,status);}
+        }catch(Exception failure){if(failure instanceof Failure)throw failure;throw new Failure(sent?"refresh result unknown; sign in again":"refresh not sent",!sent,status,0,false,false);}
         finally{if(tls!=null)try{tls.close();}catch(Exception ignored){}else if(raw!=null)try{raw.close();}catch(Exception ignored){}}
     }
     private static void timeout(Socket socket,long deadline)throws IOException {long remaining=(deadline-System.nanoTime())/1000000;if(remaining<=0)throw new SocketTimeoutException("Refresh deadline");socket.setSoTimeout((int)Math.max(1,Math.min(15000,remaining)));}
     private static String line(InputStream in,Socket socket,long deadline)throws IOException {
         ByteArrayOutputStream b=new ByteArrayOutputStream();int previous=-1;
-        while(b.size()<32768){timeout(socket,deadline);int c=in.read();if(c<0)throw new EOFException();if(previous==13&&c==10){byte[] bytes=b.toByteArray();return new String(bytes,0,bytes.length-1,StandardCharsets.US_ASCII);}b.write(c);previous=c;}
+        while(b.size()<65536){timeout(socket,deadline);int c=in.read();if(c<0)throw new EOFException();if(previous==13&&c==10){byte[] bytes=b.toByteArray();return new String(bytes,0,bytes.length-1,StandardCharsets.US_ASCII);}b.write(c);previous=c;}
         throw new IOException("Line too large");
     }
     private static void readExact(InputStream in,Socket socket,long deadline,ByteArrayOutputStream out,int n)throws IOException {byte[] b=new byte[4096];while(n>0){timeout(socket,deadline);int got=in.read(b,0,Math.min(b.length,n));if(got<=0)throw new EOFException();out.write(b,0,got);n-=got;}}

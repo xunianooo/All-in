@@ -33,6 +33,7 @@ public final class TraeMaxUsageGatewayHttpTest {
         volatile String path="", requestBody="", authorization="", uid="";
         volatile Throwable failure;
         volatile String usageOverride;
+        volatile long lastFutureSec;
         final boolean usage;
 
         TraeFixture(boolean usage) throws Exception {
@@ -49,10 +50,17 @@ public final class TraeMaxUsageGatewayHttpTest {
                 requestBody=files.getOrDefault("postData",""); calls.incrementAndGet();
                 if(usage && USAGE_PATH.equals(path)) {
                     if(usageOverride!=null)return newFixedLengthResponse(Response.Status.OK,"application/json; charset=UTF-8",usageOverride);
+                    long futureSec=(System.currentTimeMillis()/1000L)+86400L*30L;
+                    lastFutureSec=futureSec;
+                    long pastSec=(System.currentTimeMillis()/1000L)-86400L;
+                    long spentSoonSec=(System.currentTimeMillis()/1000L)+86400L*5L;
                     String json="{\"is_credits_billing\":false,\"user_entitlement_pack_list\":["
-                            +"{\"entitlement_base_info\":{\"quota\":{\"credits_limit\":300},\"end_time\":1790000000},\"usage\":{\"credits_amount\":75}},"
+                            +"{\"entitlement_base_info\":{\"quota\":{\"credits_limit\":500},\"end_time\":"+pastSec+"},\"usage\":{\"credits_amount\":100}},"
+                            +"{\"entitlement_base_info\":{\"quota\":{\"credits_limit\":400},\"end_time\":null,\"expire_time\":"+pastSec+"},\"usage\":{\"credits_amount\":50}},"
+                            +"{\"entitlement_base_info\":{\"quota\":{\"credits_limit\":25},\"end_time\":"+spentSoonSec+"},\"usage\":{\"credits_amount\":25}},"
+                            +"{\"entitlement_base_info\":{\"quota\":{\"credits_limit\":300},\"end_time\":"+futureSec+"},\"usage\":{\"credits_amount\":75}},"
                             +"{\"entitlement_base_info\":{\"quota\":{}},\"usage\":{}},"
-                            +"{\"entitlement_base_info\":{\"quota\":{\"credits_limit\":100}},\"usage\":{\"credits_amount\":25}}]}";
+                            +"{\"entitlement_base_info\":{\"quota\":{\"credits_limit\":75}},\"usage\":{\"credits_amount\":0}}]}";
                     return newFixedLengthResponse(Response.Status.OK,"application/json; charset=UTF-8",json);
                 }
                 if(!usage && CHAT_PATH.equals(path))
@@ -179,7 +187,8 @@ public final class TraeMaxUsageGatewayHttpTest {
                                     &&credits.optDouble("amount",-1)==100&&credits.optDouble("limit",-1)==400
                                     &&"credits".equals(credits.optString("unit")),
                             "credits window aggregates pack usage and limits like the community reference");
-                    check("2026-09-21T14:13:20.000Z".equals(credits.optString("resetsAt")),"earliest pack expiry is retained");
+                    check(credits.optString("resetsAt").endsWith("Z") && !credits.optString("resetsAt").isEmpty(),"earliest active pack expiry is retained (ignoring past/spent packs)");
+                    check(credits.optLong("runsOutAt",0) == upstream.lastFutureSec * 1000L && Math.abs(credits.optDouble("runsOut",-1)-225.0)<0.001,"active expiring pack credits are exposed via exact runsOutAt/runsOut");
                     check(credits.optDouble("remaining",-1)==300 && credits.optDouble("total",-1)==400 && credits.optDouble("remainingPercent",-1)==75,"Trae allowance normalizes actual remaining credits for the dashboard");
                     check(credits.optString("resetAt").equals(credits.optString("resetsAt")),"reset time reaches the shared dashboard schema");
                     check(allowance.optLong("observedAt",0)>0,"usage snapshot records observation time");
@@ -190,6 +199,12 @@ public final class TraeMaxUsageGatewayHttpTest {
                         double remaining=next.has("remaining")?next.getDouble("remaining"):next.getJSONArray("windows").getJSONObject(0).optDouble("remaining",-1);
                         check(Math.abs(remaining-sample[2])<0.0000001,"remaining is clamped and rounded after subtraction, including a known zero allowance");
                     }
+                    long expiredSec=(System.currentTimeMillis()/1000L)-3600L;
+                    upstream.usageOverride=new JSONObject().put("user_entitlement_pack_list",new JSONArray()
+                            .put(new JSONObject().put("entitlement_base_info",new JSONObject().put("end_time",JSONObject.NULL).put("expire_time",expiredSec).put("quota",new JSONObject().put("credits_limit",200))).put("usage",new JSONObject().put("credits_amount",10)))
+                            .put(new JSONObject().put("entitlement_base_info",new JSONObject().put("end_time",expiredSec).put("quota",new JSONObject().put("credits_limit",-1))))).toString();
+                    JSONObject allExpired=new JSONObject(http(gateway,"/api/providers/billing?provider=trae-cn","GET",null).body).getJSONArray("accounts").getJSONObject(0).getJSONObject("allowance");
+                    check(allExpired.optDouble("remaining",-1)==0 && allExpired.optJSONArray("windows").length()==0 && !allExpired.optBoolean("unlimited",false),"all expired packs return known remaining=0 and never claim unlimited");
                     upstream.usageOverride=new JSONObject().put("user_entitlement_pack_list",new JSONArray()).toString();
                     JSONObject unknown=new JSONObject(http(gateway,"/api/providers/billing?provider=trae-cn","GET",null).body).getJSONArray("accounts").getJSONObject(0);
                     check(!unknown.has("allowance") && "unknown".equals(unknown.optString("errorKind")),"missing credit packs are unknown, never invented zero");

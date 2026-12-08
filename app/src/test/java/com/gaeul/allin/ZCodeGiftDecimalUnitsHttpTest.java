@@ -351,6 +351,8 @@ public final class ZCodeGiftDecimalUnitsHttpTest {
             plan.body = PLAN_BODY;
             ZCodeGift.setFixtureBase("http://127.0.0.1:" + gift.getListeningPort());
             final JSONObject cfg = ZCodeGiftUsageHttpTest.config(plan.getListeningPort());
+            cfg.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts")
+                    .put(new JSONObject().put("id", "paid-plan").put("enabled", true).put("token", "fixture-key").put("plan", "pro"));
             final String before = cfg.toString();
             Gateway gateway = new Gateway(cfg, plan.getListeningPort());
             gateway.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
