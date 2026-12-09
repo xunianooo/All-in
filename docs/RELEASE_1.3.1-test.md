@@ -1,6 +1,21 @@
-# All In 1.3.1-test（构建 264）更新日志
+# All In 1.3.1-test（构建 265）候选包
 
-> 本次修订基线为 `1.3.1-test` Build 263，版本名不变，`versionCode` 升至 264。包名、默认端口和 SDK 范围保持为 `com.gaeul.allin`、3425、`minSdk 24 / targetSdk 34`。
+> 构建 265 基于已发布的 Build 264。包名为 `com.gaeul.allin`，默认端口为 `3425`，SDK 范围为 `minSdk 24 / targetSdk 34`。
+
+## Build 265 · 局域网客户端接入
+
+- 接入页按后端返回的确认状态提供局域网口令。短口令仍可用于本机，局域网模式会提示生成新口令并避免复制不可用的口令组合。
+- 局域网地址按 Android 的 Wi-Fi 和以太网输送接口选择。VPN 与蜂窝接口不参与候选，来自已确认本地链路的共享 IPv4 可以显示并复制。
+- 提前拒绝且尚未消费请求体时关闭该 HTTP 连接，避免客户端复用连接后再次报错。管理与推理凭据继续隔离，跨来源管理仍拒绝。
+
+## Build 265 · 候选包验证（2026-12-09，UTC+8）
+
+- 4 个定向 Java/HTTP 任务与 5 项面板回归通过，`lintVitalRelease` 通过，5 段脚本逐段通过严格 ES2018 解析。
+- APK 原证书验证通过，v2/v3 有效。SHA-256 为 `5322e8db2ed7c10dfe746f61911de69d05a0486fd0e3ad89983a849f45fcff0d`。内置 `dashboard.html` 与已验证的源码文件逐字节一致。
+- 仅在 `emulator-5580` 原签覆盖 Build 264 → 265。两类凭据、28 个供应商配置及 11 个账号槽位保留。Wi-Fi 接口 IP 回显正确，非回环 `/v1/models` 返回 123 项，Bearer 和 `x-api-key` 均通过。鉴权串用为 401/401，跨来源管理为 403。错误口令 POST 返回 401 和 `Connection: close`，随后正确请求返回 200。实际 WorkBuddy 普通对话及 SSE 都通过，SSE 正常输出 `[DONE]`。
+- **Go**。用户确认真机同 Wi-Fi 局域网接入验收无异常，原定发版验收条件已完成。Build 265 保持待发布状态。
+
+---
 
 ## Build 264 · Android 发版复审修复
 

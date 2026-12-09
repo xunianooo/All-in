@@ -8413,6 +8413,7 @@ public class GatewayServer extends NanoHTTPD {
         ret.put("done", done);
         if (setup != null) ret.put("doneAt", setup.optLong("doneAt", 0));
         ret.put("authKeyIsWeak", weak);
+        ret.put("lanAuthKeyUsable", done && !weak);
         ret.put("authKeyLength", key.length());
         ret.put("authKeyIsDefault", publishedDefault);
         ret.put("authKeyIsLegacyDefault", publishedDefault);
@@ -8422,7 +8423,7 @@ public class GatewayServer extends NanoHTTPD {
         ret.put("authKeyMinLengthForRemote", MIN_REMOTE_AUTH_KEY_LENGTH);
         ret.put("configRecovery", configRecoveryStatus());
         ret.put("port", getListeningPort());
-        ret.put("ip", getLocalIpAddress());
+        ret.put("ip", GatewayLanAddress.find(context));
         JSONObject listen = listenStatus();
         for (java.util.Iterator<String> names = listen.keys(); names.hasNext(); ) {
             String name = names.next();
@@ -8594,6 +8595,12 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    private static Response rejectBeforeBody(Response response) {
+        // NanoHTTPD would otherwise reuse this socket with the rejected request body still pending.
+        response.closeConnection(true);
+        return response;
+    }
+
     /** 鉴权失败的统一回包 */
     private Response unauthorizedResponse() {
         JSONObject err = new JSONObject();
@@ -8682,7 +8689,7 @@ public class GatewayServer extends NanoHTTPD {
         if (port > 0 && port <= 65535) {
             if ("0.0.0.0".equals(host) || "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
                 local = "http://127.0.0.1:" + port + "/v1";
-            if (validGatewayIpv4(ip) && ("0.0.0.0".equals(host) || host.equals(ip)))
+            if (GatewayLanAddress.isLanIpv4(ip) && ("0.0.0.0".equals(host) || host.equals(ip)))
                 lan = "http://" + ip + ":" + port + "/v1";
         }
         JSONObject info = new JSONObject();
@@ -8692,70 +8699,7 @@ public class GatewayServer extends NanoHTTPD {
         return info;
     }
 
-    private static boolean validGatewayIpv4(String ip) {
-        if (ip == null) return false;
-        String[] parts = ip.split("\\.", -1);
-        if (parts.length != 4) return false;
-        int[] octets = new int[4];
-        for (int i = 0; i < 4; i++) {
-            if (parts[i].isEmpty() || parts[i].length() > 3) return false;
-            for (int j = 0; j < parts[i].length(); j++)
-                if (parts[i].charAt(j) < '0' || parts[i].charAt(j) > '9') return false;
-            if (parts[i].length() > 1 && parts[i].charAt(0) == '0') return false;
-            octets[i] = Integer.parseInt(parts[i]);
-            if (octets[i] > 255) return false;
-        }
-        return octets[0] == 10 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
-                || (octets[0] == 192 && octets[1] == 168);
-    }
 
-    public static String getLocalIpAddress() {
-        // 以前的实现直接返回第一个非回环 IPv4，开着 Clash 时会先命中 tun0(172.19.0.1)，
-        // 面板「服务地址」就是错的，电脑根本连不上。
-        // 现在按可用性打分：
-        //   0 = Wi-Fi 局域网地址（192.168/10/172.16-31，且不是 tun/tap），最想让用户看到
-        //   1 = 蜂窝网络 IPv4（100.x 等），仅本机/同设备可用
-        //   2 = VPN 隧道地址（tun0），最后才用
-        String best = null;
-        int bestScore = Integer.MAX_VALUE;
-        try {
-            for (Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces(); en.hasMoreElements();) {
-                NetworkInterface intf = en.nextElement();
-                try {
-                    if (intf.isLoopback()) continue;
-                } catch (Exception ignored) {
-                }
-                String nm = intf.getName() == null ? "" : intf.getName().toLowerCase();
-                boolean tunnel = nm.startsWith("tun") || nm.startsWith("tap") || nm.startsWith("ip6")
-                        || nm.startsWith("sit") || nm.startsWith("dummy") || nm.startsWith("ifb");
-                boolean cellular = nm.startsWith("ccmni") || nm.startsWith("rmnet") || nm.startsWith("pdp")
-                        || nm.startsWith("wwan");
-                for (Enumeration<InetAddress> enumIpAddr = intf.getInetAddresses(); enumIpAddr.hasMoreElements();) {
-                    InetAddress inetAddress = enumIpAddr.nextElement();
-                    if (inetAddress.isLoopbackAddress() || !(inetAddress instanceof Inet4Address)) continue;
-                    if (inetAddress.isLinkLocalAddress()) continue;
-                    String ip = inetAddress.getHostAddress();
-                    if (ip == null || ip.isEmpty()) continue;
-                    boolean privateIp = ip.startsWith("192.168.") || ip.startsWith("10.")
-                            || ip.startsWith("172.16.") || ip.startsWith("172.17.") || ip.startsWith("172.18.")
-                            || ip.startsWith("172.19.") || ip.startsWith("172.2") || ip.startsWith("172.30.")
-                            || ip.startsWith("172.31.");
-                    int score;
-                    if (tunnel) score = 2;
-                    else if (privateIp) score = 0;
-                    else if (cellular) score = 1;
-                    else score = 1;
-                    // 192.168 段是家用/办公 Wi-Fi 最常见形态，同分时优先
-                    if (score < bestScore || (score == bestScore && ip.startsWith("192.168."))) {
-                        bestScore = score;
-                        best = ip;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return best == null ? "127.0.0.1" : best;
-    }
 
     private static boolean isEventStream(Response response) {
         if (response == null || response.getMimeType() == null) return false;
@@ -8843,14 +8787,14 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private Response serveWithNetworkScope(IHTTPSession session) {
-        if (stopping || backupRetired) return errorResponse(503, backupRetired ? "Gateway retired for restore" : "Gateway stopping");
+        if (stopping || backupRetired) return rejectBeforeBody(errorResponse(503, backupRetired ? "Gateway retired for restore" : "Gateway stopping"));
         if (GatewayAccessPolicy.management(session.getUri()) && !isLocalRequest(session) && managementAccessQuarantined()) {
-            return newFixedLengthResponse(Status.FORBIDDEN, "application/json",
-                    "{\"error\":{\"message\":\"LAN management access is quarantined. Use the phone app to recover.\"}}");
+            return rejectBeforeBody(newFixedLengthResponse(Status.FORBIDDEN, "application/json",
+                    "{\"error\":{\"message\":\"LAN management access is quarantined. Use the phone app to recover.\"}}"));
         }
         // Reject before preflight, held-response commitment, body reads, and any side effects.
         if (!GatewayAccessPolicy.originAllowed(session.getHeaders()))
-            return newFixedLengthResponse(Status.FORBIDDEN,"application/json","{\"error\":{\"message\":\"Untrusted request origin or Host\"}}");
+            return rejectBeforeBody(newFixedLengthResponse(Status.FORBIDDEN,"application/json","{\"error\":{\"message\":\"Untrusted request origin or Host\"}}"));
         try {
             Map<String, String> hs = session.getHeaders();
             CURRENT_ORIGIN.set(hs == null ? null : hs.get("origin"));
@@ -8858,7 +8802,7 @@ public class GatewayServer extends NanoHTTPD {
             CURRENT_ORIGIN.set(null);
         }
         if (!GatewayAccessPolicy.known(session.getUri()))
-            return newFixedLengthResponse(Status.NOT_FOUND,"application/json","{\"error\":{\"message\":\"Unknown gateway route\"}}");
+            return rejectBeforeBody(newFixedLengthResponse(Status.NOT_FOUND,"application/json","{\"error\":{\"message\":\"Unknown gateway route\"}}"));
         if (GatewayAccessPolicy.staticRoute(session.getUri()) && session.getMethod()!=Method.GET
                 && session.getMethod()!=Method.HEAD && session.getMethod()!=Method.OPTIONS) {
             Response rejected=errorResponse(405,"Static resources accept GET or HEAD only");
@@ -8867,8 +8811,8 @@ public class GatewayServer extends NanoHTTPD {
             return rejected;
         }
         if ("/api/health".equals(session.getUri())) {
-            if (!isLocalRequest(session)) return newFixedLengthResponse(Status.FORBIDDEN, "text/plain", "Loopback only");
-            if (session.getMethod() != Method.GET) return newFixedLengthResponse(Status.METHOD_NOT_ALLOWED, "text/plain", "GET required");
+            if (!isLocalRequest(session)) return rejectBeforeBody(newFixedLengthResponse(Status.FORBIDDEN, "text/plain", "Loopback only"));
+            if (session.getMethod() != Method.GET) return rejectBeforeBody(newFixedLengthResponse(Status.METHOD_NOT_ALLOWED, "text/plain", "GET required"));
             Response health = newFixedLengthResponse(Status.OK, "application/json; charset=UTF-8",
                     new JSONObject().put("ok", true).put("service", "com.gaeul.allin")
                             .put("instance", healthInstanceId()).toString());
@@ -8877,8 +8821,8 @@ public class GatewayServer extends NanoHTTPD {
         }
         if (!isModelRequest(session)) return serveTrackedRequest(session);
         final ForwardRequestGate gate = requestGate();
-        if (!gate.enter()) return newFixedLengthResponse(Status.SERVICE_UNAVAILABLE, "application/json",
-                "{\"error\":{\"message\":\"Gateway listener is recovering; retry shortly\"}}");
+        if (!gate.enter()) return rejectBeforeBody(newFixedLengthResponse(Status.SERVICE_UNAVAILABLE, "application/json",
+                "{\"error\":{\"message\":\"Gateway listener is recovering; retry shortly\"}}"));
         notifyRequestActivity();
         final RequestContext request;
         try {
@@ -8896,7 +8840,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean registered = false;
         try {
             registered = registerContext(request);
-            if (!registered) return errorResponse(503,"Gateway request capacity exhausted or stopping");
+            if (!registered) return rejectBeforeBody(errorResponse(503,"Gateway request capacity exhausted or stopping"));
         } finally {
             if (!registered) {
                 try { finishContext(request); } finally { gate.leave(); notifyRequestActivity(); }
@@ -8918,14 +8862,14 @@ public class GatewayServer extends NanoHTTPD {
             }
             Response response;
             PatiencePolicy resilience;
-            try { resilience=resiliencePolicy(); } catch(IllegalArgumentException invalid) { return errorResponse(503,"Invalid resilience settings"); }
+            try { resilience=resiliencePolicy(); } catch(IllegalArgumentException invalid) { return rejectBeforeBody(errorResponse(503,"Invalid resilience settings")); }
             RESILIENCE_SCOPE.set(resilience);
             boolean standard=java.util.Arrays.asList("/v1/chat/completions","/v1/messages","/v1/responses","/responses").contains(session.getUri()) && session.getMethod()==Method.POST;
             if(standard && resilience.heartbeat) {
                 // Complete auth and bounded ingress on the request thread before any HTTP commitment.
-                if(!setupDone() && !isLocalRequest(session)) return errorResponse(403,"Complete local setup first");
-                if(publishedDefaultKeyBlocksRequest(session)) return publishedDefaultKeyResponse();
-                if(!authorized(session,session.getUri())) return unauthorizedResponse();
+                if(!setupDone() && !isLocalRequest(session)) return rejectBeforeBody(errorResponse(403,"Complete local setup first"));
+                if(publishedDefaultKeyBlocksRequest(session)) return rejectBeforeBody(publishedDefaultKeyResponse());
+                if(!authorized(session,session.getUri())) return rejectBeforeBody(unauthorizedResponse());
                 String raw=readUtf8Body(session);
                 if(BODY_ERROR.get()!=null) return ingressErrorResponse(BODY_ERROR.get());
                 boolean streaming=false;
@@ -9125,7 +9069,7 @@ public class GatewayServer extends NanoHTTPD {
 
         // 向导完成前只允许本机访问，包括静态页面和预检请求。
         GATEWAY_EVENT_STAGE.set("auth");
-        if (!setupDone() && !isLocalRequest(session)) return errorResponse(403, "请先在手机本机完成首次设置");
+        if (!setupDone() && !isLocalRequest(session)) return rejectBeforeBody(errorResponse(403, "请先在手机本机完成首次设置"));
 
         // 关键：CORS 预检 OPTIONS 请求无条件优先放行，绝不能被鉴权拦截或读 body 阻塞！
         if ("OPTIONS".equalsIgnoreCase(method)) {
@@ -9136,10 +9080,10 @@ public class GatewayServer extends NanoHTTPD {
 
         // 鉴权闸门放在读 body 之前：未授权请求不该先把内存吃掉
         if(GatewayAccessPolicy.management(uri) && GatewayManagementCredential.get().isEmpty())
-            return errorResponse(503,"手机管理身份暂不可用，请检查应用存储后重新打开；不会自动替换已有凭证");
+            return rejectBeforeBody(errorResponse(503,"手机管理身份暂不可用，请检查应用存储后重新打开；不会自动替换已有凭证"));
         if (GatewayAccessPolicy.model(uri) && publishedDefaultKeyBlocksRequest(session))
-            return publishedDefaultKeyResponse();
-        if (!authorized(session, uri)) return unauthorizedResponse();
+            return rejectBeforeBody(publishedDefaultKeyResponse());
+        if (!authorized(session, uri)) return rejectBeforeBody(unauthorizedResponse());
 
         GATEWAY_EVENT_STAGE.set("ingress");
         final String rawBody;
@@ -9227,7 +9171,7 @@ public class GatewayServer extends NanoHTTPD {
                 JSONObject status = new JSONObject();
                 status.put("ok", true);
                 int port = getListeningPort();
-                String ip = getLocalIpAddress();
+                String ip = GatewayLanAddress.find(context);
                 ListenPlan plan = listenPlan();
                 JSONObject address = gatewayAddressInfo(port, ip, plan.host);
                 status.put("port", port);
@@ -9269,7 +9213,7 @@ public class GatewayServer extends NanoHTTPD {
 
             if ("/api/eta/import".equals(uri)) {
                 JSONObject ret = new JSONObject();
-                String base = gatewayAddressInfo(getListeningPort(), getLocalIpAddress(), listenPlan().host).getString("localBaseUrl");
+                String base = gatewayAddressInfo(getListeningPort(), "", listenPlan().host).getString("localBaseUrl");
                 String key = configuredAuthKey();
                 String recommended = "";
                 JSONArray modelsOut = new JSONArray();
@@ -10278,7 +10222,9 @@ public class GatewayServer extends NanoHTTPD {
                 }
 
                 JSONObject ret = buildSetupStatus();
-                ret.put("authKey", configuredAuthKey());
+                String key = configuredAuthKey();
+                ret.put("authKey", key);
+                ret.put("lanAuthKeyUsable", setupDone() && authKeyAllowsRemoteAccess(key));
                 return jsonResponse(ret);
             }
 
@@ -10345,14 +10291,17 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     ret.put("ok", true);
                     ret.put("authKey", newKey);
+                    ret.put("lanAuthKeyUsable", setupDone() && authKeyAllowsRemoteAccess(newKey));
                     return jsonResponse(ret);
                 }
                 ret.put("ok", true);
-                ret.put("authKey", configuredAuthKey());
+                String key = configuredAuthKey();
+                ret.put("authKey", key);
+                ret.put("lanAuthKeyUsable", setupDone() && authKeyAllowsRemoteAccess(key));
                 ret.put("authKeyConflict", inferenceCredentialConflicts());
                 ret.put("managementCredentialQuarantined", managementAccessQuarantined());
                 ret.put("port", getListeningPort());
-                ret.put("ip", getLocalIpAddress());
+                ret.put("ip", GatewayLanAddress.find(context));
                 return jsonResponse(ret);
             }
 

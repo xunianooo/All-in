@@ -752,7 +752,8 @@ public class GatewayService extends Service {
                     PendingIntent.FLAG_UPDATE_CURRENT | flags
             );
 
-            String ip = GatewayServer.getLocalIpAddress();
+            String ip = GatewayLanAddress.find(this);
+            if (ip.isEmpty()) ip = "127.0.0.1";
 
             Notification.Builder builder = null;
             if (Build.VERSION.SDK_INT >= 26) {

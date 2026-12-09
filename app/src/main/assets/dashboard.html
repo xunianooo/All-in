@@ -6842,7 +6842,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         <div id="cred-edit-fold" class="fold-container" hidden>
         <div id="cred-edit-box">
           <div class="cred-edit-tip">
-            至少 4 位字符，支持字母、数字与 <code>. _ ~ ! @ # $ % ^ &amp; * + = : -</code>。<b>修改后旧密钥立即失效</b>。
+            本机至少 4 位，局域网至少 8 位。支持字母、数字与 <code>. _ ~ ! @ # $ % ^ &amp; * + = : -</code>。<b>修改后旧密钥立即失效</b>。
           </div>
           <div class="credential-edit-row">
             <input id="cred-new-key" type="text" placeholder="输入新的 API 密钥">
@@ -15975,6 +15975,23 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
 
     let gatewayIp = '';
     let authKeyKnown = false;
+    let lanKeyStatus = null;
+
+    function rememberLanKeyStatus(usable) {
+      lanKeyStatus = typeof usable === 'boolean' ? { key: currentAuthKey, usable: usable } : null;
+    }
+
+    function lanKeyCopyNotice() {
+      if (!authKeyKnown || !lanKeyStatus || lanKeyStatus.key !== currentAuthKey) {
+        return '局域网口令状态暂未确认，请稍后重试';
+      }
+      return lanKeyStatus.usable ? '' : '当前口令无法用于局域网，请生成并保存新口令';
+    }
+
+    function credentialsUseLan() {
+      const card = document.getElementById('card-credentials');
+      return !!(card && typeof card.getAttribute === 'function' && card.getAttribute('data-net') === 'lan');
+    }
 
     let statusRevision = 0;
     let statusKnown = false;
@@ -15986,10 +16003,11 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     function gatewayBaseUrl() {
       return statusKnown && statusPort ? 'http://127.0.0.1:' + statusPort : '';
     }
-    function validLanIp(ip) {
+    function validLanIp(ip, allowShared) {
       if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(ip || '')) return false;
       const p = ip.split('.').map(Number);
-      return p.every(n => n <= 255) && (p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168));
+      return p.every(n => n <= 255) && (p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31)
+        || (p[0] === 192 && p[1] === 168) || (allowShared && p[0] === 100 && p[1] >= 64 && p[1] <= 127));
     }
     function parseEndpoint(value, local, port) {
       try {
@@ -15997,7 +16015,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         const u = new URL(value);
         if (u.protocol !== 'http:' || u.username || u.password || u.search || u.hash || u.pathname !== '/v1' || Number(u.port) !== port) return '';
         const rawHost = value.slice(7).split(':')[0];
-        if (rawHost !== u.hostname || (local ? u.hostname !== '127.0.0.1' : !validLanIp(rawHost))) return '';
+        if (rawHost !== u.hostname || (local ? u.hostname !== '127.0.0.1' : !validLanIp(rawHost, true))) return '';
         return 'http://' + u.hostname + ':' + port + '/v1';
       } catch (e) { return ''; }
     }
@@ -16183,6 +16201,8 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       if (typeof syncCredEyeButton === 'function') syncCredEyeButton();
       const state = document.getElementById('cred-key-state');
       if (state) {
+        const lanIssue = credentialsUseLan() && gatewayLanUrl() ? lanKeyCopyNotice() : '';
+        if (lanIssue) { state.textContent = '● ' + lanIssue; return; }
         // 只监听本机时局域网设备连都连不上，不能再写「局域网内任何人可用」。
         state.innerHTML = !authKeyKnown ? '● 口令状态暂不可用' : currentAuthKey
           ? '<span style="color:#34d399;">● 已启用鉴权</span>'
@@ -16203,6 +16223,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         if (revision !== authKeyRevision || !d || d.ok !== true || typeof d.authKey !== 'string') return;
         currentAuthKey = d.authKey;
         authKeyKnown = true;
+        rememberLanKeyStatus(d.lanAuthKeyUsable);
         AUTH_KEY = currentAuthKey;
       } catch (e) {
         // 读取失败时保留上一次确认的口令状态。
@@ -16261,6 +16282,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         }
       }
       if (isLan) syncCredLanRows(document.getElementById('cred-lan-url'));
+      renderCredentials();
     }
 
     /** 同步密钥显隐按钮图标与无障碍状态 */
@@ -16304,6 +16326,8 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         text = gatewayLanUrl();
         if (!text) { showToast(lanAddressUnavailableText()); return; }
       } else {
+        const issue = credentialsUseLan() ? lanKeyCopyNotice() : '';
+        if (issue) { showToast(issue); return; }
         text = currentAuthKey || '';
         if (!text) { showToast(authKeyKnown ? '还没有设置密钥' : '口令状态暂不可用'); return; }
       }
@@ -16311,14 +16335,15 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     }
 
     function copyCredentialBundle(button) {
-      const card = document.getElementById('card-credentials');
-      const isLan = card && typeof card.getAttribute === 'function' && card.getAttribute('data-net') === 'lan';
+      const isLan = credentialsUseLan();
       const url = isLan ? gatewayLanUrl() : (gatewayBaseUrl() ? gatewayBaseUrl() + '/v1' : '');
       if (!url) {
         showToast(isLan ? lanAddressUnavailableText() : '服务地址暂不可用');
         return;
       }
       if (!authKeyKnown) { showToast('口令状态暂不可用，请稍后重试'); return; }
+      const issue = isLan ? lanKeyCopyNotice() : '';
+      if (issue) { showToast(issue); return; }
       const key = currentAuthKey || '';
       const payload = key ? ('Base URL: ' + url + '\nAPI Key: ' + key) : ('Base URL: ' + url);
       copyText(payload, key ? '✅ 已复制地址与 API 密钥' : '✅ 已复制服务地址（当前未设密钥）', button);
@@ -16419,13 +16444,14 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         authKeyRevision++;
         currentAuthKey = d.authKey;
         authKeyKnown = true;
+        rememberLanKeyStatus(d.lanAuthKeyUsable);
         // 立刻切到新密钥，否则后面的请求会被自己刚设的口令挡住
         AUTH_KEY = currentAuthKey;
         try { sessionStorage.setItem('magpieAuthKey', currentAuthKey); } catch (e) {}
         cancelEditAuthKey();
         authKeyVisible = true;
         renderCredentials();
-        showToast('✅ 密钥已更新，客户端需要重填');
+        showToast(d.lanAuthKeyUsable === false ? '密钥已更新，当前设置仅支持本机接入' : '✅ 密钥已更新，客户端需要重填');
       } catch (e) {
         showToast('保存失败：' + e.message);
       }
@@ -20820,6 +20846,7 @@ async function removeCustomProvider(id) {
               authKeyRevision++;
               AUTH_KEY = currentAuthKey = existingKey;
               authKeyKnown = true;
+              rememberLanKeyStatus(keyData.lanAuthKeyUsable);
               try { sessionStorage.setItem('magpieAuthKey', AUTH_KEY); } catch (e) {}
               try { renderCredentials(); } catch (e) {}
             } else if (revision !== authKeyRevision) existingKey = currentAuthKey;
@@ -21011,27 +21038,31 @@ async function removeCustomProvider(id) {
             const res = late.value;
             let data = null;
             try { data = await res.json(); } catch (e) { data = null; }
-            if (res && res.ok === true && data && data.ok === true && data.authKey === token.key) verdict = 'applied';
+            if (res && res.ok === true && data && data.ok === true && data.authKey === token.key) {
+              verdict = 'applied';
+              token.lanAuthKeyUsable = data.lanAuthKeyUsable;
+            }
           }
         } catch (e) { verdict = 'unknown'; }
         token.lateVerdict = verdict;
       }
       if (weakKeyUnknown !== token) return;
       if (token.lateVerdict === 'pending') return;
-      if (token.lateVerdict === 'applied') { weakKeyAdopt(token.key); weakKeyApplied(token.key); return; }
+      if (token.lateVerdict === 'applied') { weakKeyAdopt(token.key, token.lanAuthKeyUsable); weakKeyApplied(token.key); return; }
       weakKeyUnknownLock(true);
       weakKeyStatus('上一次的保存请求现在才结束，结果仍未确认。它已经不会再改动网关，'
         + '现在可以点「🔄 重新读取当前口令」核对；在读到之前仍然不要重复提交。');
     }
 
     // 只有拿到确定证据时才切换本机口令：确定成功的回包（含迟到的回包），或只读核实到的当前值。
-    function weakKeyAdopt(key) {
+    function weakKeyAdopt(key, lanUsable) {
       weakKeyUnknown = null;
       weakKeyUnknownLock(false);
       authKeyRevision++;
       currentAuthKey = key;
       AUTH_KEY = key;
       authKeyKnown = true;
+      rememberLanKeyStatus(lanUsable);
       try { sessionStorage.setItem('magpieAuthKey', AUTH_KEY); } catch (e) {}
       try { renderCredentials(); } catch (e) {}
     }
@@ -21046,7 +21077,7 @@ async function removeCustomProvider(id) {
       weakKeyBusy = true;
       weakKeyButtons(true);
       weakKeyStatus('正在读取网关当前口令…');
-      let current = null, failed = '';
+      let current = null, failed = '', lanUsable;
       const out = await weakKeyRace(() => fetch(API_BASE + '/api/server-key', { cache: 'no-store' }), WEAK_KEY_TIMEOUT_MS);
       if (out.timeout) failed = '读取超时（没有回音）';
       else if (out.error) failed = (out.error && out.error.message) || '连接失败';
@@ -21054,7 +21085,10 @@ async function removeCustomProvider(id) {
         const res = out.value;
         let data = null, parsed = true;
         try { data = await res.json(); } catch (e) { parsed = false; }
-        if (res.ok && data && data.ok && typeof data.authKey === 'string') current = data.authKey;
+        if (res.ok && data && data.ok && typeof data.authKey === 'string') {
+          current = data.authKey;
+          lanUsable = data.lanAuthKeyUsable;
+        }
         else if (!parsed) failed = '回包无法解析（HTTP ' + res.status + '）';
         else if (res.status === 401 || res.status === 403) failed = '管理授权未通过（HTTP ' + res.status + '），这条通道读不到口令';
         else failed = (data && data.error && (data.error.message || (typeof data.error === 'string' ? data.error : ''))) || ('HTTP ' + res.status);
@@ -21081,7 +21115,7 @@ async function removeCustomProvider(id) {
           + '所以这次读到的值暂不作结论。请再点一次「🔄 重新读取当前口令」；在此之前不要重复提交。');
         return;
       }
-      weakKeyAdopt(current);
+      weakKeyAdopt(current, lanUsable);
       if (pending && current === pending.key) { weakKeyApplied(current); return; }
       // 读到的是另一个值：只说明“此刻生效的是它”。这既不能证明上次没写入，
       // 也不能证明写入了（可能写入后又被改过，也可能提交还在路上）。
@@ -21143,7 +21177,10 @@ async function removeCustomProvider(id) {
         let data = null, parsed = true;
         try { data = await res.json(); } catch (e) { parsed = false; }
         refusal = weakKeyRefusal(res, data);
-        if (res.ok && data && data.ok === true && data.authKey === next) verdict = 'applied';
+        if (res.ok && data && data.ok === true && data.authKey === next) {
+          verdict = 'applied';
+          token.lanAuthKeyUsable = data.lanAuthKeyUsable;
+        }
         else if (refusal) verdict = 'refused';
         else if (!parsed) reason = '网关回包无法解析（HTTP ' + res.status + '）';
         else if (res.ok && data && data.ok === true) reason = '服务端回显的口令与提交的不一致';
@@ -21158,7 +21195,7 @@ async function removeCustomProvider(id) {
         return;
       }
       if (verdict !== 'applied') { weakKeyUncertain(next, reason, token); return; }
-      weakKeyAdopt(next);
+      weakKeyAdopt(next, token.lanAuthKeyUsable);
       weakKeyApplied(next);
     }
 
@@ -21391,6 +21428,7 @@ async function removeCustomProvider(id) {
             authKeyRevision++;
             AUTH_KEY = currentAuthKey = d.authKey;
             authKeyKnown = true;
+            rememberLanKeyStatus(d.lanAuthKeyUsable);
             try { sessionStorage.setItem('magpieAuthKey', AUTH_KEY); } catch (e) {}
             try { renderCredentials(); } catch (e) {}
           } catch (e) {
@@ -21681,6 +21719,7 @@ async function removeCustomProvider(id) {
           AUTH_KEY = d.authKey;
           currentAuthKey = d.authKey;
           authKeyKnown = true;
+          rememberLanKeyStatus(d.lanAuthKeyUsable);
           try { sessionStorage.setItem('magpieAuthKey', AUTH_KEY); } catch (e) {}
         }
         setupState.data = d;
