@@ -35,9 +35,9 @@ const response=x=>({ok:true,json:async()=>x});
  for(const port of [0,-1]) {context.fetch=async()=>response({port,ip:'192.168.1.10'});await context.loadStats();assert.equal(elements['cred-base-url'].value,'');copied='';context.copyCredential('base');assert.equal(copied,'');}
  context.fetch=async()=>response({port:4567,ip:'192.168.1.10',localBaseUrl:'javascript:alert(1)'});await context.loadStats();assert.equal(elements['cred-base-url'].value,'');
  context.fetch=async()=>response({port:4567,ip:'192.168.1.10'});await context.loadStats();context.fetch=async()=>{throw Error('offline')};await context.loadStats();assert.equal(elements['cred-lan-url'].value,'');assert.equal(elements['cred-base-url'].value,'');
- // Explicit LAN URLs and legacy fallback obey the same private IPv4 boundaries.
- for(const ip of ['8.8.8.8','100.64.0.1','172.15.0.1','172.32.0.1']) {context.fetch=async()=>response({port:4567,ip,localBaseUrl:'http://127.0.0.1:4567/v1',lanBaseUrl:'http://'+ip+':4567/v1'});await context.loadStats();assert.equal(elements['cred-lan-url'].value,'');}
- for(const ip of ['10.0.0.1','172.16.0.1','172.31.255.255','192.168.0.1']) {context.fetch=async()=>response({port:4567,ip,localBaseUrl:'http://127.0.0.1:4567/v1',lanBaseUrl:'http://'+ip+':4567/v1'});await context.loadStats();assert.equal(elements['cred-lan-url'].value,'http://'+ip+':4567/v1');}
+ // Backend-confirmed LAN URLs can include shared Wi-Fi IPv4. Legacy fallback above still disallows it.
+ for(const ip of ['8.8.8.8','100.63.255.255','100.128.0.1','172.15.0.1','172.32.0.1']) {context.fetch=async()=>response({port:4567,ip,localBaseUrl:'http://127.0.0.1:4567/v1',lanBaseUrl:'http://'+ip+':4567/v1'});await context.loadStats();assert.equal(elements['cred-lan-url'].value,'');}
+ for(const ip of ['10.0.0.1','100.64.0.1','100.127.255.254','172.16.0.1','172.31.255.255','192.168.0.1']) {context.fetch=async()=>response({port:4567,ip,localBaseUrl:'http://127.0.0.1:4567/v1',lanBaseUrl:'http://'+ip+':4567/v1'});await context.loadStats();assert.equal(elements['cred-lan-url'].value,'http://'+ip+':4567/v1');}
  // ETA responses never set the key; a delayed key read cannot undo a successful save.
  context.fetch=async()=>response({port:4567,ip:'10.0.0.1'});await context.loadStats();
  let etaResolve,keyResolve;context.fetch=url=>new Promise(r=>{if(url.endsWith('/import'))etaResolve=r;else keyResolve=r});

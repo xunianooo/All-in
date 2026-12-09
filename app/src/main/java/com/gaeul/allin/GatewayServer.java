@@ -894,7 +894,10 @@ public class GatewayServer extends NanoHTTPD {
                         .put("cleared", clearRes.existed).put("persisted", true));
             }
             if ("antigravity/disabled-status".equals(action)) {
-                return jsonResponse(new JSONObject().put("ok", true).put("entries", accountRestStore().snapshot(System.currentTimeMillis())));
+                AccountRestStore store = accountRestStore();
+                store.retryPersistenceIfDue(System.nanoTime());
+                return jsonResponse(new JSONObject().put("ok", true).put("entries", store.snapshot(System.currentTimeMillis()))
+                        .put("accountRestPersistenceUnconfirmed", store.persistenceUnconfirmed()));
             }
             boolean raccoon=action.startsWith("raccoon/"), loomy=action.startsWith("loomy/");
             if(!raccoon && !loomy) return errorResponse(404,"Not Found");
@@ -9198,6 +9201,9 @@ public class GatewayServer extends NanoHTTPD {
                 boolean persistenceUnconfirmed = configPersistenceUnconfirmed;
                 status.put("persistenceUnconfirmed", persistenceUnconfirmed);
                 if (persistenceUnconfirmed) status.put("persistenceWarning", CONFIG_PERSISTENCE_WARNING);
+                AccountRestStore rest = accountRestStore();
+                rest.retryPersistenceIfDue(System.nanoTime());
+                status.put("accountRestPersistenceUnconfirmed", rest.persistenceUnconfirmed());
                 // The policy new requests actually run under, which is "blocked" when a committed
                 // policy could not be published; the configured mode lives in /api/network.
                 status.put("networkEffectiveMode", NetworkPolicy.current().mode);
@@ -9884,6 +9890,7 @@ public class GatewayServer extends NanoHTTPD {
                     ret.put("revision", configRevision());
                     ret.put("persistenceUnconfirmed", configPersistenceUnconfirmed);
                     if (configPersistenceUnconfirmed) ret.put("persistenceWarning", CONFIG_PERSISTENCE_WARNING);
+                    ret.put("accountRestPersistenceUnconfirmed", accountRestStore().persistenceUnconfirmed());
                     return jsonResponse(ret);
                     }
                 } else {
@@ -11898,6 +11905,9 @@ public class GatewayServer extends NanoHTTPD {
                     JSONObject result=new JSONObject().put("ok",true).put("providerId",targetProv).put("removed",removed>0)
                             .put("removedCount",removed).put("remainingAccounts",accounts==null?0:accounts.length());
                     if(after!=null) result.put("stateToken",providerStateToken(after));
+                    if ("antigravity".equals(targetProv)) {
+                        result.put("accountRestPersistenceUnconfirmed", accountRestStore().persistenceUnconfirmed());
+                    }
                     return jsonResponse(result);
                 }
             }
@@ -12137,14 +12147,19 @@ public class GatewayServer extends NanoHTTPD {
                                 : AntigravityProtocol.safeError(structured, aacc);
                         if (AntigravityProtocol.isTermsOfServiceDisabled(errStatus, safeBody)) {
                             String accId = aacc.optString("id", "").trim();
+                            AccountRestStore rest = accountRestStore();
+                            long now = System.currentTimeMillis();
                             if (!accId.isEmpty()) {
-                                accountRestStore().markDisabled("antigravity", accId, "Google",
-                                        "Google 403 Terms of Service disabled", System.currentTimeMillis(), agSyncEpoch);
+                                rest.markDisabled("antigravity", accId, "Google", "Google 403 Terms of Service disabled", now, agSyncEpoch);
                             }
+                            boolean stopped = rest.isDisabled("antigravity", accId, now);
+                            boolean unconfirmed = rest.persistenceUnconfirmed();
+                            String statusText = stopped ? "，已在本地停用" + (unconfirmed ? "，停用记录尚未确认落盘" : " 30 天") : "";
                             return errorResponseWithDetail(403, new JSONObject()
-                                    .put("message", "Antigravity 账号因 Google 403 ToS 停用，已本地停用 30 天")
+                                    .put("message", "Antigravity 账号因 Google 403 ToS 停用" + statusText)
                                     .put("type", "account_disabled")
-                                    .put("code", "antigravity_account_disabled"));
+                                    .put("code", "antigravity_account_disabled")
+                                    .put("accountRestPersistenceUnconfirmed", unconfirmed));
                         }
                         return errorResponse(502, "Antigravity 拉模型失败：" + AntigravityProtocol.safeError(fe.getMessage(), aacc));
                     }
@@ -24014,7 +24029,8 @@ public class GatewayServer extends NanoHTTPD {
             call.conn.setInstanceFollowRedirects(false); call.conn.setRequestMethod("POST"); call.conn.setDoOutput(true);
             call.conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
             call.conn.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
-            for(Map.Entry<String,String> h:TraeAuth.headers(account).entrySet()) call.conn.setRequestProperty(h.getKey(),h.getValue());
+            boolean ideClient=Boolean.TRUE.equals(meta.opt(TraeModels.IDE_CLIENT)) && TraeAuth.supportsIdeCatalog(account);
+            for(Map.Entry<String,String> h:TraeAuth.headers(account,ideClient).entrySet()) call.conn.setRequestProperty(h.getKey(),h.getValue());
             call.conn.setRequestProperty("Accept","text/event-stream");call.conn.setRequestProperty("Accept-Encoding","gzip");call.conn.setRequestProperty("Connection","close");
             byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); call.conn.setFixedLengthStreamingMode(bytes.length);
             if(req!=null){req.check();req.attach(call.conn);}

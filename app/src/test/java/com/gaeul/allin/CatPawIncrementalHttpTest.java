@@ -190,6 +190,15 @@ public final class CatPawIncrementalHttpTest {
         for(String path:new String[]{"/v1/chat/completions","/v1/messages","/v1/responses"})
             for(String kind:new String[]{"message","metadata","outer"})
                 for(boolean tools:new boolean[]{false,true}) finishedWithoutDisconnect(path,tools,kind);
+        for (String ending : new String[]{"\r", "\r\n"}) {
+            String wire = (frame("HELLO", null, false) + frame("HELLO WORLD", null, true) + "data: [DONE]\n\n").replace("\n", ending);
+            try (RequestContext context = new RequestContext("line-endings", NetworkPolicy.capture(), 5000);
+                 CatPawStream stream = direct(wire, context, new AtomicInteger())) {
+                String response = read(stream);
+                check(response.contains("HELLO") && response.contains(" WORLD") && response.contains("[DONE]")
+                        && !response.contains("\"error\""), "CR and CRLF preserve content and terminal response");
+            }
+        }
         terminalSafety();delayedGateway(false,false);delayedGateway(true,false);delayedGateway(false,true);delayedGateway(true,true);edges();privacy();
         System.out.println("CatPawIncrementalHttpTest PASS: "+checks+" checks (incremental content and explicit terminal without upstream disconnect)");
     }

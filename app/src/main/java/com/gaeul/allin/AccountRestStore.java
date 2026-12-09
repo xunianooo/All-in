@@ -66,6 +66,16 @@ final class AccountRestStore {
 
     private File file;
     private boolean loaded;
+    private boolean persistenceUnconfirmed;
+    private long lastWriteNanos;
+
+    synchronized boolean persistenceUnconfirmed() {
+        return persistenceUnconfirmed;
+    }
+
+    synchronized void retryPersistenceIfDue(long nowNanos) {
+        if (persistenceUnconfirmed && nowNanos - lastWriteNanos >= 30_000_000_000L) saveLocked();
+    }
     private long clearSeq = 0L;
     private final LinkedHashMap<String, Record> records = new LinkedHashMap<String, Record>();
     private final LinkedHashMap<String, Long> clearedEpoch = new LinkedHashMap<String, Long>(64, 0.75f, false) {
@@ -88,6 +98,7 @@ final class AccountRestStore {
         }
         this.file = targetFile;
         this.records.clear();
+        this.persistenceUnconfirmed = false;
         this.loaded = true;
         loadLocked(System.currentTimeMillis());
     }
@@ -140,8 +151,8 @@ final class AccountRestStore {
                 until, nowMs, cleanReason);
         records.put(k, rec);
         pruneLocked(nowMs);
-        saveLocked();
-        return true;
+        // A confirmed provider suspension takes effect in memory even if storage is unavailable.
+        return saveLocked();
     }
 
     synchronized ClearResult clearWithStatus(String provider, String accountId) {
@@ -150,8 +161,10 @@ final class AccountRestStore {
         Long prevEpoch = clearedEpoch.put(k, ++clearSeq);
         Record removed = records.remove(k);
         if (removed != null) {
+            boolean previousUnconfirmed = persistenceUnconfirmed;
             if (!saveLocked()) {
                 records.put(k, removed);
+                persistenceUnconfirmed = previousUnconfirmed;
                 if (prevEpoch == null) clearedEpoch.remove(k);
                 else clearedEpoch.put(k, prevEpoch);
                 return new ClearResult(true, false);
@@ -166,11 +179,7 @@ final class AccountRestStore {
         if (k.isEmpty()) return false;
         clearedEpoch.put(k, ++clearSeq);
         Record removed = records.remove(k);
-        if (removed != null) {
-            saveLocked();
-            return true;
-        }
-        return false;
+        return removed != null && saveLocked();
     }
 
     synchronized int clearProvider(String provider) {
@@ -186,8 +195,7 @@ final class AccountRestStore {
                 removed++;
             }
         }
-        if (removed > 0) saveLocked();
-        return removed;
+        return removed > 0 && !saveLocked() ? 0 : removed;
     }
 
     static void reconcileAntigravity(AccountRestStore store, JSONObject beforeConfig, JSONObject afterConfig) {
@@ -377,6 +385,12 @@ final class AccountRestStore {
     }
 
     private boolean saveLocked() {
+        lastWriteNanos = System.nanoTime();
+        persistenceUnconfirmed = !writeLocked();
+        return !persistenceUnconfirmed;
+    }
+
+    private boolean writeLocked() {
         if (file == null) return true;
         File abs = file.getAbsoluteFile();
         File parent = abs.getParentFile();
@@ -392,7 +406,7 @@ final class AccountRestStore {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(bytes);
                 out.flush();
-                try { out.getFD().sync(); } catch (IOException ignored) { }
+                out.getFD().sync();
             }
             AtomicConfigFile.replace(tmp, abs);
             return true;

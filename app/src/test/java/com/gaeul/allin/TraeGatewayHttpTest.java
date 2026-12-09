@@ -40,6 +40,15 @@ public final class TraeGatewayHttpTest {
                 for(String line:header.split("\r\n")) if(line.toLowerCase(Locale.ROOT).startsWith("content-length:"))len=Integer.parseInt(line.substring(15).trim());
                 byte[] data=new byte[len]; int pos=0,n; while(pos<len && (n=in.read(data,pos,len-pos))!=-1)pos+=n; if(pos!=len)throw new EOFException();
                 body=new String(data,StandardCharsets.UTF_8); int index=count.incrementAndGet(); seen.add(body); seenHeaders.add(header); String m=mode;
+                if(path.equals("/api/ide/v1/batch_get_detail_param")) {
+                    boolean ide=header.toLowerCase(Locale.ROOT).contains("x-app-version: 3.4.30");
+                    int status=ide&&m.equals("catalog-ide-failed")?401:200;
+                    byte[] dataOut=status==401?bytes("{\"code\":1001}"):largeCatalog(ide);
+                    OutputStream out=c.getOutputStream();
+                    out.write(bytes("HTTP/1.1 "+status+" Fixture\r\nContent-Type: application/json\r\n"+(status==200?"Content-Encoding: gzip\r\n":"")+"Content-Length: "+dataOut.length+"\r\nConnection: close\r\n\r\n"));
+                    out.write(dataOut);
+                    return;
+                }
                 boolean failing=failing(), wrong=m.equals("wrong4001")||m.equals("wrong4008")||m.equals("mixed1005_4001"), sseWrong=m.equals("sse4001")||m.equals("sse1005")||m.equals("sseusage4001");
                 // A failure the plugin reads by the code Trae named rather than by the status that carried
                 // it: jw = the answer asks another candidate, jn = it is final. The status is in the name.
@@ -119,6 +128,28 @@ public final class TraeGatewayHttpTest {
         return new JSONObject().put("server",new JSONObject().put("authKey",AUTH)).put("setup",new JSONObject().put("done",true)).put("privacy",new JSONObject().put("enabled",false)).put("routing",new JSONObject().put("groupsEnabled",true)).put("failover",new JSONObject().put("enabled",true).put("maxTargets",2).put("maxAttempts",4)).put("providers",new JSONArray().put(trae).put(backup)).put("groups",new JSONArray().put(new JSONObject().put("id","fixture").put("strategy","order").put("targets",new JSONArray().put("trae-cn/fixture").put("backup/fixture"))));
     }
     static JSONObject chat(String model,boolean stream) {return new JSONObject().put("model",model).put("stream",stream).put("messages",new JSONArray().put(new JSONObject().put("role","user").put("content","hello")));}
+
+    static JSONObject catalog(boolean ide) {
+        JSONObject shared=new JSONObject().put("config_name","fixture").put("model_detail_list",new JSONArray()
+                .put(new JSONObject().put("model_name",ide?"wrong__dev":"fixture__dev")));
+        JSONObject hiddenShared=new JSONObject().put("config_name","hidden-shared").put("is_invisible_to_user",!ide);
+        JSONArray rows=new JSONArray().put(shared).put(hiddenShared);
+        if(ide) {
+            rows.put(new JSONObject().put("config_name","hidden-ide").put("is_invisible_to_user",true));
+            rows.put(new JSONObject().put("config_name","ide-only").put("model_detail_list",new JSONArray()
+                    .put(new JSONObject().put("model_name","ide-only__dev")).put(new JSONObject().put("model_name","ide-only__max")))
+                    .put("context_window_tokens",new JSONObject().put("dev",100).put("max",200)));
+        }
+        return new JSONObject().put("function_configs",new JSONArray().put(new JSONObject()
+                .put("function",ide?"solo_agent":"chat_v3").put("config_info_list",rows)));
+    }
+
+    static byte[] largeCatalog(boolean ide) throws IOException {
+        byte[] catalog=bytes(catalog(ide).put("prompt_fixture","p".repeat(2*1024*1024+1024)).toString());
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        try(java.util.zip.GZIPOutputStream gzip=new java.util.zip.GZIPOutputStream(out)) { gzip.write(catalog); }
+        return out.toByteArray();
+    }
     static final class Result {int status;String body;}
     static Result http(Gateway g,String path,String method,JSONObject body,boolean auth) throws Exception {
         HttpURLConnection c=(HttpURLConnection)new URL("http://127.0.0.1:"+g.getListeningPort()+path).openConnection(); c.setConnectTimeout(5000);c.setReadTimeout(10000);c.setRequestMethod(method);c.setRequestProperty("Accept-Encoding","identity");if(auth)c.setRequestProperty("Authorization","Bearer "+(path.startsWith("/api/")?GatewayManagementCredential.get():AUTH));
@@ -546,9 +577,56 @@ public final class TraeGatewayHttpTest {
             check(r.status==400&&u.count.get()==before,"a blank catalog function stays a local rejection: "+r.status+" "+r.body);
         }
     }
+    static void ideCatalog(Path dir,Upstream u,Upstream fallback) throws Exception {
+        String origin="http://127.0.0.1:"+u.server.getLocalPort();
+        TraeAuth.setFixtureBase(origin);
+        try(Gateway g=new Gateway(config(fallback),Files.createDirectory(dir.resolve("ide")),u)) {
+            String path="/api/auth/trae-cn/sync-models";
+            int start=u.count.get();
+            JSONObject result=new JSONObject(post(g,path,new JSONObject()).body);
+            check(result.optBoolean("ok")&&result.getJSONArray("models").toString().equals("[\"fixture\",\"ide-only\",\"ide-only-max\"]"),"shared, visible and hidden results: "+result);
+            check(u.count.get()==start+2&&u.seen.get(start).equals(u.seen.get(start+1)),"paired batch bodies");
+            checkTraeVersion(u.seenHeaders.get(start),"0.1.69","20260917");
+            checkTraeVersion(u.seenHeaders.get(start+1),"3.4.30","20261201");
+            for(String name:new String[]{"fixture","ide-only","ide-only-max"}) {
+                boolean ide=!name.equals("fixture");
+                for(boolean stream:new boolean[]{false,true}) {
+                    Result reply=post(g,"/v1/chat/completions",chat("trae-cn/"+name,stream));
+                    check(reply.status==200&&reply.body.contains("hello")&&(!stream||reply.body.contains("[DONE]")),"chat complete: "+reply.body);
+                    JSONObject request=new JSONObject(u.body);
+                    String wireModel=name.endsWith("-max")?"ide-only__max":name+"__dev";
+                    check(request.optString("model_name").equals(wireModel),"correct account model route: "+request);
+                    check(request.optString("function").equals(ide?"solo_agent":"chat_v3"),"correct function");
+                    checkTraeVersion(u.seenHeaders.get(u.seenHeaders.size()-1),ide?"3.4.30":"0.1.69",ide?"20261201":"20260917");
+                }
+            }
+            u.mode="catalog-ide-failed";
+            start=u.count.get();
+            result=new JSONObject(post(g,path,new JSONObject()).body);
+            check(result.optBoolean("ok")&&result.getJSONArray("models").toString().equals("[\"fixture\"]"),"optional 401 leaves the SOLO catalog: "+result);
+            check(u.count.get()==start+2,"optional 401 does not refresh or retry");
+            start=u.count.get();
+            String claims=Base64.getUrlEncoder().withoutPadding().encodeToString(bytes("{\"data\":{\"scope\":\"saas\"}}"));
+            JSONObject saas=new JSONObject().put("token","e30."+claims+".sig");
+            result=TraeModels.sync(saas,NetworkPolicy.capture(),null);
+            check(result.getJSONArray("models").toString().equals("[\"fixture\"]")&&u.count.get()==start+1,"SaaS does not use the new IDE path");
+        } finally {
+            u.mode="ok";
+            TraeAuth.setFixtureBase(null);
+        }
+    }
+
+    static void checkTraeVersion(String headers,String version,String code) {
+        String lower=headers.toLowerCase(Locale.ROOT);
+        for(String prefix:new String[]{"x-app-","x-ide-"}) {
+            check(lower.contains(prefix+"version: "+version+"\r\n"),"client version "+prefix);
+            check(lower.contains(prefix+"version-code: "+code+"\r\n"),"client version code "+prefix);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Path dir=Files.createTempDirectory("trae-gateway-http");UsageLedger.init(dir.toFile());GatewayManagementCredential.init(dir.toFile());
-        try(Upstream u=new Upstream();Upstream fallback=new Upstream()){if(args.length>0 && args[0].equals("--sessions")) sessions(dir,u,fallback); else if(args.length>0 && args[0].equals("--functions")) functions(dir,u,fallback); else if(args.length>0 && args[0].equals("--verdicts")) verdicts(dir,u,fallback); else if(args.length>0 && args[0].equals("--cancel")) cancel(dir,u,fallback); else {JSONObject cfg=config(fallback);try(Gateway g=new Gateway(cfg,dir,u)){successes(g,u);replayMessagesTools(g,u);structuredOutput(g,u);failures(g,u,fallback);api(g,u,cfg);}u.mode="ok";sessions(dir,u,fallback);functions(dir,u,fallback);verdicts(dir,u,fallback);cancel(dir,u,fallback);}}
+        try(Upstream u=new Upstream();Upstream fallback=new Upstream()){if(args.length>0 && args[0].equals("--sessions")) sessions(dir,u,fallback); else if(args.length>0 && args[0].equals("--functions")) functions(dir,u,fallback); else if(args.length>0 && args[0].equals("--verdicts")) verdicts(dir,u,fallback); else if(args.length>0 && args[0].equals("--cancel")) cancel(dir,u,fallback); else {JSONObject cfg=config(fallback);try(Gateway g=new Gateway(cfg,dir,u)){successes(g,u);replayMessagesTools(g,u);structuredOutput(g,u);failures(g,u,fallback);api(g,u,cfg);}u.mode="ok";sessions(dir,u,fallback);functions(dir,u,fallback);verdicts(dir,u,fallback);cancel(dir,u,fallback);ideCatalog(dir,u,fallback);}}
         System.out.println("TraeGatewayHttpTest OK");
     }
 }

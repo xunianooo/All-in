@@ -80,6 +80,10 @@ public final class RootKeepAliveOfflineTest {
                 && script.contains(RootKeepAlive.ROOT_PID_FILE) && script.contains("revive_failed")
                 && script.contains("chmod 0600") && script.contains("mv -f \"$TMP\" \"$STATE_FILE\""),
                 "watchdog writes atomic owner-readable state file with symlink protection, root pid dir & revive_failed guard");
+        check(script.contains("/proc/uptime") && script.contains("NEXT_REVIVE_AT=$((UP_S + REVIVE_DELAY))")
+                && script.contains("REVIVE_DELAY=$((REVIVE_DELAY * 2))")
+                && script.contains("[ \"$REVIVE_DELAY\" -le 120 ] || REVIVE_DELAY=120")
+                && script.contains("$((UP_S - STABLE_AT)) -ge 30"), "restart backoff is monotonic, bounded and resets after stable process");
         check(!script.contains("/sys/power/wake_lock"), "watchdog holds zero kernel wakelocks");
 
         // 5. 档位 C：开机自启模块契约
