@@ -142,7 +142,8 @@ final class GatewayAccessCatalog {
                 if ("qoder_cn".equals(id) && a.optJSONArray("models")==null && all==null && accounts.length()==1) all=p.optJSONObject("modelMeta");
                 JSONObject meta=all==null?null:all.optJSONObject(model);
                 if (meta==null) continue;
-                if ("qoder_cn".equals(id) && (!model.equals(meta.optString("key", "")) || (a.optLong("expiresAt",0)>0 && a.optLong("expiresAt",0)<=now))) continue;
+                boolean qoderRenewable = present(a, "refresh") || (a.optBoolean("deviceChat", false) && present(a, "deviceRefresh"));
+                if ("qoder_cn".equals(id) && (!model.equals(meta.optString("key", "")) || (a.optLong("expiresAt",0)>0 && a.optLong("expiresAt",0)<=now && !qoderRenewable))) continue;
                 if ("trae-cn".equals(id) && meta.has("base")) continue;
                 return true;
             }

@@ -15,7 +15,7 @@ public final class QoderCatalogGatewayHttpTest {
     static JSONObject account(String id,boolean expired){return new JSONObject().put("id",id).put("token","old-"+id).put("refresh","refresh-"+id).put("deviceToken","old-"+id).put("deviceRefresh","refresh-"+id).put("deviceChat",true).put("uid",id).put("machineId",id).put("expiresAt",expired?1:System.currentTimeMillis()+600000);}
     static final class Fixture implements AutoCloseable {
         final AtomicInteger reads=new AtomicInteger(),refreshes=new AtomicInteger();
-        volatile boolean failRefresh,failCatalog,free,perAccount;
+        volatile boolean failRefresh,failCatalog,free,perAccount,rejectOldCatalogAuth;
         volatile String failUser, emptyUser; volatile boolean requirePersisted;
         final File file; final GatewayServer gateway; final com.sun.net.httpserver.HttpServer upstream; final NanoHTTPD proxy;
         Fixture(JSONArray accounts, boolean broken) throws Exception {
@@ -32,6 +32,7 @@ public final class QoderCatalogGatewayHttpTest {
                 if(refresh) refreshes.incrementAndGet(); else reads.incrementAndGet();
                 int status=(refresh?failRefresh:failCatalog)?500:200;
                 String wire; String who=exchange.getRequestHeaders().getFirst("Cosy-User");
+                if (!refresh && rejectOldCatalogAuth && refreshes.get() == 0) status = 401;
                 if (!refresh && who != null && who.equals(failUser)) status=500;
                 if (!refresh && requirePersisted) {
                     try {
@@ -89,6 +90,7 @@ public final class QoderCatalogGatewayHttpTest {
             check(a.getString("token").equals("fresh") && a.getJSONArray("models").getString(0).equals("old-model"),"credentials updated, catalog retained");
             check(new JSONObject(new String(Files.readAllBytes(f.file.toPath()),"UTF-8")).getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getString("token").equals("fresh"),"reauthorization persisted");
         }
+        try(Fixture f=new Fixture(new JSONArray().put(account("a",false)),false)){f.rejectOldCatalogAuth=true;check(f.sync()==200,"401 catalog auto-refresh");check(f.refreshes.get()==1 && f.reads.get()==2,"401 catalog refreshes once and re-reads");check(f.provider().getJSONArray("accounts").getJSONObject(0).getString("token").equals("new-token"),"401 catalog refresh persisted");}
         System.out.println("QoderCatalogGatewayHttpTest PASS");
     }
 }

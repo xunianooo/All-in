@@ -79,6 +79,10 @@ public final class QoderCatalogIntegrityHttpTest {
         check((Long) parse.invoke(null, Long.valueOf(Long.MAX_VALUE)) == Long.MAX_VALUE, "integer epoch handling does not lose precision"); checks++;
         check((Long) parse.invoke(null, new java.math.BigDecimal("1e40")) == 0L, "unrepresentable numeric epoch stays invalid"); checks++;
         check((Long) parse.invoke(null, "1e40") == 0L, "invalid scientific strings are not guessed into dates"); checks++;
+        long expectedMicros = java.time.Instant.parse("2026-12-09T12:34:56.123Z").toEpochMilli();
+        check((Long) parse.invoke(null, "2026-12-09T12:34:56.123456Z") == expectedMicros, "RFC3339 microseconds parsed"); checks++;
+        check((Long) parse.invoke(null, "2026-12-09T20:34:56.123456789+08:00") == expectedMicros, "RFC3339 nanoseconds with offset parsed"); checks++;
+        check((Long) parse.invoke(null, "2026-12-09T12:34:56.1Z") == java.time.Instant.parse("2026-12-09T12:34:56.100Z").toEpochMilli(), "RFC3339 single fractional digit parsed"); checks++;
         return checks;
     }
     public static void main(String[] args) throws Exception {
@@ -111,6 +115,13 @@ public final class QoderCatalogIntegrityHttpTest {
         Transport jt=new Transport(200,"{\"token\":\"job-new\",\"refresh_token\":\"job-new-refresh\",\"expires_in\":3600000}");
         now=System.currentTimeMillis(); QoderAuth.SignIn jn=QoderAuth.refreshCandidate(job,jt);
         check(jt.last.getURL().getPath().endsWith("/jobToken/refresh") && jn.deviceToken.equals("unchanged") && jn.expiresAt>=now+3599000 && jn.expiresAt<=System.currentTimeMillis()+3601000,"job refresh and milliseconds");
+        try {
+            QoderUsage.read("token", 3000L, u -> new Fake(u, 401, "{}"));
+            throw new AssertionError("QoderUsage 401 accepted");
+        } catch (QoderAuth.QoderHttpException usageAuth) {
+            check(usageAuth.status == 401 && "Qoder usage: upstream HTTP 401".equals(usageAuth.getMessage()),
+                    "QoderUsage 401 throws QoderHttpException preserving IOException message");
+        }
         System.out.println("QoderCatalogIntegrityHttpTest OK");
     }
 }

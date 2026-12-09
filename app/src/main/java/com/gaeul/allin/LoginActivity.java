@@ -433,8 +433,9 @@ public class LoginActivity extends Activity {
                         && raccoonAuthorizationFlow.ownsCallbackUrl(url))
                     return raccoonAuthorizationFlow.acceptCallbackNavigation(url);
                 if (url == null) return false;
-                if ("doubao-work".equals(currentProvider) && !(url.startsWith("https://") || url.startsWith("http://"))) {
-                    // 拦截豆包/字节 App 唤起 Scheme（如 snssdk://、doubao://、intent://），保持在网页内完成登录
+                if (("doubao-work".equals(currentProvider) || "qoder_cn".equals(currentProvider))
+                        && !(url.startsWith("https://") || url.startsWith("http://"))) {
+                    // 拦截豆包/字节/Qoder CN 外部 App 唤起 Scheme（如 snssdk://、doubao://、qoder://、alipays://、intent://），保持在网页内完成登录
                     return true;
                 }
                 if (url.startsWith("zcode://")) {

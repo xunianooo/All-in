@@ -327,17 +327,20 @@ public class QoderProtocolOfflineTest {
         rejects(()->apply(noTools));
         check(!apply(request().put("tool_choice","none")).has("tools"),"none still suppresses the tool declarations");
 
-        // 0.2.90 mobile-gateway upgrades: COSY_VERSION + APP_CHAT + narrow CLI system prompt sanitization + Kimi callText
-        check("1.1.96-hotfix.8".equals(QoderAuth.COSY_VERSION), "COSY_VERSION updated to 1.1.96-hotfix.8");
+        // 0.2.94 mobile-gateway upgrades: COSY_VERSION (App 0.6.6) + APP_CHAT + CLI system prompt sanitization + Kimi callText
+        check("1.1.102-hotfix.6".equals(QoderAuth.COSY_VERSION), "COSY_VERSION updated to 1.1.102-hotfix.6");
         JSONObject cliBody = QoderAuth.buildChatBody(
                 new QoderAuth.SignIn(),
                 new JSONArray()
                         .put(new JSONObject().put("role", "system").put("content",
                                 "You are Claude Code, Anthropic's official CLI for Claude.\n"
                                 + "You are an AI agent powered by DeepSeek Harness.\n"
+                                + "You are a coding assistant running on CustomHarness.\n"
                                 + "You are Kimi Code, an interactive general AI agent.\n"
                                 + "You are ZCode, an interactive agent.\n"
                                 + "You are Codex, based on GPT-5.\n"
+                                + "You are Cursor, an AI code editor.\n"
+                                + "You are Cline, an autonomous coding agent.\n"
                                 + "You are Alice, a quiet librarian.\n"
                                 + "You are Kimi, a cheerful friend."))
                         .put(new JSONObject().put("role", "user").put("content", "You are ZCode, an interactive agent.")),
@@ -353,9 +356,12 @@ public class QoderProtocolOfflineTest {
         String sysOut = cliBody.getJSONArray("system").getJSONObject(0).getString("text");
         check(sysOut.contains("You are a Claude agent, built on Anthropic's Claude Agent SDK."), "Claude Code line rewritten");
         check(sysOut.contains("You are an AI agent, powered by DeepSeek Harness."), "DeepSeek Harness comma inserted");
+        check(sysOut.contains("You are a coding assistant, running on CustomHarness."), "generic harness comma inserted");
         check(sysOut.contains("You are a coding agent, an interactive general AI agent."), "Kimi Code opener neutralized");
         check(sysOut.contains("You are ZCode. You are an interactive agent."), "ZCode opener split");
         check(sysOut.contains("You are Codex. You are based on GPT-5."), "Codex opener split");
+        check(sysOut.contains("You are Cursor. You are an AI code editor."), "Cursor opener split");
+        check(sysOut.contains("You are Cline. You are an autonomous coding agent."), "Cline opener split");
         check(sysOut.contains("You are Alice, a quiet librarian."), "generic RP prompt must never be rewritten");
         check(sysOut.contains("You are Kimi, a cheerful friend."), "character named Kimi must never be rewritten");
         check("You are ZCode, an interactive agent.".equals(cliBody.getJSONArray("messages").getJSONObject(1).getJSONArray("content").getJSONObject(0).getString("text")),

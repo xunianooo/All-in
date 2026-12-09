@@ -71,6 +71,7 @@ public final class QoderPolicyOfflineTest {
         // answer. The plugin tests this before every code, so a quota or a refusal code that also
         // carries a queue state is still the queue.
         refusal(403, "{\"code\":10605,\"message\":\"secret\"}", 503, false, "queue", 30);
+        refusal(403, "\uFEFF{\"code\":10605,\"queue\":{\"isQueued\":true,\"retryAfterSeconds\":9}}", 503, false, "queue", 9);
         refusal(403, "{\"code\":\"10605\"}", 503, false, "queue", 30);
         refusal(500, "{\"code\":10605}", 503, false, "queue", 30);
         // The one body the plugin unwraps: an HTTP/message wrapper whose outer code is empty, 401

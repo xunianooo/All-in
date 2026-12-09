@@ -26,7 +26,9 @@ public final class GatewayAccessCatalogOfflineTest {
   JSONObject qp=p("qoder_cn","qoder").put("accounts",new JSONArray().put(qa));
   JSONObject qc=new JSONObject().put("providers",new JSONArray().put(qp));
   check(has(GatewayAccessCatalog.build(qc,200,null),"qoder_cn/m"),"qoder metadata");
-  qa.put("expiresAt",199); check(!has(GatewayAccessCatalog.build(qc,200,null),"qoder_cn/m"),"qoder expiry");
+  qa.put("expiresAt",199); check(!has(GatewayAccessCatalog.build(qc,200,null),"qoder_cn/m"),"qoder expiry without refresh");
+  qa.put("refresh","qrefresh"); check(has(GatewayAccessCatalog.build(qc,200,null),"qoder_cn/m"),"qoder expiry with refresh remains routable");
+  qa.remove("refresh");
   qa.put("expiresAt",0); qa.getJSONObject("modelMeta").getJSONObject("m").put("key","wrong");
   check(!has(GatewayAccessCatalog.build(qc,200,null),"qoder_cn/m"),"qoder metadata key");
   JSONObject placeholder=p("dummy","openai").put("status","PlaceHolder").put("keys",new JSONArray().put("key"));

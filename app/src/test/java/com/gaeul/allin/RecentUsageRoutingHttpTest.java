@@ -494,6 +494,58 @@ public final class RecentUsageRoutingHttpTest {
         }
     }
 
+    private static void customGroupNameSyncAndExposure() throws Exception {
+        check(GatewayServer.isValidGroupId("主力编程"), "Chinese group id allowed");
+        check(GatewayServer.isValidGroupId("coding-pro_1.2"), "ASCII group id with dot/hyphen/underscore allowed");
+        check(!GatewayServer.isValidGroupId("a/b"), "slash forbidden in group id");
+        check(!GatewayServer.isValidGroupId("a b"), "whitespace forbidden in group id");
+        check(!GatewayServer.isValidGroupId(".."), "dotdot forbidden in group id");
+        check(!GatewayServer.isValidGroupId(""), "empty forbidden in group id");
+        try (Fixture f = new Fixture((k, m, n) -> new Reply(openai("{\"prompt_tokens\":5,\"completion_tokens\":3}")),
+                (k, m, n) -> new Reply(openai("{\"prompt_tokens\":4,\"completion_tokens\":2}")), "openai", false)) {
+            f.cfg.put("exposed", new JSONObject().put("onlyListed", true).put("items", new JSONArray().put("group/g")));
+            // Reject invalid group id with slash
+            JSONObject bad = new JSONObject().put("id", "bad/id").put("name", "bad").put("strategy", "order")
+                    .put("targets", new JSONArray().put(f.ra));
+            Result badRes = http(f.gateway, "/api/groups", "POST", new JSONObject().put("groups", new JSONArray().put(bad)).toString());
+            check(badRes.status == 400, "slash group id rejected: " + badRes.status);
+
+            // Rename g -> 主力编程 with previousId="g" and verify exposed whitelist migration + /v1/models metadata + live routing
+            JSONObject renamed = new JSONObject().put("id", "主力编程").put("previousId", "g").put("name", "主力编程")
+                    .put("strategy", "order").put("targets", new JSONArray().put(f.ra).put(f.rb));
+            Result saved = http(f.gateway, "/api/groups", "POST", new JSONObject().put("groups", new JSONArray().put(renamed)).toString());
+            check(saved.status == 200, "Chinese custom group saved: " + saved.status + " " + saved.body);
+            JSONObject savedGroup = new JSONObject(saved.body).getJSONArray("groups").getJSONObject(0);
+            check("主力编程".equals(savedGroup.getString("id")) && "主力编程".equals(savedGroup.getString("name"))
+                    && !savedGroup.has("previousId"), "clean saved group: " + savedGroup);
+
+            Result modelsRes = http(f.gateway, "/v1/models", "GET", null);
+            check(modelsRes.status == 200, "/v1/models 200: " + modelsRes.status);
+            JSONArray data = new JSONObject(modelsRes.body).getJSONArray("data");
+            JSONObject found = null;
+            for (int i = 0; i < data.length(); i++) {
+                JSONObject item = data.getJSONObject(i);
+                if ("group/主力编程".equals(item.optString("id"))) { found = item; break; }
+            }
+            check(found != null, "renamed group exposed in /v1/models after whitelist migration: " + modelsRes.body);
+            check("主力编程".equals(found.optString("name")) && "主力编程".equals(found.optString("display_name")),
+                    "group name and display_name exposed in /v1/models: " + found);
+
+            Result chatRes = post(f, "group/主力编程", false, "openai");
+            check(chatRes.status == 200, "live chat via custom Chinese group id succeeded: " + chatRes.status + " " + chatRes.body);
+            awaitIdle(f.ra, f.rb);
+
+            // Deleting the group must immediately remove it from /v1/models and prune exposed.items
+            Result deleted = http(f.gateway, "/api/groups", "POST", new JSONObject().put("groups", new JSONArray()).toString());
+            check(deleted.status == 200, "delete group 200: " + deleted.status);
+            Result modelsAfterDel = http(f.gateway, "/v1/models", "GET", null);
+            check(!modelsAfterDel.body.contains("group/主力编程"), "deleted group must vanish from /v1/models: " + modelsAfterDel.body);
+            Result cfgAfterDel = http(f.gateway, "/api/config", "GET", null);
+            JSONArray exposedItems = new JSONObject(cfgAfterDel.body).optJSONObject("exposed").optJSONArray("items");
+            check(exposedItems != null && exposedItems.length() == 0, "deleted group pruned from exposed.items: " + exposedItems);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         directory=Files.createTempDirectory("recent-usage-http-");
         Field field=GatewayServer.class.getDeclaredField("RECENT_USAGE"); field.setAccessible(true); scheduler=(RecentUsageScheduler)field.get(null);
@@ -501,7 +553,8 @@ public final class RecentUsageRoutingHttpTest {
             UsageLedger.init(directory.toFile());
             apiAndOrdering(); accounting(); concurrentStreams(); nativeAndTruncated(); convertedAnthropic(); convertedResponses(); cancellationAndNeverSent(); bufferedStreamDelivery(); repeatedCallback(); concurrentRotation(); configuredTiesAndKeys(); capacityCompatibility();
             groupProbes();
-            System.out.println("RecentUsageRoutingHttpTest passed (including management route probes)");
+            customGroupNameSyncAndExposure();
+            System.out.println("RecentUsageRoutingHttpTest passed (including management route probes & custom group names)");
         } finally {
             UsageLedger.setHooks(null); Method close=UsageLedger.class.getDeclaredMethod("closeWriter"); close.setAccessible(true); close.invoke(null);
             try(Stream<Path> files=Files.walk(directory)) { files.sorted(Comparator.reverseOrder()).forEach(p->{ try { Files.deleteIfExists(p); } catch(IOException e) { throw new UncheckedIOException(e); } }); }

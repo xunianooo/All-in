@@ -78,7 +78,9 @@ const scripts=[
   "tests/dashboard-provider-cards-buttons.cjs",
   "tests/dashboard-csv-export.cjs",
   "tests/dashboard-root-keepalive.cjs",
-  "tests/dashboard-api24-webview-compat.cjs"
+  "tests/dashboard-api24-webview-compat.cjs",
+  "tests/dashboard-bugfix-255.cjs",
+  "tests/dashboard-group-custom-name.cjs"
 ];
 const build=path.join(root,'build');fs.mkdirSync(build,{recursive:true});
 const temporary=fs.mkdtempSync(path.join(build,'dashboard-regression-'));

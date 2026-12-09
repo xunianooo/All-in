@@ -54,6 +54,10 @@ public class QoderAuth {
             + "?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1";
     /** 模型清单入口：GET，body 为空串 */
     public static final String MODELS_URL = API + "/algo/api/v2/model/list?Encode=1";
+    /** 10605 排队状态轮询入口（GET，带 COSY 头与 X-Request-ID / X-Session-ID） */
+    public static final String QUEUE_STATUS_URL = API + "/algo/api/v2/service/ask/queue/status";
+    /** 队列租约释放入口（POST，经 encodeBody 编码，防止账号长期占坑触发 p2/p4 排队，plugins#1560） */
+    public static final String QUEUE_FINISH_URL = API + "/algo/api/v2/service/ask/finish?Encode=1";
     /** Qoder 桌面端内置的 1024 位 RSA 公钥，用于包裹每次请求的 AES key */
     public static final String RSA_KEY =
             "-----BEGIN PUBLIC KEY-----\n"
@@ -63,32 +67,32 @@ public class QoderAuth {
           + "XcW+ML9FoCI6AOvOzwIDAQAB\n"
           + "-----END PUBLIC KEY-----";
 
-    // 必须与 Qoder 桌面端（0.5.20）内置 worker runtime 实际版本一致：
-    // 信封同时声明 Cosy-ClientType: 10（桌面端），旧版 1.1.69 会导致 Qoder CN 反复 10605 排队（plugins#1560）。
-    // 插件取值见 packages/qoder/index.mjs (0.2.90) 的 COSY_VERSION。
-    public static final String COSY_VERSION = "1.1.96-hotfix.8";
+    // 必须与 Qoder 桌面端（0.6.6，2026-12-08 发布）内置 worker runtime 实际版本一致：
+    // 信封同时声明 Cosy-ClientType: 10（桌面端），旧版 1.1.96-hotfix.8 / 1.1.69 会导致 Qoder CN 反复 10605 死排队（plugins#1560, #2186）。
+    // 插件取值见 @magpie-community/opencode-qoder-auth (0.2.93 / 0.2.94) 的 COSY_VERSION。
+    public static final String COSY_VERSION = "1.1.102-hotfix.6";
     public static final String QODER_SYS =
             "You are a Qoder agent. Use the instructions below and the tools available to you to assist the user.";
 
-    // 仅精准规避已实锤触发 Qoder CN 400 / 10605 死排队的外部 CLI 固定句式，
-    // 绝不对任意大写名称做宽泛改写，避免误伤手机端酒馆/聊天客户端的正常角色设定。
+    // 精准规避会触发 Qoder CN 400 / 10605 死排队的外部 CLI / Agent 系统提示词句式（对齐 0.2.94），
+    // 同时绝不对普通角色名做宽泛改写，避免误伤手机端酒馆/聊天客户端的正常角色设定。
     private static final java.util.regex.Pattern CLAUDE_CODE_LINE = java.util.regex.Pattern.compile(
             "You\\s+are\\s+Claude\\s+Code,\\s+Anthropic's\\s+official\\s+CLI\\s+for\\s+Claude(?:,\\s+running\\s+within\\s+the\\s+Claude\\s+Agent\\s+SDK)?\\.");
     private static final String AGENT_SDK_LINE =
             "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
-    private static final java.util.regex.Pattern DEEPSEEK_HARNESS_LINE = java.util.regex.Pattern.compile(
-            "(?im)^([ \\t]*)You are an AI agent powered by DeepSeek Harness(?=\\.?[ \\t]*(?:$|\\r?$))");
+    private static final java.util.regex.Pattern HARNESS_OPENER_LINE = java.util.regex.Pattern.compile(
+            "(?i)(\\bYou are (?:an?|the)\\s[^\\n.,]{0,60}?\\b(?:agent|assistant))\\s+(powered by|running on|running in|built on|based on)\\b");
     private static final java.util.regex.Pattern KIMI_CODE_LINE = java.util.regex.Pattern.compile(
             "(?im)^([ \\t]*)You\\s+are\\s+Kimi\\s+Code\\b");
     private static final java.util.regex.Pattern KNOWN_CLI_COMMA_LINE = java.util.regex.Pattern.compile(
-            "(?m)\\bYou are (ZCode|Codex),[ \\t]*(?=(?:an?|the|based|built|powered|running|made|created|developed|trained)\\b)");
+            "(?m)\\bYou are (ZCode|Codex|Cursor|Cline|OpenCode|Claude|ChatGPT|WorkBuddy|Roo Code|Kilo Code|Windsurf|Trae|Devin|Aider|Continue|Gemini CLI),[ \\t]*(?=(?:an?|the|based|built|powered|running|made|created|developed|trained)\\b)");
 
-    /** 仅对发往 Qoder CN 的 system prompt 做精准 CLI 身份句式规避，不触碰用户消息与通用角色提示词。 */
+    /** 仅对发往 Qoder CN 的 system prompt 做精准 CLI/Agent 身份句式规避，不触碰用户消息与通用角色提示词。 */
     static String sanitizeSystemPrompt(String text) {
         if (text == null || text.isEmpty()) return "";
         String out = KIMI_CODE_LINE.matcher(text).replaceAll("$1You are a coding agent");
         out = CLAUDE_CODE_LINE.matcher(out).replaceAll(java.util.regex.Matcher.quoteReplacement(AGENT_SDK_LINE));
-        out = DEEPSEEK_HARNESS_LINE.matcher(out).replaceAll("$1You are an AI agent, powered by DeepSeek Harness");
+        out = HARNESS_OPENER_LINE.matcher(out).replaceAll("$1, $2");
         out = KNOWN_CLI_COMMA_LINE.matcher(out).replaceAll("You are $1. You are ");
         return out;
     }
@@ -327,7 +331,7 @@ public class QoderAuth {
 
         String sig = md5Hex(payload + "\n" + blob[1] + "\n" + ts + "\n" + bodyWire + "\n" + path);
 
-        String m = u.machineId == null ? hexId() : u.machineId;
+        String m = (u.machineId == null || u.machineId.trim().isEmpty()) ? hexId() : u.machineId.trim();
         java.util.LinkedHashMap<String, String> h = new java.util.LinkedHashMap<String, String>();
         h.put("Accept", "application/json");
         h.put("Accept-Encoding", "identity");
@@ -437,7 +441,7 @@ public class QoderAuth {
         conn.setConnectTimeout(12000);
         conn.setReadTimeout(20000);
         conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("User-Agent", "Magic/App");
+        conn.setRequestProperty("User-Agent", "Qoder");
         if (token != null && !token.isEmpty()) {
             conn.setRequestProperty("Authorization", "Bearer " + token);
         }
@@ -446,7 +450,7 @@ public class QoderAuth {
         String body = readAll(is);
         conn.disconnect();
         if (code < 200 || code >= 300) {
-            throw new Exception("HTTP " + code + ": " + trim(body, 200));
+            throw new QoderHttpException(code, "HTTP " + code + ": " + trim(body, 200));
         }
         return body;
     }
@@ -459,7 +463,7 @@ public class QoderAuth {
         conn.setReadTimeout(20000);
         conn.setRequestProperty("Content-Type", "application/json");
         conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("User-Agent", "Magic/App");
+        conn.setRequestProperty("User-Agent", "Qoder");
         if (token != null && !token.isEmpty()) {
             conn.setRequestProperty("Authorization", "Bearer " + token);
         }
@@ -472,9 +476,17 @@ public class QoderAuth {
         String body = readAll(is);
         conn.disconnect();
         if (code < 200 || code >= 300) {
-            throw new Exception("HTTP " + code + ": " + trim(body, 200));
+            throw new QoderHttpException(code, "HTTP " + code + ": " + trim(body, 200));
         }
         return body;
+    }
+
+    private static String optIdString(JSONObject o, String key) {
+        if (o == null || !o.has(key) || o.isNull(key)) return "";
+        Object v = o.opt(key);
+        if (v == null || v == JSONObject.NULL) return "";
+        String s = String.valueOf(v).trim();
+        return "null".equalsIgnoreCase(s) ? "" : s;
     }
 
     private static String readAll(InputStream is) throws Exception {
@@ -523,12 +535,14 @@ public class QoderAuth {
             pr.status = "pending";
             return pr;
         }
-        String deviceToken = dt.optString("token", "");
-        if (deviceToken.isEmpty()) deviceToken = dt.optString("device_token", "");
+        JSONObject payloadObj = dt;
+        String deviceToken = dt.optString("token", "").trim();
+        if (deviceToken.isEmpty()) deviceToken = dt.optString("device_token", "").trim();
         if (deviceToken.isEmpty() && dt.optJSONObject("data") != null) {
             JSONObject d1 = dt.optJSONObject("data");
-            deviceToken = d1.optString("token", "");
-            if (deviceToken.isEmpty()) deviceToken = d1.optString("device_token", "");
+            deviceToken = d1.optString("token", "").trim();
+            if (deviceToken.isEmpty()) deviceToken = d1.optString("device_token", "").trim();
+            if (!deviceToken.isEmpty()) payloadObj = d1;
         }
         if (deviceToken.isEmpty()) {
             android.util.Log.d("MagpieQoder", "poll http=200 stage=pending");
@@ -539,56 +553,78 @@ public class QoderAuth {
 
         SignIn si = new SignIn();
         si.deviceToken = deviceToken;
-        si.deviceRefresh = dt.optString("refresh_token", "");
+        si.deviceRefresh = payloadObj.optString("refresh_token", "").trim();
+        if (si.deviceRefresh.isEmpty() && payloadObj != dt) si.deviceRefresh = dt.optString("refresh_token", "").trim();
         si.machineId = f.machineId;
-        si.uid = String.valueOf(dt.opt("user_id") == null ? "" : dt.opt("user_id"));
-        si.name = dt.optString("user_name", "");
+        si.uid = optIdString(payloadObj, "user_id");
+        if (si.uid.isEmpty()) si.uid = optIdString(dt, "user_id");
+        si.name = payloadObj.optString("user_name", "");
+        if (si.name.isEmpty() && payloadObj != dt) si.name = dt.optString("user_name", "");
 
-        // 换 jobToken；国内站 CLI 自身从不换，换不到就退回 deviceToken 直接聊天
+        // 换 jobToken；对齐上游 0.2.94：仅在 4xx（国内站 CLI 自身不换 jobToken）或 200 无 token 时退回 deviceChat，
+        // 5xx 或瞬时网络异常不误标 deviceChat（避免污染正常 jobToken 账号的刷新路径）。
         boolean gotJob = false;
+        boolean fallbackDeviceChat = false;
         try {
             JSONObject req = new JSONObject();
             req.put("clientId", CLIENT_ID);
             String jr = httpPostJson(OPENAPI + "/api/v1/me/jobToken", deviceToken, req.toString());
             JSONObject jo = new JSONObject(jr);
-            String jt = jo.optString("token", "");
-            if (jt.isEmpty()) jt = jo.optString("device_token", "");
-            if (jt.isEmpty()) jt = jo.optString("access_token", "");
+            String jt = jo.optString("token", "").trim();
+            if (jt.isEmpty()) jt = jo.optString("device_token", "").trim();
+            if (jt.isEmpty()) jt = jo.optString("access_token", "").trim();
             if (!jt.isEmpty()) {
                 si.access = jt;
-                si.refresh = jo.optString("refresh_token", "");
+                si.refresh = jo.optString("refresh_token", "").trim();
                 si.expiresAt = expiresAt(jo);
                 gotJob = true;
+            } else {
+                fallbackDeviceChat = true;
             }
-        } catch (Exception ignored) {
+        } catch (QoderHttpException httpErr) {
+            if (httpErr.status >= 400 && httpErr.status < 500) {
+                fallbackDeviceChat = true;
+            } else {
+                pr.status = "failed";
+                pr.error = "Qoder 换取作业令牌失败（HTTP " + httpErr.status + "），请重试";
+                return pr;
+            }
+        } catch (Exception netErr) {
+            pr.status = "failed";
+            pr.error = "Qoder 换取作业令牌网络异常，请重试";
+            return pr;
         }
-        if (!gotJob) {
+        if (!gotJob && fallbackDeviceChat) {
             // 国内站的常见路径：deviceToken 就是聊天 token
             si.access = deviceToken;
             si.refresh = si.deviceRefresh;
             si.deviceChat = true;
-            si.expiresAt = refreshExpiry(dt, true);
+            si.expiresAt = refreshExpiry(payloadObj, true);
         }
 
         // 读用户信息补 uid / 邮箱 / 昵称
         try {
             String ui = httpGet(OPENAPI + "/api/v1/userinfo", deviceToken);
             JSONObject uo = new JSONObject(ui);
-            String id = String.valueOf(uo.opt("id") == null ? "" : uo.opt("id"));
-            if (id.isEmpty()) id = String.valueOf(uo.opt("user_id") == null ? "" : uo.opt("user_id"));
-            if (id.isEmpty()) id = String.valueOf(uo.opt("uid") == null ? "" : uo.opt("uid"));
+            String id = optIdString(uo, "id");
+            if (id.isEmpty()) id = optIdString(uo, "user_id");
+            if (id.isEmpty()) id = optIdString(uo, "uid");
             if (!id.isEmpty()) si.uid = id;
-            String em = uo.optString("email", "");
+            String em = uo.optString("email", "").trim();
             if (!em.isEmpty()) si.email = em;
-            String nm = uo.optString("name", "");
+            String nm = uo.optString("name", "").trim();
             if (!nm.isEmpty()) si.name = nm;
         } catch (Exception ignored) {
         }
 
         if (si.uid == null) si.uid = "";
         if (si.email == null) si.email = "";
-        if (si.uid == null) si.uid = "";
         if (si.name == null) si.name = "";
+        if (si.uid.trim().isEmpty()) {
+            pr.status = "failed";
+            pr.error = "Qoder 登录未返回用户标识（uid），请重新授权";
+            return pr;
+        }
         pr.status = "ready";
         pr.signIn = si;
         pr.account = !si.email.isEmpty() ? si.email : si.uid;
@@ -1018,6 +1054,143 @@ public class QoderAuth {
     public static final class QoderHttpException extends java.io.IOException {
         public final int status;
         QoderHttpException(int status) { super("Qoder HTTP " + status); this.status = status; }
+        QoderHttpException(int status, String message) { super(message); this.status = status; }
+    }
+
+    /** 10605 队列状态轮询结果，对齐上游 0.2.94 queueStatus/queueReady（index.mjs:2099-2122）。 */
+    public static final class QueueStatus {
+        public final boolean notFound;
+        public final boolean unreadable;
+        public final Boolean isQueued;
+        public final Boolean serviceAvailable;
+        public final double retryAfterSeconds;
+        public final int queueCount;
+        public final String queueType;
+        public final String modelKey;
+        public final String subCode;
+
+        private QueueStatus(boolean notFound, boolean unreadable, Boolean isQueued, Boolean serviceAvailable,
+                            double retryAfterSeconds, int queueCount, String queueType, String modelKey, String subCode) {
+            this.notFound = notFound;
+            this.unreadable = unreadable;
+            this.isQueued = isQueued;
+            this.serviceAvailable = serviceAvailable;
+            this.retryAfterSeconds = retryAfterSeconds;
+            this.queueCount = queueCount;
+            this.queueType = queueType == null ? "" : queueType;
+            this.modelKey = modelKey == null ? "" : modelKey;
+            this.subCode = subCode == null ? "" : subCode;
+        }
+
+        public boolean ready() {
+            return Boolean.FALSE.equals(isQueued) && !Boolean.FALSE.equals(serviceAvailable);
+        }
+
+        public boolean waiting() {
+            return Boolean.TRUE.equals(isQueued) || Boolean.FALSE.equals(serviceAvailable);
+        }
+
+        public String stuckFingerprint() {
+            if (queueCount > 1) return "";
+            return String.valueOf(isQueued) + "|" + String.valueOf(serviceAvailable) + "|"
+                    + queueCount + "|" + queueType + "|" + subCode + "|" + retryAfterSeconds;
+        }
+    }
+
+    /** 轮询 Qoder 10605 队列状态（GET /algo/api/v2/service/ask/queue/status）。 */
+    public static QueueStatus queryQueueStatus(SignIn si, String requestSetId, String modelKey, String queueType,
+                                               String requestId, String sessionId, ConnectionFactory factory,
+                                               RequestContext context, long timeoutMs) throws Exception {
+        if (si == null || requestSetId == null || requestSetId.isEmpty() || modelKey == null || modelKey.isEmpty())
+            return new QueueStatus(false, true, null, null, 0, -1, "", "", "");
+        StringBuilder url = new StringBuilder(QUEUE_STATUS_URL)
+                .append("?requestSetId=").append(URLEncoder.encode(requestSetId, "UTF-8"))
+                .append("&modelKey=").append(URLEncoder.encode(modelKey, "UTF-8"));
+        if (queueType != null && !queueType.trim().isEmpty()) {
+            url.append("&queueType=").append(URLEncoder.encode(queueType.trim(), "UTF-8"));
+        }
+        String targetUrl = url.toString();
+        java.util.Map<String, String> headers = cosyHeaders(targetUrl, si, "");
+        headers.remove("Content-Type");
+        if (requestId != null && !requestId.isEmpty()) headers.put("X-Request-ID", requestId);
+        if (sessionId != null && !sessionId.isEmpty()) headers.put("X-Session-ID", sessionId);
+        HttpURLConnection conn = null;
+        boolean attached = false;
+        try {
+            if (context != null) context.check();
+            conn = factory != null ? factory.open(targetUrl)
+                    : (context != null && context.network != null
+                    ? context.network.openHttp(targetUrl) : NetworkPolicy.openHttp(targetUrl));
+            if (conn == null) throw new java.io.IOException("Qoder queue status: no transport");
+            if (context != null) { context.attach(conn); attached = true; context.check(); }
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+            int t = (int) Math.max(1000L, Math.min(30000L, timeoutMs > 0 ? timeoutMs : 15000L));
+            conn.setConnectTimeout(Math.min(10000, t));
+            conn.setReadTimeout(t);
+            conn.setRequestProperty("User-Agent", "Qoder");
+            for (java.util.Map.Entry<String, String> e : headers.entrySet()) conn.setRequestProperty(e.getKey(), e.getValue());
+            int status = conn.getResponseCode();
+            InputStream in = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
+            String body = in == null ? "" : readBounded(in, 256 * 1024);
+            if (status == 404) return new QueueStatus(true, false, null, null, 0, -1, "", "", "");
+            if (status < 200 || status >= 300) throw new QoderHttpException(status, "Qoder queue status HTTP " + status);
+            JSONObject st = QoderFailurePolicy.parseQueueState(body);
+            if (st == null) return new QueueStatus(false, true, null, null, 0, -1, "", "", "");
+            Boolean isQueued = st.has("isQueued") && !st.isNull("isQueued") ? Boolean.valueOf(st.optBoolean("isQueued")) : null;
+            Boolean avail = st.has("serviceAvailable") && !st.isNull("serviceAvailable") ? Boolean.valueOf(st.optBoolean("serviceAvailable")) : null;
+            double retry = st.optDouble("retryAfterSeconds", Double.NaN);
+            int count = st.has("queueCount") && !st.isNull("queueCount") ? st.optInt("queueCount", -1) : -1;
+            return new QueueStatus(false, false, isQueued, avail, Double.isFinite(retry) ? retry : 0.0d,
+                    count, st.optString("queueType", ""), st.optString("modelKey", ""), st.optString("subCode", ""));
+        } finally {
+            if (conn != null) {
+                if (attached && context != null) context.detach(conn);
+                conn.disconnect();
+            }
+        }
+    }
+
+    /** 释放 Qoder 10605 队列租约（POST /algo/api/v2/service/ask/finish?Encode=1），best-effort 不抛异常。 */
+    public static void releaseQueueLease(SignIn si, String requestSetId, String modelKey, long beganMs,
+                                         ConnectionFactory factory) {
+        if (si == null || si.uid == null || si.uid.trim().isEmpty()
+                || requestSetId == null || requestSetId.isEmpty()
+                || modelKey == null || modelKey.isEmpty()) return;
+        HttpURLConnection conn = null;
+        try {
+            JSONObject inner = new JSONObject();
+            inner.put("model_key", modelKey);
+            inner.put("request_set_id", requestSetId);
+            inner.put("user_id", si.uid);
+            inner.put("time_consumed", Math.max(0L, System.currentTimeMillis() - beganMs));
+            JSONObject outer = new JSONObject();
+            outer.put("payload", inner.toString());
+            outer.put("encodeVersion", "1");
+            String wire = encodeBody(outer.toString());
+            java.util.Map<String, String> headers = cosyHeaders(QUEUE_FINISH_URL, si, wire);
+            conn = factory != null ? factory.open(QUEUE_FINISH_URL) : NetworkPolicy.openHttp(QUEUE_FINISH_URL);
+            if (conn == null) return;
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setRequestProperty("User-Agent", "Qoder");
+            for (java.util.Map.Entry<String, String> e : headers.entrySet()) conn.setRequestProperty(e.getKey(), e.getValue());
+            byte[] bytes = wire.getBytes("UTF-8");
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+                os.flush();
+            }
+            int code = conn.getResponseCode();
+            InputStream is = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+            if (is != null) { try { readBounded(is, 16 * 1024); } catch (Exception ignored) { } }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /**
@@ -1210,6 +1383,7 @@ public class QoderAuth {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout((int) Math.max(1L, Math.min(CATALOG_CONNECT_MS, left)));
             conn.setReadTimeout((int) Math.max(1L, Math.min(CATALOG_READ_MS, left)));
+            conn.setRequestProperty("User-Agent", "Qoder");
             for (java.util.Map.Entry<String, String> e : headers.entrySet()) conn.setRequestProperty(e.getKey(), e.getValue());
             int code = answer(conn, limit, deadlineNanos);
             if (code < 200 || code >= 300) throw new QoderHttpException(code);
@@ -1286,11 +1460,28 @@ public class QoderAuth {
         String text = String.valueOf(value).trim();
         try { long n = Long.parseLong(text); return n > 0 && n < 1000000000000L ? n * 1000L : n; }
         catch (Exception ignored) { }
+        String normalizedIso = normalizeRfc3339Fraction(text);
         for (String pattern : new String[]{"yyyy-MM-dd'T'HH:mm:ss.SSSXXX", "yyyy-MM-dd'T'HH:mm:ssXXX"}) {
-            try { java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(pattern, java.util.Locale.US); f.setLenient(false); return f.parse(text).getTime(); }
+            try { java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(pattern, java.util.Locale.US); f.setLenient(false); return f.parse(normalizedIso).getTime(); }
             catch (Exception ignored) { }
         }
         return 0;
+    }
+
+    /** 将 RFC3339 1~9 位小数秒（如 Go 微秒/纳秒 .123456Z）规范为 3 位毫秒，兼容 API 24 SimpleDateFormat。 */
+    private static String normalizeRfc3339Fraction(String text) {
+        if (text == null) return "";
+        int dot = text.indexOf('.');
+        int tPos = text.indexOf('T');
+        if (dot <= 0 || tPos < 0 || dot < tPos) return text;
+        int end = dot + 1;
+        while (end < text.length() && text.charAt(end) >= '0' && text.charAt(end) <= '9') end++;
+        int digits = end - (dot + 1);
+        if (digits <= 0 || digits == 3) return text;
+        String frac = text.substring(dot + 1, end);
+        if (digits > 3) frac = frac.substring(0, 3);
+        else while (frac.length() < 3) frac += "0";
+        return text.substring(0, dot + 1) + frac + text.substring(end);
     }
     private static long refreshExpiry(JSONObject response, boolean device) {
         long now = System.currentTimeMillis();
