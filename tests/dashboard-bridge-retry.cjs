@@ -58,7 +58,18 @@ vm.runInContext(html.slice(start, end), context);
   assert.equal(okJson.ok, true);
   assert.equal(okJson.attempt, 3);
   assert.equal(calls.length, 3);
-  assert.deepEqual(scheduledDelays, [250, 600]);
+  assert.deepEqual(scheduledDelays, [250, 500]);
+
+  // Cold startup uses a bridge transport IOException with status 0.
+  calls = [];
+  scheduledDelays.length = 0;
+  responder = n => n < 4
+    ? JSON.stringify({status: 0, error: 'IOException'})
+    : JSON.stringify({status: 200, body: '{"ok":true}'});
+  const coldResponse = await context.window.fetch('http://127.0.0.1:3425/api/resilience');
+  assert.equal((await coldResponse.json()).ok, true);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(scheduledDelays, [250, 500, 900]);
 
   // 2. Non-idempotent POST must NEVER auto-retry on bridge busy
   calls = [];
@@ -72,6 +83,13 @@ vm.runInContext(html.slice(start, end), context);
   }
   assert(postErr && /bridge busy/.test(postErr.message), 'POST should reject with bridge busy');
   assert.equal(calls.length, 1, 'POST must never retry on bridge busy');
+  assert.equal(scheduledDelays.length, 0);
+
+  calls = [];
+  scheduledDelays.length = 0;
+  responder = () => JSON.stringify({ status: 0, error: 'IOException' });
+  await assert.rejects(context.window.fetch('http://127.0.0.1:3425/api/resilience', { method: 'POST', body: '{}' }), /IOException/);
+  assert.equal(calls.length, 1, 'cold-start POST must never retry');
   assert.equal(scheduledDelays.length, 0);
 
   // 3. Aborting GET during backoff stops retries cleanly

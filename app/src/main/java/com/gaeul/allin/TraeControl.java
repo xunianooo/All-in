@@ -114,6 +114,10 @@ public final class TraeControl implements AutoCloseable {
         live(); if(request==null) throw new IllegalArgumentException("request required");
         return accounts.lease(id,store,request.network==null?NetworkPolicy.capture():request.network,request,force,failedToken);
     }
+    JSONObject leaseForBilling(String id, RequestContext request, long expectedRevision) throws Exception {
+        live();
+        return accounts.lease(id, store, request.network, request, false, null, expectedRevision);
+    }
     @Override public void close() {
         closed=true;
         accounts.retire();

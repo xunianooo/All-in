@@ -529,8 +529,15 @@ public final class ZCodePatAndVersionOfflineTest {
                 () -> now);
         check("ready".equals(rCnOk.status) && "bigmodel".equals(resolvedSite[0]) && "bm-linked-tok".equals(resolvedTok[0])
                         && "13900139000".equals(rCnOk.account) && "uid-cn-1".equals(rCnOk.uid)
-                        && !ZCodeAuth.hasFlowForTests("flow-zai-cn-ok"),
-                "zai_cn resolves linked BigModel token cleanly");
+                        && ZCodeAuth.hasFlowForTests("flow-zai-cn-ok"),
+                "zai_cn resolves linked BigModel token and retains it until persistence");
+        ZCodeAuth.PollResult readyAgain = ZCodeAuth.poll("flow-zai-cn-ok",
+                flow -> { throw new AssertionError("retried upstream poll"); },
+                (site, token, jwt, dev) -> { throw new AssertionError("retried upstream sign-in"); }, () -> now);
+        check(readyAgain == rCnOk, "local save retry must reuse the ready credential");
+        fCn.complete(new JSONObject().put("ok", true).put("status", "ready"));
+        check(fCn.ready == null && fCn.pollAuth.isEmpty() && fCn.receipt.optBoolean("ok"),
+                "a saved flow must retain only its receipt");
 
         // zai_cn ready WITHOUT linked bigmodel token fails cleanly with actionable message
         ZCodeAuth.Flow fCnUnlinked = new ZCodeAuth.Flow();

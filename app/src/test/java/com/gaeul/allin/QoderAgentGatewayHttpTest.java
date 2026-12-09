@@ -136,7 +136,10 @@ public final class QoderAgentGatewayHttpTest {
             RoutingAuditOfflineTest.file(inner, isolated.resolve("config.json").toFile());
             Field f = GatewayServer.class.getDeclaredField("groupTurns"); f.setAccessible(true);
             f.set(inner, new ConcurrentHashMap<String, Integer>());
-            inner.setQoderConnectionsForTests(url -> (HttpURLConnection) new URL(qoder.url()).openConnection(Proxy.NO_PROXY));
+            inner.setQoderConnectionsForTests(url -> {
+                HttpURLConnection queue = QoderGatewayHttpTest.queueFixture(url);
+                return queue == null ? (HttpURLConnection) new URL(qoder.url()).openConnection(Proxy.NO_PROXY) : queue;
+            });
             start(SOCKET_READ_TIMEOUT, true);
         }
         public Response serve(IHTTPSession session) { return inner.serve(session); }

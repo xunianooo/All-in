@@ -224,9 +224,41 @@ public final class ResponsesGatewayOfflineTest {
         System.out.println("Translated Responses usage: 7 cases verified");
     }
 
+    static void chatBoundaryCases() throws Exception {
+        String call = "{\"model\":\"mock/m\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+        String stream = GatewayStreamReadOfflineTest.content("fixture") + GatewayStreamReadOfflineTest.done();
+        try (Mock mock = new Mock(stream, true, 200, body -> body.optBoolean("stream"))) {
+            GatewayServer gateway = gateway(mock.server.getLocalPort());
+            NanoHTTPD.IHTTPSession accepted = session(call, "secret", "/v1/chat/completions");
+            accepted.getHeaders().put("accept", "text/event-stream");
+            try (NanoHTTPD.Response response = gateway.serve(accepted)) {
+                check(read(response.getData()).contains("[DONE]"), "Accept-only Chat must reach upstream as streaming");
+                check(mock.received.getBoolean("stream"), "Accept-only stream flag missing on wire");
+            }
+        }
+        String limited = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"rate_limit_error\"}}";
+        try (Mock mock = new Mock(limited, false)) {
+            GatewayServer gateway = gateway(mock.server.getLocalPort());
+            try (NanoHTTPD.Response response = gateway.serve(session(call, "secret", "/v1/chat/completions"))) {
+                check(response.getStatus().getRequestStatus() == 429, "explicit 2xx error envelope counted as success");
+            }
+        }
+        String nullable = "{\"id\":\"fixture\",\"model\":\"m\",\"error\":null,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"fixture\"},\"finish_reason\":\"stop\"}]}";
+        try (Mock mock = new Mock(nullable, false)) {
+            GatewayServer gateway = gateway(mock.server.getLocalPort());
+            try (NanoHTTPD.Response response = gateway.serve(session(
+                    "{\"model\":\"mock/m\",\"max_tokens\":12,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
+                    "secret", "/v1/messages"))) {
+                check(response.getStatus().getRequestStatus() == 200 && read(response.getData()).contains("fixture"),
+                        "null error must not fail successful Messages conversion");
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         UsageLedger.init(java.nio.file.Files.createTempDirectory("allin-responses-ledger").toFile());
         translatedUsageCases();
+        chatBoundaryCases();
         String request="{\"model\":\"mock/m\",\"input\":\"hello\",\"max_output_tokens\":100}";
         GatewayServer denied=gateway(1); NanoHTTPD.Response unauthorized=denied.serve(session(request,null)); check(unauthorized.getStatus().getRequestStatus()==401,"auth");
         NanoHTTPD.Response previous=denied.serve(session("{\"input\":\"x\",\"previous_response_id\":\"r\"}","secret"));check(previous.getStatus().getRequestStatus()==400 && read(previous.getData()).contains("previous_response_id"),"state rejected");

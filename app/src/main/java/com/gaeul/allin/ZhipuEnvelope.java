@@ -22,10 +22,13 @@ final class ZhipuEnvelope {
         final int status;
         final String errorBody;
         final String code;
-        final boolean adapted;
+        final boolean adapted, modelQuota;
         Result(InputStream body, int status, String errorBody, String code, boolean adapted) {
+            this(body, status, errorBody, code, adapted, false);
+        }
+        Result(InputStream body, int status, String errorBody, String code, boolean adapted, boolean modelQuota) {
             this.body = body; this.status = status; this.errorBody = errorBody;
-            this.code = code; this.adapted = adapted;
+            this.code = code; this.adapted = adapted; this.modelQuota = modelQuota;
         }
     }
 
@@ -33,12 +36,21 @@ final class ZhipuEnvelope {
         return inspect(conn, stream, actualUrl, false);
     }
 
-    // Test hook only: production must use the three-argument overload.
+    static Result inspectZCodePlan(HttpURLConnection conn, InputStream stream, String actualUrl) throws IOException {
+        return inspect(conn, stream, actualUrl, false, ZCodeRefusalPolicy.trustedOrigin(actualUrl) != null);
+    }
+
+    // Test hook only: production must keep origin validation enabled.
     static Result inspect(HttpURLConnection conn, InputStream stream, String actualUrl,
                           boolean trustedOriginForTest) throws IOException {
+        return inspect(conn, stream, actualUrl, trustedOriginForTest, false);
+    }
+
+    private static Result inspect(HttpURLConnection conn, InputStream stream, String actualUrl,
+                                  boolean trustedOriginForTest, boolean zcodePlan) throws IOException {
         int status = conn.getResponseCode();
         if (stream == null || !applicable(actualUrl, status, conn.getContentType(),
-                conn.getContentEncoding(), trustedOriginForTest)) {
+                conn.getContentEncoding(), trustedOriginForTest, zcodePlan)) {
             return new Result(stream, status, null, null, false);
         }
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
@@ -62,17 +74,19 @@ final class ZhipuEnvelope {
         InputStream replay = new SequenceInputStream(new ByteArrayInputStream(prefix), stream);
         if (prefix.length > LIMIT) return new Result(replay, status, null, null, false);
         try {
-            JSONTokener tokener = new JSONTokener(new String(prefix, StandardCharsets.UTF_8));
+            String text = new String(prefix, StandardCharsets.UTF_8);
+            JSONTokener tokener = new JSONTokener(text);
             Object parsed = tokener.nextValue();
             if (!(parsed instanceof JSONObject) || tokener.nextClean() != 0)
                 return new Result(replay, status, null, null, false);
             JSONObject obj = (JSONObject) parsed;
             JSONObject nested=obj.optJSONObject("error");
-            if (!Boolean.FALSE.equals(obj.opt("success")) && nested==null)
-                return new Result(replay, status, null, null, false);
             // An error envelope must never replace a normal model message or choices.
             if(obj.has("choices") || obj.has("content") || obj.has("output"))return new Result(replay,status,null,null,false);
-            Object rawCode = nested==null?obj.opt("code"):nested.opt("code");
+            String quotaCode = zcodePlan ? ZCodeGift.embeddedQuotaCode(text) : null;
+            if (quotaCode == null && !Boolean.FALSE.equals(obj.opt("success")) && nested==null)
+                return new Result(replay, status, null, null, false);
+            Object rawCode = quotaCode != null ? quotaCode : nested==null?obj.opt("code"):nested.opt("code");
             int number = 0;
             if (rawCode instanceof String || rawCode instanceof Number) {
                 try { number = Integer.parseInt(rawCode.toString()); } catch (NumberFormatException ignored) { }
@@ -88,17 +102,22 @@ final class ZhipuEnvelope {
             String json = new JSONObject().put("error", error).toString();
             InputStream adapted = new SequenceInputStream(
                     new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8)), stream);
-            return new Result(adapted, codeStatus(number), json, code, true);
+            return new Result(adapted, quotaCode != null ? 429 : codeStatus(number), json, code, true, quotaCode != null);
         } catch (Exception ignored) {
             return new Result(replay, status, null, null, false);
         }
     }
 
     static boolean applicable(String url, int status, String ct, String encoding, boolean trusted) {
+        return applicable(url, status, ct, encoding, trusted, false);
+    }
+
+    private static boolean applicable(String url, int status, String ct, String encoding, boolean trusted, boolean zcodePlan) {
         if (status < 200 || status >= 300 || ct == null) return false;
         String type = ct.toLowerCase(Locale.ROOT);
         if (!type.contains("json") || type.contains("event-stream")) return false;
         if (encoding != null && !encoding.trim().isEmpty() && !encoding.trim().equalsIgnoreCase("identity")) return false;
+        if (zcodePlan) return true; // inspectZCodePlan already validated the official plan route.
         try {
             URI uri = new URI(url);
             String host = uri.getHost();

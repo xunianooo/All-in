@@ -1625,6 +1625,13 @@ public class LoginActivity extends Activity {
                 return true;
             }
 
+            if (res.optBoolean("retrySave")) {
+                final String detail = res.optString("error");
+                postLoginUi(() -> {
+                    if (generation == zcodeGeneration) subtitleView.setText(detail);
+                });
+                return false;
+            }
             if ("failed".equals(status) || "no-plan".equals(status) || "duplicate".equals(status)
                     || (!res.optBoolean("ok", true) && status.isEmpty())) {
                 isPolling = false;

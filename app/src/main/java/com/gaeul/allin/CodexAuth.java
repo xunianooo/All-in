@@ -107,12 +107,14 @@ public class CodexAuth {
      */
     public interface RefreshCommit { void commit(SignInInfo before, SignInInfo candidate) throws Exception; }
     public interface RefreshGuard { boolean beforeRefresh(String reason); }
+    interface RefreshWire { void exchange(SignInInfo candidate, String reason) throws Exception; }
     public static final class RefreshCommitFailure extends RuntimeException {
         RefreshCommitFailure() { super("Codex credential commit failed"); }
     }
     public static class SignInInfo {
         public transient RefreshCommit refreshCommit;
         public transient RefreshGuard beforeRefresh;
+        transient RefreshWire refreshWire;
         public String idToken = "";
         public String accessToken = "";
         public String refreshToken = "";
@@ -189,9 +191,14 @@ public class CodexAuth {
      * 从输入的原始文本（JSON 或 Token 文本）解析并生成 SignInInfo。
      */
     public static SignInInfo parseCredentials(String raw) throws Exception {
+        return parseCredentials(raw, null);
+    }
+
+    static SignInInfo parseCredentials(String raw, RefreshWire refreshWire) throws Exception {
         if (raw == null) throw new IllegalArgumentException("凭据文本为空");
         String text = raw.trim();
         SignInInfo info = new SignInInfo();
+        info.refreshWire = refreshWire;
 
         if (text.startsWith("{") && text.endsWith("}")) {
             JSONObject json = new JSONObject(text);
@@ -433,7 +440,10 @@ public class CodexAuth {
             }
             if (cached != null) cached.apply(candidate);
             else {
-                try { refreshTokenExchange(candidate, reason); }
+                try {
+                    if (info.refreshWire == null) refreshTokenExchange(candidate, reason);
+                    else info.refreshWire.exchange(candidate, reason);
+                }
                 catch (RefreshFailure rf) { throw rf; }
                 catch (Exception failure) {
                     throw new RefreshFailure(0, "", "send_or_read", "Codex 令牌刷新失败：网络或响应错误", failure);
@@ -448,7 +458,7 @@ public class CodexAuth {
     }
     static volatile CatalogConnectionFactory refreshConnectionFactoryForTests;
 
-    private static void refreshTokenExchange(SignInInfo info, String reason) throws Exception {
+    static void refreshTokenExchange(SignInInfo info, String reason) throws Exception {
         if (info.refreshToken == null || info.refreshToken.isEmpty()) {
             throw new IllegalStateException("无可用的 refresh_token，无法续期");
         }
@@ -463,6 +473,7 @@ public class CodexAuth {
         try {
             CatalogConnectionFactory testFactory = refreshConnectionFactoryForTests;
             conn = testFactory != null ? testFactory.open(TOKEN_URL) : openHttp(TOKEN_URL);
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setConnectTimeout(15000);
@@ -472,23 +483,31 @@ public class CodexAuth {
             conn.setRequestProperty("originator", ORIGINATOR);
             conn.setRequestProperty("User-Agent", USER_AGENT);
 
-            OutputStream os = conn.getOutputStream();
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            conn.connect();
             sent = true;
-            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            os.flush();
-            os.close();
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+                os.flush();
+            }
 
             int code = conn.getResponseCode();
             InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            if (is != null) {
+            if (is != null) try (InputStream response = is) {
                 byte[] buf = new byte[2048];
                 int n;
-                while ((n = is.read(buf)) != -1 && bos.size() < 262144) bos.write(buf, 0, n);
-                is.close();
+                while ((n = response.read(buf)) != -1) {
+                    if (n > 262144 - bos.size()) throw new IOException("Codex refresh response too large");
+                    bos.write(buf, 0, n);
+                }
+                int length = conn.getContentLength();
+                if (length >= 0 && length != bos.size()) throw new IOException("Incomplete Codex refresh response");
             }
 
-            String resStr = bos.toString("UTF-8");
+            String resStr = StandardCharsets.UTF_8.newDecoder()
+                    .decode(java.nio.ByteBuffer.wrap(bos.toByteArray())).toString();
             if (code != 200) {
                 String errCode = RefreshFailure.parseErrorCode(resStr);
                 String msg = errCode.isEmpty()
@@ -498,17 +517,23 @@ public class CodexAuth {
             }
 
             JSONObject res;
-            try { res = new JSONObject(resStr); }
-            catch (Exception badJson) {
+            try {
+                new BoundedStrictJson(resStr).run();
+                res = new JSONObject(resStr);
+            } catch (Exception badJson) {
                 throw new RefreshFailure(code, "", "parse_response", "Codex 令牌刷新失败：响应非 JSON", badJson);
             }
-            String newAcc = res.optString("access_token", "");
-            if (newAcc.isEmpty()) {
+            Object newAcc = res.opt("access_token");
+            if (!(newAcc instanceof String) || ((String) newAcc).trim().isEmpty()) {
                 throw new RefreshFailure(code, "", "parse_response", "刷新响应中缺少 access_token", null);
             }
-            info.accessToken = newAcc;
-            String newRef = res.optString("refresh_token", "");
-            if (!newRef.isEmpty()) info.refreshToken = newRef;
+            Object newRef = res.opt("refresh_token");
+            if (res.has("refresh_token")
+                    && (!(newRef instanceof String) || ((String) newRef).trim().isEmpty())) {
+                throw new RefreshFailure(code, "", "parse_response", "刷新响应中 refresh_token 无效", null);
+            }
+            info.accessToken = (String) newAcc;
+            if (newRef != null) info.refreshToken = (String) newRef;
             String newId = res.optString("id_token", "");
             if (!newId.isEmpty()) info.idToken = newId;
             long expiresInSec = res.optLong("expires_in", 0L);
@@ -571,9 +596,17 @@ public class CodexAuth {
         public String state = "";
         public String authUrl = "";
         public long createdAt = 0;
-        public String status = "pending"; // pending / done / failed
-        public SignInInfo result = null;
+        public volatile String status = "pending"; // pending / done / failed
+        String account = "";
+        String plan = "";
         public String error = "";
+
+        void complete(SignInInfo info) {
+            account = info.email;
+            plan = info.planType;
+            verifier = "";
+            status = "done";
+        }
     }
 
     private static String base64UrlEncode(byte[] bytes) {

@@ -8298,7 +8298,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
   <script>
     // 基础主机前缀：如果是 file:/// 协议，请求指向 http://127.0.0.1:3425
     const API_BASE = (location.protocol === 'file:' || location.origin === 'null') ? 'http://127.0.0.1:3425' : '';
-    // Android 7.0 (API 24) Chrome 53-69 WebView 兼容垫片（Chrome 84+ 自动跳过）
+    // Android 7.0 (API 24) Chromium 69 WebView 兼容垫片（原生支持时自动跳过）
     if (typeof Animation === 'function' && !('finished' in Animation.prototype)) {
       Object.defineProperty(Animation.prototype, 'finished', {
         configurable: true,
@@ -9482,6 +9482,9 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           if (d.ok && d.status === 'done') {
             clearInterval(timer);
             await finishCodexLogin();
+          } else if (d.status === 'failed') {
+            clearInterval(timer);
+            showToast(errText(d.error,'Codex 授权失败'));
           }
         } catch (ignored) {}
       }, 3000);
@@ -11132,7 +11135,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     const exposedOpen = new Set();   // 当前页面的展开状态
     let exposedDomSections = new Map();
 
-    async function loadExposed() {
+    async function loadExposed(syncGroupPolicy) {
       if (exposedSaving) return;
       const request = ++exposedReadSequence, edit = exposedEditSequence;
       const state = document.getElementById('exposed-state');
@@ -11142,6 +11145,10 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         const d = await res.json();
         if (!d.ok) throw new Error(d.error || '读取失败');
         if (request !== exposedReadSequence || exposedSaving) return;
+        if (syncGroupPolicy && appConfig) {
+          appConfig.exposed = { enabled: !!d.enabled, items: Array.isArray(d.items) ? d.items : [] };
+          if (typeof renderPingProviders === 'function') renderPingProviders(true);
+        }
         if (edit !== exposedEditSequence) { if (state) state.innerText = '本地选择已更改，尚未保存'; return; }
         exposedData = d;
         exposedSel = new Set(Array.isArray(d.items) ? d.items : []);
@@ -16637,7 +16644,9 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       }
     }
 
+    let routingGroupTogglePending = false;
     function isRoutingGroupsEnabled() {
+      if (routingGroupTogglePending) return false;
       if (typeof window !== 'undefined' && typeof window.__routingGroupsEnabled === 'boolean') {
         return window.__routingGroupsEnabled;
       }
@@ -16669,6 +16678,8 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       if (locked && typeof routePickerGroupIdx !== 'undefined' && routePickerGroupIdx !== null && typeof closeRoutePickerSheet === 'function') {
         closeRoutePickerSheet();
       }
+      if (locked && typeof routeRenameTargetGid !== 'undefined' && routeRenameTargetGid !== null
+          && typeof closeRouteRenameModal === 'function') closeRouteRenameModal();
     }
 
     function enableRoutingGroupsFromHint() {
@@ -16711,7 +16722,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           ? '客户端可使用 <code>group/组id</code> 自动故障转移'
           : '当前仅支持 <code>provider/model</code> 直接选模';
         if (typeof window !== 'undefined') window.__routingGroupsEnabled = !!d.enabled;
-        syncRoutingGroupsLock(!!d.enabled);
+        syncRoutingGroupsLock(!!d.enabled && !routingGroupTogglePending);
         if (typeof document.querySelectorAll === 'function') {
           document.querySelectorAll('#groups-container .route-card').forEach(c => c.classList.toggle('dimmed', !d.enabled));
         }
@@ -16736,6 +16747,11 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     }
 
     async function setGroupsEnabled(on) {
+      if (routingGroupTogglePending) return false;
+      const toggle = document.getElementById('groups-enabled');
+      routingGroupTogglePending = true;
+      if (toggle) toggle.disabled = true;
+      syncRoutingGroupsLock(false);
       routingRevision++;
       routingWrites++;
       let applied = false;
@@ -16747,12 +16763,19 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         });
         const d = await res.json();
         applied = res.ok && d.ok === true && d.enabled === !!on;
+        if (applied) window.__routingGroupsEnabled = !!d.enabled;
         showToast(applied ? ('路由组已' + (on ? '启用' : '关闭')) : ('设置失败: ' + errText(d.error)));
         await loadConfig();
         if (applied && typeof syncGroupModelSurfacesAfterChange === 'function') syncGroupModelSurfacesAfterChange();
       } catch (e) {
         showToast('设置失败: ' + e.message);
       } finally { routingWrites--; routingRevision++; }
+      routingGroupTogglePending = false;
+      if (toggle) {
+        toggle.disabled = false;
+        if (typeof window.__routingGroupsEnabled === 'boolean') toggle.checked = window.__routingGroupsEnabled;
+      }
+      syncRoutingGroupsLock(isRoutingGroupsEnabled());
       if (!routingWrites) await loadRoutingState();
       return applied && window.__routingGroupsEnabled === !!on;
     }
@@ -16942,6 +16965,13 @@ function openCustomEditor(id='') {
     if(signature!==JSON.stringify(connectionDraft()))throw new Error('地址或认证已经改变，旧查询结果已丢弃，请重新拉取');
     if(!response.ok||result.ok!==true)throw new Error(errText(result.error,'模型目录读取失败'));
     if(result.providerId!==p.id||result.saved!==false||!Array.isArray(result.models)||result.models.some(m=>typeof m!=='string'||!m.trim())||result.models.length>2000)throw new Error('模型目录回执格式无效，原勾选保留');
+    if(result.complete===false){
+      const merged=Array.from(new Set([...candidateIds,...result.models]));
+      if(merged.length>2000)throw new Error('候选目录超过 2000 个，原候选与勾选保留');
+      candidateIds=merged;modelPage=0;drawModels();
+      modelStatus.textContent+='（部分凭据目录未能核实，原候选与勾选已保留）';
+      customEditorMotion.reveal(chips);return;
+    }
     const fresh=Array.from(new Set(result.models));const freshSet=new Set(fresh);let pruned=0;for(const m of Array.from(selectedModels)){if(!freshSet.has(m)){selectedModels.delete(m);pruned++;}}candidateIds=fresh;modelPage=0;drawModels();if(pruned>0){modelStatus.textContent+='（本次已清除 '+pruned+' 个上游已下线旧模型）';showToast('已重新拉取 '+fresh.length+' 个云端模型，已自动清除 '+pruned+' 个已下线旧模型');}customEditorMotion.reveal(chips);
   }catch(error){if(customEditor===editor&&serial===previewSerial)modelStatus.textContent=error.name==='AbortError'?'查询已取消，原勾选保留':error.message;}
   finally{if(customEditor===editor&&serial===previewSerial)fetchModels.disabled=false;}};
@@ -19878,11 +19908,12 @@ async function removeCustomProvider(id) {
       if (typeof gatewayAccessPolicyChanged === 'function') {
         try { gatewayAccessPolicyChanged(); } catch (_) {}
       }
-      if (typeof renderPingProviders === 'function') {
+      const exposed = appConfig && appConfig.exposed;
+      if ((!exposed || !exposed.enabled || typeof loadExposed !== 'function') && typeof renderPingProviders === 'function') {
         try { renderPingProviders(true); } catch (_) {}
       }
       if (typeof loadExposed === 'function') {
-        try { loadExposed(); } catch (_) {}
+        try { loadExposed(true); } catch (_) {}
       }
       if (typeof loadEtaCard === 'function') {
         try { loadEtaCard(); } catch (_) {}
@@ -19993,6 +20024,7 @@ async function removeCustomProvider(id) {
         routeRestoreConfirmedDraft(prevGroups);
         const serverSig = JSON.stringify(routeCloneGroups(serverGroups));
         const applied = serverSig === attemptedSig;
+        if (applied || serverSig !== JSON.stringify(routeCloneGroups(prevGroups))) syncGroupModelSurfacesAfterChange();
         showToast(applied ? '网络波动，核对服务端已生效' : '网络结果不明，核对服务端未保存，已回退');
         return { ok: applied, outcome: applied ? 'confirmed' : 'readback_rollback' };
       }
@@ -20070,6 +20102,7 @@ async function removeCustomProvider(id) {
           routeSyncUncertain = false;
           groupWriteRevision++;
           routeRestoreConfirmedDraft(prevGroups);
+          if (wasUncertain) syncGroupModelSurfacesAfterChange();
           prevGroups = routeCloneGroups(groupDraft);
         }
         const queuedBatch = routePendingMutations.slice(0, queuedBefore);
@@ -20248,10 +20281,19 @@ async function removeCustomProvider(id) {
       }, o);
     }
 
+    // GatewayServer validates BMP letters, decimal digits, and _.-.
+    let routeGroupInvalidIdChars;
+    try {
+      routeGroupInvalidIdChars = new RegExp('[^\\p{L}\\p{Nd}_.-]', 'gu');
+    } catch (_) {
+      routeGroupInvalidIdChars = /[^0-9A-Za-z\u3041-\u3096\u30A1-\u30FA\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7A3_.-]/g;
+    }
+
     function deriveGroupIdFromName(name, draft, currentId) {
       const cleaned = String(name || '').trim()
         .replace(/\s+/g, '-')
-        .replace(/[^0-9a-zA-Z\u00C0-\u024F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF_.-]/g, '')
+        .replace(/[\uD800-\uDFFF]/g, '')
+        .replace(routeGroupInvalidIdChars, '')
         .replace(/-+/g, '-')
         .replace(/^[-.]+|[-.]+$/g, '');
       if (!cleaned || cleaned === '.' || cleaned === '..') return currentId || 'group';
@@ -20395,6 +20437,7 @@ async function removeCustomProvider(id) {
     }
 
     async function submitRouteRenameModal(btn, ev) {
+      if (!isRoutingGroupsEnabled()) return;
       if (btn && typeof permBtnRipple === 'function') permBtnRipple(btn, ev);
       const gid = routeRenameTargetGid;
       const inp = document.getElementById('route-rename-input');

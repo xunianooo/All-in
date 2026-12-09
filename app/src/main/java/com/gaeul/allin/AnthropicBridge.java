@@ -668,7 +668,7 @@ final class AnthropicBridge {
             out.put("model", model);
 
             JSONArray content = new JSONArray();
-            if (openai.has("error")) throw new IllegalArgumentException("Upstream returned an error");
+            if (openai.has("error") && !openai.isNull("error")) throw new IllegalArgumentException("Upstream returned an error");
             String finish;
 
             JSONArray choices = openai.optJSONArray("choices");

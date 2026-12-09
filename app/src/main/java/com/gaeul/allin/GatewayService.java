@@ -582,6 +582,9 @@ public class GatewayService extends Service {
             GatewayServer candidate = null;
             boolean published = false;
             try {
+                noteStartupStep("backupRestore");
+                recoverPendingBackup(this);
+                noteStartupStep("plan");
                 candidate = createGatewayServer(this);
                 candidate.setRequestActivityListener(this::onGatewayRequestActivity);
                 if (disposed || !isGatewayEnabled(this)) return;
@@ -1115,6 +1118,12 @@ public class GatewayService extends Service {
     }
 
     /** Native account-only transfer shares the engine and mutation locks with refresh/backup. */
+    private static void recoverPendingBackup(Context context) throws Exception {
+        java.io.File directory = context.getFilesDir();
+        BackupRestoreTransaction.recoverPending(new java.io.File(directory, "config.json"),
+                new java.io.File(directory, "config-rollback.aibk"));
+    }
+
     static AccountTransferPlan.Backend accountTransferBackend(final Context context) {
         final Context app=context.getApplicationContext();
         return new AccountTransferPlan.Backend() {
@@ -1125,6 +1134,7 @@ public class GatewayService extends Service {
                     GatewayServer own=owner==null?null:owner.server;
                     if(own!=null)return own.accountTransferSnapshot();
                     if(isGatewayEnabled(app))throw new java.io.IOException("网关尚未就绪，请稍后再试");
+                    recoverPendingBackup(app);
                     return BackupFiles.readFile(new java.io.File(app.getFilesDir(),"config.json"),AccountTransferCodec.MAX_BYTES);
                 }
             }
@@ -1158,13 +1168,20 @@ public class GatewayService extends Service {
                     GatewayServer own=owner==null?null:owner.server;
                     if(own!=null)return own.commitAccountTransfer(expectedHash,document,selected,updates,now);
                     if(isGatewayEnabled(app))throw new java.io.IOException("网关尚未就绪，请稍后重新预览");
+                    recoverPendingBackup(app);
                     java.io.File file=new java.io.File(app.getFilesDir(),"config.json");
                     byte[] before=BackupFiles.readFile(file,AccountTransferCodec.MAX_BYTES);
                     if(!java.security.MessageDigest.isEqual(expectedHash,AccountTransferCodec.digest(before)))
                         throw new java.io.IOException("预览后配置已变化，未导入，请重新选择文件");
                     AccountTransferPlan.Result result=AccountTransferPlan.merge(new com.gaeul.allin.json.JSONObject(
                             new String(before,java.nio.charset.StandardCharsets.UTF_8)),document,selected,updates,now);
-                    if(result.changed)AtomicConfigFile.write(file,result.config.toString(2));
+                    if (result.changed) {
+                        boolean writeThrough = AtomicConfigFile.writeFence(file, result.config.toString(2));
+                        try { GatewayServer.syncCredentialDirectory(file.getAbsoluteFile().getParentFile(), writeThrough); }
+                        catch (java.io.IOException | RuntimeException notConfirmed) {
+                            result.summary.put("persistenceUnconfirmed", true);
+                        }
+                    }
                     return result.summary;
                 }
             }
@@ -1186,6 +1203,7 @@ public class GatewayService extends Service {
                     GatewayService s = current;
                     if (PENDING_STOPS.get() != 0) throw new IllegalStateException("gateway stopping");
                     GatewayServer own = s == null ? null : s.server;
+                    recoverPendingBackup(app);
                     return own != null ? own.backupDurableConfig() : BackupFiles.readFile(
                             new java.io.File(app.getFilesDir(), "config.json"), EncryptedConfigBackup.MAX_CONFIG_BYTES);
                 }

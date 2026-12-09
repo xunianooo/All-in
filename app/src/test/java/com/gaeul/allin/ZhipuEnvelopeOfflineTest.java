@@ -45,6 +45,18 @@ public final class ZhipuEnvelopeOfflineTest {
         check(adapted.adapted && adapted.status == 401 && "1000".equals(adapted.code));
         check(adapted.errorBody.contains("bad") && !adapted.errorBody.contains("secret"));
         check(Arrays.equals(bytes(adapted.errorBody), read(adapted.body))); adapted.body.close(); check(original.closed);
+        String plan = "https://api.z.ai/api/coding/paas/v4/chat/completions";
+        String nestedQuota = "{\"error\":{\"code\":1005,\"message\":\"exceed quota limit\"}}";
+        try (InputStream json = new Tracked(bytes(nestedQuota))) {
+            ZhipuEnvelope.Result ordinary = ZhipuEnvelope.inspect(new Conn(), json, plan);
+            check(ordinary.adapted && ordinary.status == 401 && !ordinary.modelQuota);
+        }
+        for (String quota : new String[]{nestedQuota, "{\"code\":1005,\"msg\":\"exceed quota limit\"}"}) {
+            try (InputStream json = new Tracked(bytes(quota))) {
+                ZhipuEnvelope.Result standard = ZhipuEnvelope.inspectZCodePlan(new Conn(), json, plan);
+                check(standard.adapted && standard.status == 429 && standard.modelQuota && "1005".equals(standard.code));
+            }
+        }
         int[][] mapping = {{999,502},{1000,401},{1005,401},{1006,502},{1113,429},{1210,400},{1219,400},{1220,403},{1229,400},{1230,502},{1261,400},{1301,400},{1302,429},{1399,429},{1400,502}};
         for (int[] entry : mapping) check(ZhipuEnvelope.codeStatus(entry[0]) == entry[1]);
         String[] bad = {"https://open.bigmodel.cn.evil.com/api/v1", "https://api.z.ai.evil/api/v1", "https://api.z.ai/api/paas/v4/chat/completions", "https://api.z.ai/api/v1/other", "https://api.z.ai/api/monitoring"};

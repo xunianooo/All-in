@@ -70,6 +70,14 @@ public class ZCodeAuth {
         public long intervalMs;
         public long deadline;
         public String authorizeUrl;
+        PollResult ready;
+        JSONObject receipt;
+
+        void complete(JSONObject response) {
+            ready = null;
+            pollAuth = "";
+            receipt = response;
+        }
     }
 
     /** signedIn 的产物 */
@@ -159,10 +167,12 @@ public class ZCodeAuth {
         }
     }
 
+    static Flow loginFlow(String flowId) {
+        synchronized (FLOWS) { return FLOWS.get(flowId); }
+    }
+
     static boolean hasFlowForTests(String flowId) {
-        synchronized (FLOWS) {
-            return FLOWS.containsKey(flowId);
-        }
+        return loginFlow(flowId) != null;
     }
 
     static void clearFlowsForTests() {
@@ -595,6 +605,7 @@ public class ZCodeAuth {
             return out;
         }
 
+        if (f.ready != null) return f.ready;
         JSONObject data;
         try {
             data = transport.poll(f);
@@ -672,7 +683,7 @@ public class ZCodeAuth {
             out.signIn = si;
             out.status = "ready";
             out.access = first(si.key, si.initialPat, si.jwt);
-            synchronized (FLOWS) { FLOWS.remove(flowId); }
+            f.ready = out;
         } catch (Exception e) {
             synchronized (FLOWS) { FLOWS.remove(flowId); }
             out.status = "failed";

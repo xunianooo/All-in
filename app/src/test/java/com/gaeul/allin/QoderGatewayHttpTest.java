@@ -172,7 +172,20 @@ public final class QoderGatewayHttpTest {
                 .put("groups", new JSONArray().put(new JSONObject().put("id", "qoder-test-group").put("strategy", "order")
                         .put("targets", new JSONArray().put("qoder_cn/fixture-model").put("qoder-test-backup/fixture-model"))));
     }
+    static HttpURLConnection queueFixture(String url) throws IOException {
+        boolean finish = url.contains("/ask/finish");
+        if (!finish && !url.contains("/ask/queue/status")) return null;
+        return new HttpURLConnection(new URL(url)) {
+            @Override public void connect() { }
+            @Override public void disconnect() { }
+            @Override public boolean usingProxy() { return false; }
+            @Override public int getResponseCode() { return finish ? 204 : 404; }
+            @Override public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+            @Override public InputStream getInputStream() { return new ByteArrayInputStream(new byte[0]); }
+        };
+    }
     private static final class Gateway extends NanoHTTPD implements AutoCloseable {
+        final AtomicInteger finishCalls = new AtomicInteger();
         final GatewayServer inner;
         final File configFile;
         Gateway(JSONObject config, Upstream qoder) throws Exception { this(config, qoder, null); }
@@ -186,6 +199,11 @@ public final class QoderGatewayHttpTest {
             Field f = GatewayServer.class.getDeclaredField("groupTurns"); f.setAccessible(true);
             f.set(inner, new ConcurrentHashMap<String, Integer>());
             inner.setQoderConnectionsForTests(url -> {
+                HttpURLConnection queue = queueFixture(url);
+                if (queue != null) {
+                    if (url.contains("/ask/finish")) finishCalls.incrementAndGet();
+                    return queue;
+                }
                 boolean renew = url != null && url.contains("/deviceToken/refresh");
                 if (renew && renewal == null) throw new IOException("this case has no sign-in to renew");
                 return (HttpURLConnection) new URL(renew ? renewal.url() : qoder.url()).openConnection(Proxy.NO_PROXY);
@@ -291,6 +309,7 @@ public final class QoderGatewayHttpTest {
             check(backup.calls.get() == 0, name + " unexpected fallback");
             check(!rest.containsKey(key), name + " changed cooldown");
             if (queue) {
+                check(gateway.finishCalls.get() == 1, name + " queue refusal released once");
                 check(r.retry != null, name + " missing Retry-After");
                 int retry = Integer.parseInt(r.retry); check(retry >= 1 && retry <= 3600, name + " unbounded retry=" + retry);
                 JSONArray recent=UsageLedger.summary(1,"model").getJSONArray("recent");
@@ -1229,10 +1248,12 @@ public final class QoderGatewayHttpTest {
 
         // Single-target direct qoder_cn/fixture-model hitting 10605 polls queue/status, resends under the
         // same request_set_id with a fresh request_id/chat_record_id, succeeds 200, and calls ask/finish.
-        singleTargetQueueWaitAndLeaseRelease();
+        singleTargetQueueWaitAndLeaseRelease(false, false);
+        singleTargetQueueWaitAndLeaseRelease(true, false);
+        singleTargetQueueWaitAndLeaseRelease(false, true);
     }
 
-    private static void singleTargetQueueWaitAndLeaseRelease() throws Exception {
+    private static void singleTargetQueueWaitAndLeaseRelease(boolean rejectedResend, boolean frozenP4) throws Exception {
         final java.util.concurrent.atomic.AtomicInteger chatCalls = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger statusCalls = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger finishCalls = new java.util.concurrent.atomic.AtomicInteger();
@@ -1245,7 +1266,9 @@ public final class QoderGatewayHttpTest {
             String reqStr = new String(reqBytes, "UTF-8");
             if (path.contains("/ask/queue/status")) {
                 int n = statusCalls.incrementAndGet();
-                String body = n == 1
+                String body = frozenP4
+                        ? "{\"data\":{\"isQueued\":true,\"serviceAvailable\":false,\"retryAfterSeconds\":60,\"queueCount\":1,\"queueType\":\"p4\",\"subCode\":\"RESOURCE_LIMIT\"}}"
+                        : n == 1
                         ? "{\"data\":{\"isQueued\":true,\"serviceAvailable\":false,\"retryAfterSeconds\":0.5,\"queueCount\":2,\"queueType\":\"p3\"}}"
                         : "{\"data\":{\"isQueued\":false,\"serviceAvailable\":true,\"retryAfterSeconds\":0,\"queueCount\":0,\"queueType\":\"p3\"}}";
                 byte[] out = body.getBytes("UTF-8");
@@ -1272,6 +1295,13 @@ public final class QoderGatewayHttpTest {
                 byte[] out = "\uFEFF{\"code\":10605,\"queue\":{\"isQueued\":true,\"retryAfterSeconds\":0.5,\"queueType\":\"p3\",\"modelKey\":\"fixture-model\"}}".getBytes("UTF-8");
                 ex.getResponseHeaders().set("Content-Type", "application/json");
                 ex.sendResponseHeaders(403, out.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(out); }
+                return;
+            }
+            if (rejectedResend) {
+                byte[] out = "{\"code\":406}".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(406, out.length);
                 try (OutputStream os = ex.getResponseBody()) { os.write(out); }
                 return;
             }
@@ -1312,20 +1342,30 @@ public final class QoderGatewayHttpTest {
             int code = c.getResponseCode();
             String resp = new String((code >= 400 ? c.getErrorStream() : c.getInputStream()).readAllBytes(), "UTF-8");
             c.disconnect();
-            check(code == 200 && resp.contains("queued-ok"), "direct qoder 10605 queue wait succeeds: status=" + code + " body=" + resp);
-            check(chatCalls.get() == 2, "direct qoder 10605 resends once after queue ready; chatCalls=" + chatCalls.get());
-            check(statusCalls.get() == 2, "queue/status polled until ready; statusCalls=" + statusCalls.get());
             check(finishCalls.get() == 1, "ask/finish released queue lease; finishCalls=" + finishCalls.get());
-            check(chatBodies.size() == 2 && chatBodies.get(0).getString("request_set_id").equals(chatBodies.get(1).getString("request_set_id")),
-                    "queue resend preserves request_set_id");
-            check(!chatBodies.get(0).getString("request_id").equals(chatBodies.get(1).getString("request_id"))
-                    && chatBodies.get(1).getString("request_id").equals(chatBodies.get(1).getString("chat_record_id")),
-                    "queue resend rotates request_id and chat_record_id");
             check(finishPayload.get() != null
                     && chatBodies.get(0).getString("request_set_id").equals(finishPayload.get().optString("request_set_id"))
                     && "fixture-model".equals(finishPayload.get().optString("model_key"))
                     && "fixture-uid".equals(finishPayload.get().optString("user_id")),
                     "ask/finish payload matches request_set_id, model_key and user_id");
+            if (frozenP4) {
+                check(code == 503 && resp.contains("p4") && resp.contains("RESOURCE_LIMIT"),
+                        "frozen p4 returns queue diagnostics: status=" + code + " body=" + resp);
+                check(chatCalls.get() == 1 && statusCalls.get() == 1, "frozen p4 gives up after the first status");
+                return;
+            }
+            if (rejectedResend) {
+                check(code == 400 && resp.contains("content_filter"), "retry refusal remains the final status");
+            } else {
+                check(code == 200 && resp.contains("queued-ok"), "direct qoder 10605 queue wait succeeds: status=" + code + " body=" + resp);
+            }
+            check(chatCalls.get() == 2, "direct qoder 10605 resends once after queue ready; chatCalls=" + chatCalls.get());
+            check(statusCalls.get() == 2, "queue/status polled until ready; statusCalls=" + statusCalls.get());
+            check(chatBodies.size() == 2 && chatBodies.get(0).getString("request_set_id").equals(chatBodies.get(1).getString("request_set_id")),
+                    "queue resend preserves request_set_id");
+            check(!chatBodies.get(0).getString("request_id").equals(chatBodies.get(1).getString("request_id"))
+                    && chatBodies.get(1).getString("request_id").equals(chatBodies.get(1).getString("chat_record_id")),
+                    "queue resend rotates request_id and chat_record_id");
         } finally {
             if (gw != null) gw.stop();
             srv.stop(0);

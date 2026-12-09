@@ -79,6 +79,7 @@ const scripts=[
   "tests/dashboard-csv-export.cjs",
   "tests/dashboard-root-keepalive.cjs",
   "tests/dashboard-api24-webview-compat.cjs",
+  "tests/dashboard-bridge-retry.cjs",
   "tests/dashboard-bugfix-255.cjs",
   "tests/dashboard-group-custom-name.cjs"
 ];

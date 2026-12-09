@@ -89,6 +89,23 @@ public final class Audit53RoutingRegressionTest {
             }
         }
     }
+    static void copilotDoesNotReplayAmbiguousFailures() throws Exception {
+        for (int status : new int[]{400, 500}) {
+            reset();
+            GatewayServer gateway = ResponsesGatewayOfflineTest.gateway(1);
+            ResponsesGatewayOfflineTest.config(gateway).getJSONArray("providers")
+                    .getJSONObject(0).put("id", "github-copilot");
+            String code = status == 500 ? "unsupported_api_for_model" : "internal_error";
+            String error = new JSONObject().put("error", new JSONObject().put("code", code)
+                    .put("message", "diagnostic mentions unsupported_api_for_model")).toString();
+            Audit53NativeLifecycleTest.Conn first = new Audit53NativeLifecycleTest.Conn(error, false, status);
+            gateway.setVendorConnectionsForTests(url -> first);
+            try (NanoHTTPD.Response response = gateway.serve(ResponsesGatewayOfflineTest.session(
+                    VendorPolicyGatewayHttpTest.body("github-copilot/m", false).toString(), "secret", "/v1/chat/completions"))) {
+                check(response.getStatus().getRequestStatus() == status, "Copilot replayed ambiguous " + status);
+            }
+        }
+    }
     static void cancellation()throws Exception{
         for(boolean sourceError:new boolean[]{false,true}){reset();UsageLedger.Row row=new UsageLedger.Row();row.requestId="synthetic-stream";
             InputStream source=sourceError?new InputStream(){public int read()throws IOException{throw new IOException("synthetic source error");}}:new ByteArrayInputStream((GatewayStreamReadOfflineTest.content("partial")+GatewayStreamReadOfflineTest.done()).getBytes(StandardCharsets.UTF_8));
@@ -123,7 +140,7 @@ public final class Audit53RoutingRegressionTest {
     }
     public static void main(String[] args)throws Exception{
         Path root=Files.createTempDirectory("audit53-routing-");UsageLedger.init(root.toFile());
-        try{run("quota fallback",Audit53RoutingRegressionTest::quotaFallback);run("raccoon readmission",Audit53RoutingRegressionTest::raccoonReadmission);run("copilot adoption",Audit53RoutingRegressionTest::copilotOldConnection);run("WorkBuddy estimates",Audit53RoutingRegressionTest::workbuddyEstimate);run("cancellation",Audit53RoutingRegressionTest::cancellation);
+        try{run("quota fallback",Audit53RoutingRegressionTest::quotaFallback);run("raccoon readmission",Audit53RoutingRegressionTest::raccoonReadmission);run("copilot adoption",Audit53RoutingRegressionTest::copilotOldConnection);run("copilot refusal contract",Audit53RoutingRegressionTest::copilotDoesNotReplayAmbiguousFailures);run("WorkBuddy estimates",Audit53RoutingRegressionTest::workbuddyEstimate);run("cancellation",Audit53RoutingRegressionTest::cancellation);
             if(args.length==0)run("helpers",()->helpers(root));
             System.out.println("Audit53RoutingRegressionTest checks="+checks+" failures="+failures.size());if(!failures.isEmpty())throw new AssertionError(String.join("; ",failures));
         }finally{UsageLedger.setHooks(null);GatewayStreamReadOfflineTest.closeLedger();NetworkPolicy.configure(null);try(java.util.stream.Stream<Path> s=Files.walk(root)){for(Path p:(Iterable<Path>)s.sorted(Comparator.reverseOrder())::iterator)Files.deleteIfExists(p);}}

@@ -31,10 +31,16 @@ public final class TraeAccounts {
         return lease(id, store, network, request, force, null);
     }
     public JSONObject lease(String id, Store store, NetworkPolicy.Snapshot network, RequestContext request, boolean force, String failedToken) throws Exception {
+        return lease(id, store, network, request, force, failedToken, 0L);
+    }
+    JSONObject lease(String id, Store store, NetworkPolicy.Snapshot network, RequestContext request, boolean force,
+                     String failedToken, long expectedRevision) throws Exception {
         if(id==null || id.isEmpty() || store==null) throw new IllegalArgumentException("invalid_account");
         synchronized(lock(id)) {
             JSONObject original=store.current(id);
             if(original==null || !id.equals(original.optString("id"))) throw new IllegalStateException("account_missing");
+            if (expectedRevision != 0L && original.optLong("_traeEpoch", 0L) != expectedRevision)
+                throw new IllegalStateException("account_changed");
             JSONObject expected=copy(original); String fingerprint=identity(expected);
             if(!expected.optBoolean("enabled",true)) throw new IllegalStateException("account_disabled");
             String state=expected.optString("refreshState");

@@ -115,6 +115,7 @@ final class BackupActivityController {
                 post(() -> { finish(); message("加密备份已导出。"); });
             } else {
                 if ("rollback".equals(action)) {
+                    EncryptedConfigBackup.clear(backend.readConfig());
                     File snapshot = new File(activity.getFilesDir(), "config-rollback.aibk");
                     if (!snapshot.isFile()) {
                         post(() -> { finish(); message("本机没有可用的回退快照。请改用备份文件恢复。"); });
