@@ -96,6 +96,18 @@ curl -sS "$BASE_URL/chat/completions" \
 
 网关也接受 `x-api-key` 请求头。需要让电脑持续使用网关时，请保持手机的网关前台服务运行。锁屏后如果中断，可以检查通知权限、电池优化和厂商的后台管理设置。
 
+## 支持项目
+
+All In 目前由我一个人开发和维护。每次更新都要花不少时间排查问题、测试不同设备和供应商，也有一定的算力和测试开销。我的时间和精力有限，所以更新有时会慢一些。谢谢大家的耐心。
+
+如果 All In 对你有帮助，欢迎随心赞赏，帮我分担一点开发和测试成本。愿意使用、反馈问题或给项目点个 Star，也都是支持。
+
+**[打开支付宝捐赠](https://qr.alipay.com/fkx19621ghpdnpunidsx16f)**（手机端打开，按页面提示进入支付宝）
+
+**微信** · [查看赞赏码原图](docs/images/wechat-appreciation.jpg)，保存到相册后，在微信「扫一扫」中从相册选择原图。
+
+<a href="docs/images/wechat-appreciation.jpg"><img src="docs/images/wechat-appreciation.jpg" alt="微信赞赏码，点击查看原图" width="220"></a>
+
 ## 供应商与账号
 
 | 接入方式 | 内置适配 |
