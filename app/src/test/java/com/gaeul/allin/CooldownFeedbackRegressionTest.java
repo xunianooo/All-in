@@ -139,6 +139,15 @@ public final class CooldownFeedbackRegressionTest {
         String normal="data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n";check(read(new CooldownFeedback.Stream(new ByteArrayInputStream(normal.getBytes(StandardCharsets.UTF_8)),"raccoon",null,null)).equals(normal),"ordinary stream bytes preserved");
         final long[] observed={0};String error="data: {\"error\":\n"+"data: {\"code\":\"user_model_rate_limited\",\"retry_after\":45}}\n\n";
         String output=read(new CooldownFeedback.Stream(new ByteArrayInputStream(error.getBytes(StandardCharsets.UTF_8)),"raccoon",null,wait->observed[0]=wait));check(output.contains("45 秒")&&observed[0]==45000,"multiline SSE error preserves explicit wait");check(output.startsWith("event: error\n")&&!output.contains("[DONE]"),"terminal SSE error not fake success");
+        for (String ending : new String[]{"\r", "\r\n"}) {
+            String wire = (normal.substring(0, normal.indexOf("data: [DONE]")) + error + "data: [DONE]\n\n")
+                    .replace("\n", ending);
+            observed[0] = 0;
+            String converted = read(new CooldownFeedback.Stream(new ByteArrayInputStream(wire.getBytes(StandardCharsets.UTF_8)),
+                    "raccoon", null, delay -> observed[0] = delay));
+            check(observed[0] == 45_000 && converted.contains("hello") && converted.contains("event: error")
+                    && !converted.contains("[DONE]"), "CR and CRLF keep ordinary frames and rate errors separate");
+        }
         InputStream broken=new InputStream(){public int read()throws IOException{throw new IOException("broken socket");}};try{read(new CooldownFeedback.Stream(broken,"raccoon",null,null));throw new AssertionError("network error guessed");}catch(IOException expected){check(true,"transport error not assigned a fabricated cooldown");}
         AnthropicBridge.StreamState state=new AnthropicBridge.StreamState("fixture");List<String> events=state.onChunk(CooldownFeedback.body("raccoon","{}","30",0,now));check(events.size()==1&&events.get(0).contains("rate_limit_error")&&events.get(0).contains("retry_after"),"Anthropic projection retains rate metadata");
         gateway();raccoonAccountRouting();System.out.println("CooldownFeedbackRegressionTest PASS: "+checks+" checks");

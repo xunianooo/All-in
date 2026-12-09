@@ -209,12 +209,12 @@ public class MiniMaxAuth {
 
     private static String read(InputStream is) throws Exception {
         if (is == null) return "";
-        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = br.readLine()) != null) sb.append(line).append('\n');
-        br.close();
-        return sb.toString();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            return sb.toString();
+        }
     }
 
     /** 表单 POST；返回 {code, body(JSONObject|null), raw, error} */
@@ -223,24 +223,28 @@ public class MiniMaxAuth {
     }
     private static JSONObject postForm(String url, String form, int[] codeOut, String[] rawOut, boolean oneShot) throws Exception {
         HttpURLConnection conn = open(url);
-        if(oneShot) { conn.setInstanceFollowRedirects(false); conn.setFixedLengthStreamingMode(form.getBytes("UTF-8").length); }
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-        conn.setRequestProperty("Accept", "application/json");
-        OutputStream os = conn.getOutputStream();
-        os.write(form.getBytes("UTF-8"));
-        os.flush();
-        os.close();
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-        String raw = read(is);
-        if (codeOut != null && codeOut.length > 0) codeOut[0] = code;
-        if (rawOut != null && rawOut.length > 0) rawOut[0] = raw;
         try {
-            return new JSONObject(raw);
-        } catch (Exception e) {
-            return null;
+            if(oneShot) { conn.setInstanceFollowRedirects(false); conn.setFixedLengthStreamingMode(form.getBytes("UTF-8").length); }
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            conn.setRequestProperty("Accept", "application/json");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(form.getBytes("UTF-8"));
+                os.flush();
+            }
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String raw = read(is);
+            if (codeOut != null && codeOut.length > 0) codeOut[0] = code;
+            if (rawOut != null && rawOut.length > 0) rawOut[0] = raw;
+            try {
+                return new JSONObject(raw);
+            } catch (Exception e) {
+                return null;
+            }
+        } finally {
+            conn.disconnect();
         }
     }
 

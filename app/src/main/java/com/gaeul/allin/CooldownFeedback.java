@@ -58,31 +58,20 @@ final class CooldownFeedback {
     /** Rewrite explicit SSE rate errors before protocol projection; ordinary frames stay intact. */
     static final class Stream extends InputStream {
         private static final int MAX_FRAME = 8 * 1024 * 1024;
-        private final BufferedReader source;
+        private final BoundedSseReader source;
         private final String provider, retry;
         private final LongConsumer observe;
         private byte[] pending = new byte[0]; private int offset;
         private boolean ended;
         Stream(InputStream source, String provider, String retry, LongConsumer observe) {
-            this.source = new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8));
+            this.source = new BoundedSseReader(new InputStreamReader(source, StandardCharsets.UTF_8), MAX_FRAME, false);
             this.provider = provider; this.retry = retry; this.observe = observe;
-        }
-        private String line() throws IOException {
-            StringBuilder b = new StringBuilder(); int c;
-            while ((c = source.read()) != -1) {
-                if (c == '\n') break;
-                if (b.length() >= MAX_FRAME) throw new IOException("SSE frame exceeds limit");
-                b.append((char)c);
-            }
-            if (c == -1 && b.length() == 0) return null;
-            if (b.length() > 0 && b.charAt(b.length()-1) == '\r') b.setLength(b.length()-1);
-            return b.toString();
         }
         private boolean fill() throws IOException {
             while (offset >= pending.length) {
                 if (ended) return false;
                 StringBuilder frame = new StringBuilder(), data = new StringBuilder(); String line;
-                while ((line = line()) != null) {
+                while ((line = source.readLine()) != null) {
                     if (frame.length() + line.length() + 1 > MAX_FRAME) throw new IOException("SSE frame exceeds limit");
                     frame.append(line).append('\n');
                     if (line.startsWith("data:")) { if (data.length()>0) data.append('\n'); data.append(line.substring(5).trim()); }

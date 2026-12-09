@@ -437,48 +437,54 @@ public class QoderAuth {
 
     private static String httpGet(String url, String token) throws Exception {
         HttpURLConnection conn = NetworkPolicy.openHttp(url);
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(12000);
-        conn.setReadTimeout(20000);
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("User-Agent", "Qoder");
-        if (token != null && !token.isEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer " + token);
+        try {
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(20000);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "Qoder");
+            if (token != null && !token.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+            }
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+            String body = readAll(is);
+            if (code < 200 || code >= 300) {
+                throw new QoderHttpException(code, "HTTP " + code + ": " + trim(body, 200));
+            }
+            return body;
+        } finally {
+            conn.disconnect();
         }
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        String body = readAll(is);
-        conn.disconnect();
-        if (code < 200 || code >= 300) {
-            throw new QoderHttpException(code, "HTTP " + code + ": " + trim(body, 200));
-        }
-        return body;
     }
 
     private static String httpPostJson(String url, String token, String json) throws Exception {
         HttpURLConnection conn = NetworkPolicy.openHttp(url);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setConnectTimeout(12000);
-        conn.setReadTimeout(20000);
-        conn.setRequestProperty("Content-Type", "application/json");
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("User-Agent", "Qoder");
-        if (token != null && !token.isEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer " + token);
+        try {
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(20000);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "Qoder");
+            if (token != null && !token.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+            }
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(json.getBytes("UTF-8"));
+                os.flush();
+            }
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+            String body = readAll(is);
+            if (code < 200 || code >= 300) {
+                throw new QoderHttpException(code, "HTTP " + code + ": " + trim(body, 200));
+            }
+            return body;
+        } finally {
+            conn.disconnect();
         }
-        OutputStream os = conn.getOutputStream();
-        os.write(json.getBytes("UTF-8"));
-        os.flush();
-        os.close();
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        String body = readAll(is);
-        conn.disconnect();
-        if (code < 200 || code >= 300) {
-            throw new QoderHttpException(code, "HTTP " + code + ": " + trim(body, 200));
-        }
-        return body;
     }
 
     private static String optIdString(JSONObject o, String key) {
@@ -491,12 +497,12 @@ public class QoderAuth {
 
     private static String readAll(InputStream is) throws Exception {
         if (is == null) return "";
-        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = br.readLine()) != null) sb.append(line);
-        br.close();
-        return sb.toString();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            return sb.toString();
+        }
     }
 
     private static String trim(String s, int n) {

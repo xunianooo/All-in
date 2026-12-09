@@ -121,7 +121,30 @@ final class CatPawStream extends InputStream {
         return step.emit;
     }
 
-    private String line()throws IOException {StringBuilder s=new StringBuilder();while(true){request.check();int c=reader.read();if(c<0){if(s.length()!=0)throw new IOException("CatPaw truncated SSE line");return null;}if(c=='\n')return s.toString();if(c!='\r')s.append((char)c);if(s.length()>MAX_LINE)throw new IOException("CatPaw frame too large");}}
+    private boolean skipLineFeed;
+
+    private String line() throws IOException {
+        StringBuilder out = new StringBuilder();
+        for (;;) {
+            request.check();
+            int c = reader.read();
+            if (skipLineFeed) {
+                skipLineFeed = false;
+                if (c == '\n') continue;
+            }
+            if (c < 0) {
+                if (out.length() > 0) throw new IOException("CatPaw truncated SSE line");
+                return null;
+            }
+            if (c == '\r') {
+                skipLineFeed = true;
+                return out.toString();
+            }
+            if (c == '\n') return out.toString();
+            if (out.length() >= MAX_LINE) throw new IOException("CatPaw frame too large");
+            out.append((char)c);
+        }
+    }
     private String chunk(JSONObject delta,String finish){return "data: "+new JSONObject().put("id",id).put("object","chat.completion.chunk").put("created",created).put("model",model).put("choices",new JSONArray().put(new JSONObject().put("index",0).put("delta",delta).put("finish_reason",finish==null?JSONObject.NULL:finish)))+"\n\n";}
     private void emit(JSONObject delta){String s=role?"":chunk(new JSONObject().put("role","assistant"),null);role=true;pending=new ByteArrayInputStream((s+chunk(delta,null)).getBytes(StandardCharsets.UTF_8));}
     private JSONArray nativeUsesArray() {

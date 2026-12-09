@@ -140,43 +140,47 @@ public class ClineAuth {
      */
     public static Flow initDeviceFlow() throws Exception {
         HttpURLConnection conn = openHttp(WORKOS_DEVICE);
-        conn.setRequestMethod("POST");
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(15000);
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-        conn.setRequestProperty("Accept", "application/json");
+        try {
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(15000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            conn.setRequestProperty("Accept", "application/json");
 
-        String postBody = "client_id=" + URLEncoder.encode(WORKOS_CLIENT, "UTF-8");
-        OutputStream os = conn.getOutputStream();
-        os.write(postBody.getBytes("UTF-8"));
-        os.flush();
-        os.close();
+            String postBody = "client_id=" + URLEncoder.encode(WORKOS_CLIENT, "UTF-8");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(postBody.getBytes("UTF-8"));
+                os.flush();
+            }
 
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-        String body = readStream(is);
-        if (code < 200 || code >= 400) {
-            throw new Exception("WorkOS device code request failed (HTTP " + code + ")");
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String body = readStream(is);
+            if (code < 200 || code >= 400) {
+                throw new Exception("WorkOS device code request failed (HTTP " + code + ")");
+            }
+
+            JSONObject j = new JSONObject(body);
+            Flow f = new Flow();
+            f.flowId = j.optString("device_code", "");
+            f.userCode = j.optString("user_code", "");
+            f.verificationUri = j.optString("verification_uri", "");
+            f.verificationUriComplete = j.optString("verification_uri_complete", f.verificationUri);
+            if (f.verificationUriComplete.isEmpty()) {
+                f.verificationUriComplete = "https://app.cline.bot";
+            }
+            f.expiresIn = j.optLong("expires_in", 300);
+            f.intervalMs = Math.max(1, j.optLong("interval", 5)) * 1000L;
+            f.createdAt = System.currentTimeMillis();
+
+            if (f.flowId.isEmpty()) {
+                throw new Exception("WorkOS returned incomplete device code response");
+            }
+            return f;
+        } finally {
+            conn.disconnect();
         }
-
-        JSONObject j = new JSONObject(body);
-        Flow f = new Flow();
-        f.flowId = j.optString("device_code", "");
-        f.userCode = j.optString("user_code", "");
-        f.verificationUri = j.optString("verification_uri", "");
-        f.verificationUriComplete = j.optString("verification_uri_complete", f.verificationUri);
-        if (f.verificationUriComplete.isEmpty()) {
-            f.verificationUriComplete = "https://app.cline.bot";
-        }
-        f.expiresIn = j.optLong("expires_in", 300);
-        f.intervalMs = Math.max(1, j.optLong("interval", 5)) * 1000L;
-        f.createdAt = System.currentTimeMillis();
-
-        if (f.flowId.isEmpty()) {
-            throw new Exception("WorkOS returned incomplete device code response");
-        }
-        return f;
     }
 
     /**
@@ -186,62 +190,66 @@ public class ClineAuth {
         PollResult pr = new PollResult();
 
         HttpURLConnection conn = openHttp(WORKOS_TOKEN);
-        conn.setRequestMethod("POST");
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(20000);
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-        conn.setRequestProperty("Accept", "application/json");
-
-        String postBody = "grant_type=" + URLEncoder.encode(DEVICE_GRANT, "UTF-8")
-                + "&device_code=" + URLEncoder.encode(deviceCode, "UTF-8")
-                + "&client_id=" + URLEncoder.encode(WORKOS_CLIENT, "UTF-8");
-        OutputStream os = conn.getOutputStream();
-        os.write(postBody.getBytes("UTF-8"));
-        os.flush();
-        os.close();
-
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-        String body = readStream(is);
-
-        JSONObject j;
         try {
-            j = new JSONObject(body);
-        } catch (Exception e) {
-            pr.status = "failed";
-            pr.error = "WorkOS returned non-JSON response (HTTP " + code + ")";
-            return pr;
-        }
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            conn.setRequestProperty("Accept", "application/json");
 
-        String error = j.optString("error", "");
-        if ("authorization_pending".equals(error)) {
-            pr.status = "pending";
-            return pr;
-        }
-        if ("slow_down".equals(error)) {
-            pr.status = "slow_down";
-            return pr;
-        }
-        if (!error.isEmpty()) {
-            pr.status = "failed";
-            pr.error = "WorkOS authorization rejected";
-            return pr;
-        }
+            String postBody = "grant_type=" + URLEncoder.encode(DEVICE_GRANT, "UTF-8")
+                    + "&device_code=" + URLEncoder.encode(deviceCode, "UTF-8")
+                    + "&client_id=" + URLEncoder.encode(WORKOS_CLIENT, "UTF-8");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(postBody.getBytes("UTF-8"));
+                os.flush();
+            }
 
-        String workosAccess = j.optString("access_token", "");
-        String workosRefresh = j.optString("refresh_token", "");
-        if (workosAccess.isEmpty()) {
-            pr.status = "failed";
-            pr.error = "WorkOS returned no access_token";
-            return pr;
-        }
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String body = readStream(is);
 
-        // 3. 在 Cline register 端点交换账号真实 token
-        SignIn si = registerCline(workosAccess, workosRefresh);
-        pr.status = "ready";
-        pr.signIn = si;
-        return pr;
+            JSONObject j;
+            try {
+                j = new JSONObject(body);
+            } catch (Exception e) {
+                pr.status = "failed";
+                pr.error = "WorkOS returned non-JSON response (HTTP " + code + ")";
+                return pr;
+            }
+
+            String error = j.optString("error", "");
+            if ("authorization_pending".equals(error)) {
+                pr.status = "pending";
+                return pr;
+            }
+            if ("slow_down".equals(error)) {
+                pr.status = "slow_down";
+                return pr;
+            }
+            if (!error.isEmpty()) {
+                pr.status = "failed";
+                pr.error = "WorkOS authorization rejected";
+                return pr;
+            }
+
+            String workosAccess = j.optString("access_token", "");
+            String workosRefresh = j.optString("refresh_token", "");
+            if (workosAccess.isEmpty()) {
+                pr.status = "failed";
+                pr.error = "WorkOS returned no access_token";
+                return pr;
+            }
+
+            // 3. 在 Cline register 端点交换账号真实 token
+            SignIn si = registerCline(workosAccess, workosRefresh);
+            pr.status = "ready";
+            pr.signIn = si;
+            return pr;
+        } finally {
+            conn.disconnect();
+        }
     }
 
     /**
@@ -249,37 +257,41 @@ public class ClineAuth {
      */
     private static SignIn registerCline(String workosAccess, String workosRefresh) throws Exception {
         HttpURLConnection conn = openHttp(API + "/auth/register");
-        conn.setRequestMethod("POST");
-        conn.setConnectTimeout(20000);
-        conn.setReadTimeout(30000);
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/json");
-        conn.setRequestProperty("Accept", "application/json");
-        Map<String, String> clH = clientHeaders(null);
-        for (Map.Entry<String, String> e : clH.entrySet()) {
-            conn.setRequestProperty(e.getKey(), e.getValue());
+        try {
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(30000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            Map<String, String> clH = clientHeaders(null);
+            for (Map.Entry<String, String> e : clH.entrySet()) {
+                conn.setRequestProperty(e.getKey(), e.getValue());
+            }
+
+            JSONObject req = new JSONObject();
+            req.put("accessToken", workosAccess);
+            req.put("refreshToken", workosRefresh != null ? workosRefresh : "");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(req.toString().getBytes("UTF-8"));
+                os.flush();
+            }
+
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            String body = readStream(is);
+            if (code < 200 || code >= 400) {
+                throw new Exception("Cline register failed (HTTP " + code + ")");
+            }
+
+            JSONObject res = new JSONObject(body);
+            JSONObject data = res.optJSONObject("data");
+            if (data == null) data = res;
+
+            return parseAuth(data, workosRefresh);
+        } finally {
+            conn.disconnect();
         }
-
-        JSONObject req = new JSONObject();
-        req.put("accessToken", workosAccess);
-        req.put("refreshToken", workosRefresh != null ? workosRefresh : "");
-        OutputStream os = conn.getOutputStream();
-        os.write(req.toString().getBytes("UTF-8"));
-        os.flush();
-        os.close();
-
-        int code = conn.getResponseCode();
-        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-        String body = readStream(is);
-        if (code < 200 || code >= 400) {
-            throw new Exception("Cline register failed (HTTP " + code + ")");
-        }
-
-        JSONObject res = new JSONObject(body);
-        JSONObject data = res.optJSONObject("data");
-        if (data == null) data = res;
-
-        return parseAuth(data, workosRefresh);
     }
 
     /**
@@ -1463,10 +1475,11 @@ public class ClineAuth {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];
         int n;
-        while ((n = is.read(buf)) != -1) {
-            baos.write(buf, 0, n);
+        try (InputStream input = is) {
+            while ((n = input.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
         }
-        is.close();
         return baos.toString("UTF-8");
     }
 }

@@ -16511,8 +16511,10 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         }
         const persistenceNotice = document.getElementById('config-persistence-notice');
         if (persistenceNotice) {
-          const warning = data.persistenceUnconfirmed === true && typeof data.persistenceWarning === 'string'
-            ? data.persistenceWarning : '';
+          const warnings = [];
+          if (data.persistenceUnconfirmed === true && typeof data.persistenceWarning === 'string') warnings.push(data.persistenceWarning);
+          if (data.accountRestPersistenceUnconfirmed === true) warnings.push('Antigravity 本地停用记录尚未确认落盘，恢复写入后会补存。');
+          const warning = warnings.join(' ');
           if (persistenceNotice.textContent !== warning) persistenceNotice.textContent = warning;
           persistenceNotice.hidden = !warning;
         }

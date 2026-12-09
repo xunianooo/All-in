@@ -140,12 +140,12 @@ public class CopilotAuth {
 
     private static String read(InputStream is) throws Exception {
         if (is == null) return "";
-        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = br.readLine()) != null) sb.append(line).append('\n');
-        br.close();
-        return sb.toString();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            return sb.toString();
+        }
     }
 
     private static String text(HttpURLConnection conn) throws Exception {
@@ -160,52 +160,57 @@ public class CopilotAuth {
         conn.setRequestProperty("Content-Type", "application/json");
         conn.setRequestProperty("Accept", "application/json");
         conn.setRequestProperty("User-Agent", UA);
-        OutputStream os = conn.getOutputStream();
-        os.write(json.getBytes("UTF-8"));
-        os.flush();
-        os.close();
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(json.getBytes("UTF-8"));
+            os.flush();
+        }
     }
 
     /** 1. 申请设备码 */
     public static Flow initDeviceFlow() throws Exception {
         HttpURLConnection conn = open(DEVICE_CODE_URL);
-        JSONObject body = new JSONObject();
-        body.put("client_id", CLIENT_ID);
-        body.put("scope", "read:user");
-        postJson(conn, body.toString());
+        try {
+            JSONObject body = new JSONObject();
+            body.put("client_id", CLIENT_ID);
+            body.put("scope", "read:user");
+            postJson(conn, body.toString());
 
-        int code = conn.getResponseCode();
-        String raw = text(conn);
-        if (code < 200 || code >= 400) {
-            throw new Exception("GitHub 设备码申请失败 (HTTP " + code + "): " + raw);
+            int code = conn.getResponseCode();
+            String raw = text(conn);
+            if (code < 200 || code >= 400) {
+                throw new Exception("GitHub 设备码申请失败 (HTTP " + code + "): " + raw);
+            }
+            JSONObject j = new JSONObject(raw);
+            String deviceCode = j.optString("device_code", "");
+            String userCode = j.optString("user_code", "");
+            String uri = j.optString("verification_uri", "");
+            if (deviceCode.isEmpty() || userCode.isEmpty() || uri.isEmpty()) {
+                throw new Exception("GitHub 设备码返回不完整: " + raw);
+            }
+            Flow f = new Flow();
+            f.flowId = deviceCode;
+            f.userCode = userCode;
+            f.verificationUri = uri;
+            // GitHub 不返回 verification_uri_complete；实测 ?user_code= 也不会预填，
+            // 真正填码靠 LoginActivity 在页面加载完后注入 JS（见 autofillGitHubDeviceCode）
+            f.verificationUriComplete = uri + "?user_code=" + URLEncoder.encode(userCode, "UTF-8");
+            f.expiresIn = j.optLong("expires_in", 900L);
+            long interval = j.optLong("interval", 5L);
+            f.intervalMs = Math.max(3000L, interval * 1000L);
+            f.createdAt = System.currentTimeMillis();
+            return f;
+        } finally {
+            conn.disconnect();
         }
-        JSONObject j = new JSONObject(raw);
-        String deviceCode = j.optString("device_code", "");
-        String userCode = j.optString("user_code", "");
-        String uri = j.optString("verification_uri", "");
-        if (deviceCode.isEmpty() || userCode.isEmpty() || uri.isEmpty()) {
-            throw new Exception("GitHub 设备码返回不完整: " + raw);
-        }
-        Flow f = new Flow();
-        f.flowId = deviceCode;
-        f.userCode = userCode;
-        f.verificationUri = uri;
-        // GitHub 不返回 verification_uri_complete；实测 ?user_code= 也不会预填，
-        // 真正填码靠 LoginActivity 在页面加载完后注入 JS（见 autofillGitHubDeviceCode）
-        f.verificationUriComplete = uri + "?user_code=" + URLEncoder.encode(userCode, "UTF-8");
-        f.expiresIn = j.optLong("expires_in", 900L);
-        long interval = j.optLong("interval", 5L);
-        f.intervalMs = Math.max(3000L, interval * 1000L);
-        f.createdAt = System.currentTimeMillis();
-        return f;
     }
 
     /** 2. 轮询设备流；ready 时顺手换 Copilot token 并读 GitHub 登录名 */
     public static PollResult pollDeviceFlow(String deviceCode) {
         PollResult pr = new PollResult();
         pr.status = "pending";
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = open(ACCESS_TOKEN_URL);
+            conn = open(ACCESS_TOKEN_URL);
             JSONObject body = new JSONObject();
             body.put("client_id", CLIENT_ID);
             body.put("device_code", deviceCode);
@@ -260,6 +265,8 @@ public class CopilotAuth {
             pr.status = "pending";   // 单次网络抖动不算失败
             pr.error = e.getMessage() == null ? "轮询失败" : e.getMessage();
             return pr;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -335,8 +342,9 @@ public class CopilotAuth {
     }
     public static Tok exchange(String githubToken) { return exchangeResult(githubToken).token; }
     public static ExchangeResult exchangeResult(String githubToken) {
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = open(COPILOT_TOKEN_URL);
+            conn = open(COPILOT_TOKEN_URL);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("User-Agent", UA);
@@ -349,7 +357,6 @@ public class CopilotAuth {
                 String rateReset = conn.getHeaderField("X-Ratelimit-Reset");
                 String errBody = "";
                 try { errBody = text(conn); } catch (Exception ignored) { }
-                conn.disconnect();
                 long cooldown = parseExchangeCooldownMs(code, retryAfter, rateReset, errBody, System.currentTimeMillis());
                 return new ExchangeResult(null, code, cooldown);
             }
@@ -364,12 +371,15 @@ public class CopilotAuth {
             return new ExchangeResult(t, code);
         } catch (Exception e) {
             return new ExchangeResult(null, 0);
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
     public static String fetchLogin(String githubToken) {
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = open(USER_URL);
+            conn = open(USER_URL);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("User-Agent", UA);
@@ -381,6 +391,8 @@ public class CopilotAuth {
             return j.optString("login", "");
         } catch (Exception e) {
             return "";
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -418,28 +430,32 @@ public class CopilotAuth {
         java.util.List<String> out = new java.util.ArrayList<String>();
         if (copilotToken == null || copilotToken.isEmpty()) return out;
         HttpURLConnection conn = open(BASE + "/models");
-        conn.setRequestMethod("GET");
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("Authorization", "Bearer " + copilotToken);
-        for (java.util.Map.Entry<String, String> e : clientHeaders().entrySet()) {
-            conn.setRequestProperty(e.getKey(), e.getValue());
+        try {
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + copilotToken);
+            for (java.util.Map.Entry<String, String> e : clientHeaders().entrySet()) {
+                conn.setRequestProperty(e.getKey(), e.getValue());
+            }
+            int code = conn.getResponseCode();
+            String raw = text(conn);
+            if (code < 200 || code >= 400) {
+                throw new Exception("Copilot 模型目录 HTTP " + code + ": " + raw.trim());
+            }
+            JSONObject j = new JSONObject(raw);
+            JSONArray data = j.optJSONArray("data");
+            if (data == null) data = j.optJSONArray("models");
+            for (int i = 0; data != null && i < data.length(); i++) {
+                JSONObject m = data.optJSONObject(i);
+                if (m == null) continue;
+                String id = m.optString("id", "");
+                if (id.isEmpty()) continue;
+                if (!out.contains(id)) out.add(id);
+            }
+            return out;
+        } finally {
+            conn.disconnect();
         }
-        int code = conn.getResponseCode();
-        String raw = text(conn);
-        if (code < 200 || code >= 400) {
-            throw new Exception("Copilot 模型目录 HTTP " + code + ": " + raw.trim());
-        }
-        JSONObject j = new JSONObject(raw);
-        JSONArray data = j.optJSONArray("data");
-        if (data == null) data = j.optJSONArray("models");
-        for (int i = 0; data != null && i < data.length(); i++) {
-            JSONObject m = data.optJSONObject(i);
-            if (m == null) continue;
-            String id = m.optString("id", "");
-            if (id.isEmpty()) continue;
-            if (!out.contains(id)) out.add(id);
-        }
-        return out;
     }
 
     /** Copilot 客户端指纹头（Authorization 除外） */
