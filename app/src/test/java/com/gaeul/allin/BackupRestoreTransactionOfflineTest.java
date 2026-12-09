@@ -76,6 +76,29 @@ public class BackupRestoreTransactionOfflineTest {
         eq(OLD, Files.readAllBytes(config.toPath())); eq(bytes("old snapshot"), Files.readAllBytes(snapshot.toPath()));
         if (afterMergeFail.starts < 1) throw new AssertionError("old engine not restarted after protectionMerged fault");
 
+        for (String crashAfter : new String[]{"snapshot", "replaced", "restarted", "snapshotPublished"}) {
+            File interruptedDir = Files.createTempDirectory("backup-interrupted").toFile();
+            File live = new File(interruptedDir, "config.json");
+            File rollback = new File(interruptedDir, "config-rollback.aibk");
+            Files.write(live.toPath(), OLD);
+            byte[] previous = bytes("previous snapshot");
+            Files.write(rollback.toPath(), previous);
+            final class ProcessDeath extends Error { }
+            BackupRestoreTransaction interrupted = new BackupRestoreTransaction(live, rollback, new Engine(live),
+                    point -> { if (crashAfter.equals(point)) throw new ProcessDeath(); });
+            try {
+                interrupted.apply(hash, NEW, encrypted);
+                throw new AssertionError("crash injection did not run: " + crashAfter);
+            } catch (ProcessDeath expected) { }
+            BackupRestoreTransaction.recoverPending(live, rollback);
+            BackupRestoreTransaction.recoverPending(live, rollback); // Idempotent across a second startup.
+            boolean replaced = !"snapshot".equals(crashAfter);
+            eq(replaced ? NEW : OLD, Files.readAllBytes(live.toPath()));
+            eq(replaced ? encrypted : previous, Files.readAllBytes(rollback.toPath()));
+            if (new File(interruptedDir, "config-restore.pending").exists()
+                    || new File(interruptedDir, "backup-restore-pending.tmp").exists())
+                throw new AssertionError("recovery left pending state: " + crashAfter);
+        }
         System.out.println("BackupRestoreTransactionOfflineTest OK");
     }
 }

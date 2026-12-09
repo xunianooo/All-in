@@ -149,6 +149,22 @@ public final class GatewayAccessBoundaryOfflineTest {
         check(code(call(firstRun,"192.0.2.2","/api/setup","GET","",management()))==403,"first-run remote stays blocked");
         check(code(call(firstRun,"127.0.0.1","/api/setup","GET","",infer))==401,"first-run does not exempt untrusted local clients");
         check(GatewayAccessPolicy.hostAllowed("192.168.1.2:3425") && GatewayAccessPolicy.hostAllowed("[::1]:3425"),"numeric LAN/IPv6 hosts supported");
+        JSONObject shortSaved = new JSONObject(body(call(s, "127.0.0.1", "/api/server-key", "POST",
+                new JSONObject().put("authKey", "short").toString(), management())));
+        check(shortSaved.getBoolean("ok") && !shortSaved.getBoolean("lanAuthKeyUsable"),
+                "short local save is explicitly unavailable for LAN");
+        JSONObject shortRead = new JSONObject(body(call(s, "127.0.0.1", "/api/server-key", "GET", "", management())));
+        check(!shortRead.getBoolean("lanAuthKeyUsable"), "LAN status persists in readback");
+        Map<String,String> shortKey = Map.of("host", "192.0.2.1:3425", "authorization", "Bearer short");
+        check(code(call(s, "127.0.0.1", "/v1/models", "GET", "", shortKey)) == 200, "short key remains usable on loopback");
+        NanoHTTPD.Response denied = call(s, "192.0.2.2", "/v1/models", "GET", "", shortKey);
+        check(denied.getStatus().getRequestStatus() == 403 && body(denied).contains("auth_key_too_short"),
+                "same short key is rejected explicitly on LAN");
+        JSONObject strongSaved = new JSONObject(body(call(s, "127.0.0.1", "/api/server-key", "POST",
+                repaired.toString(), management())));
+        check(strongSaved.getBoolean("ok") && strongSaved.getBoolean("lanAuthKeyUsable"),
+                "strong independent key is explicitly available for LAN");
+        check(code(call(s, "192.0.2.2", "/v1/models", "GET", "", infer)) == 200, "LAN works after replacing short key");
         System.out.println("GatewayAccessBoundaryOfflineTest passed (untrusted local/remote, management isolation, config round trip, CORS, aliases)");
     }
 }

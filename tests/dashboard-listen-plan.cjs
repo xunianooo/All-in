@@ -340,5 +340,33 @@ const watch = node => {
   assert(p.nodes['cred-key-state'].innerHTML.includes('没有可用的推理口令，请先设置'),
     'unknown listener state must not claim it is loopback-only');
 
-  console.log('listen plan notice: real endpoint, restart/recovery guidance, read-only, no switches PASS');
+  // Only a Wi-Fi address confirmed by the status endpoint may use the shared address range.
+  p = page();
+  p.c.fetch = async () => response(status({ ...WILDCARD_STATUS, lanBaseUrl: 'http://100.64.0.10:3425/v1' }));
+  await p.c.loadStats();
+  assert.equal(p.nodes['cred-lan-url'].value, 'http://100.64.0.10:3425/v1');
+  const card = p.nodes['card-credentials'];
+  card.getAttribute = () => 'lan';
+  p.c.fetch = async () => response({ ok: true, authKey: 'short', lanAuthKeyUsable: false });
+  await p.c.loadAuthKey();
+  assert(p.nodes['cred-key-state'].textContent.includes('无法用于局域网'));
+  p.c.copyCredentialBundle();
+  p.c.copyCredential('key');
+  assert.equal(p.copied.length, 0);
+  assert(p.toasts.every(text => text.includes('生成并保存新口令')));
+  card.getAttribute = () => 'local';
+  p.c.copyCredentialBundle();
+  assert(p.copied[0].text.includes('127.0.0.1:3425/v1'));
+  card.getAttribute = () => 'lan';
+  vm.runInContext("currentAuthKey = 'unconfirmed-key'", p.c);
+  p.c.copyCredentialBundle();
+  assert.equal(p.copied.length, 1);
+  assert(p.toasts[p.toasts.length - 1].includes('暂未确认'));
+  p.c.fetch = async () => response({ ok: true, authKey: 'verified-fixture-key', lanAuthKeyUsable: true });
+  await p.c.loadAuthKey();
+  p.c.copyCredentialBundle();
+  assert(p.copied[1].text.includes('100.64.0.10:3425/v1'));
+  assert(p.copied[1].text.includes('verified-fixture-key'));
+
+  console.log('listen plan and LAN credentials: endpoint, restart guidance, short/stale credential block and valid copy PASS');
 })().catch(e => { console.error(e); process.exitCode = 1; });

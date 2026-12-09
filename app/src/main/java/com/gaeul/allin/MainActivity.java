@@ -704,8 +704,8 @@ public class MainActivity extends Activity {
             int port = GatewayService.lanManagementPort();
             if (port == 0) return false;
             String key = GatewayManagementCredential.get();
-            String ip = GatewayServer.getLocalIpAddress();
-            if (key.isEmpty() || ip == null || ip.isEmpty() || "127.0.0.1".equals(ip)) return false;
+            String ip = GatewayLanAddress.find(MainActivity.this);
+            if (key.isEmpty() || ip.isEmpty()) return false;
             return copyTextInternal("http://" + ip + ":" + port + "/#manage=" + key, true);
         }
 

@@ -255,7 +255,39 @@ public final class DoubaoWorkGatewayHttpTest {
                 .put("_json", text.trim().startsWith("{") ? new JSONObject(text) : new JSONObject());
     }
 
+    private static void lateCookieCannotReplaceNewSignIn() throws Exception {
+        JSONObject old = new JSONObject().put("id", "acc_fixture").put("uid", "fixture")
+                .put("cookie", "sessionid=fixture-old").put("token", "sessionid=fixture-old");
+        JSONObject live = new JSONObject(old.toString()).put("cookie", "sessionid=fixture-new")
+                .put("token", "sessionid=fixture-new");
+        JSONObject provider = new JSONObject().put("id", "doubao-work").put("protocol", "doubao-work")
+                .put("enabled", true).put("accounts", new JSONArray().put(live)).put("keys", new JSONArray());
+        JSONObject config = CustomProviderHttpTest.config(provider);
+        GatewayServer gateway = RoutingSetupOfflineTest.server(config);
+        Path directory = Files.createTempDirectory("doubao-cookie-fence-");
+        Path file = directory.resolve("config.json");
+        try {
+            Files.write(file,config.toString().getBytes(StandardCharsets.UTF_8));
+            RoutingAuditOfflineTest.file(gateway,file.toFile());
+            java.lang.reflect.Method absorb = GatewayServer.class.getDeclaredMethod(
+                    "absorbDoubaoSetCookies",JSONObject.class,List.class);
+            absorb.setAccessible(true);
+            absorb.invoke(gateway, old, Collections.singletonList("sessionid=fixture-stale; Domain=doubao.com; Path=/"));
+            String unchanged = new String(Files.readAllBytes(file),StandardCharsets.UTF_8);
+            check(unchanged.contains("sessionid=fixture-new") && !unchanged.contains("sessionid=fixture-stale"),
+                    "late cookie from a prior login must not replace the new sign-in");
+            absorb.invoke(gateway, new JSONObject(live.toString()),
+                    Collections.singletonList("sessionid=fixture-current; Domain=doubao.com; Path=/"));
+            check(new String(Files.readAllBytes(file),StandardCharsets.UTF_8).contains("sessionid=fixture-current"),
+                    "a current-session cookie update must still persist");
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(directory);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        lateCookieCannotReplaceNewSignIn();
         Path tmp = Files.createTempDirectory("doubao-gw-test-");
         try (MockDoubao mock = new MockDoubao()) {
             JSONObject initCfg = new JSONObject()

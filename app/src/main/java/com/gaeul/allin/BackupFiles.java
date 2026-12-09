@@ -19,17 +19,48 @@ final class BackupFiles {
     }
     static void atomicWrite(File target, byte[] data) throws IOException {
         File temp = stage(target, data);
-        try { AtomicConfigFile.replace(temp, target); }
+        try {
+            replace(temp, target);
+            syncParent(target);
+        }
         finally { if (temp.exists()) temp.delete(); }
     }
+    static void replace(File source, File target) throws IOException {
+        if (windows()) DesktopDurableReplace.replace(source, target);
+        else AtomicConfigFile.replace(source, target);
+    }
+
+    static void syncParent(File target) throws IOException {
+        // Windows writes and renames in this class already use MOVEFILE_WRITE_THROUGH.
+        if (!windows()) GatewayServer.syncCredentialDirectory(target.getAbsoluteFile().getParentFile(), false);
+    }
+
+    static void removeDurably(File file) throws IOException {
+        if (!file.exists()) return;
+        if (!file.isFile()) throw new IOException("Invalid backup state file");
+        if (windows()) {
+            // The marker's removal is a durable rename. The discarded copy has no recovery role.
+            File discarded = new File(file.getAbsoluteFile().getParentFile(), file.getName() + ".discarded");
+            replace(file, discarded);
+            discarded.delete();
+        } else {
+            if (!file.delete()) throw new IOException("Could not remove backup state file");
+            syncParent(file);
+        }
+    }
+
+    private static boolean windows() {
+        return File.separatorChar == '\\'
+                && !AtomicConfigFile.isAndroidRuntime(System.getProperty("java.vm.name", ""));
+    }
+
     static File stage(File target, byte[] data) throws IOException {
         File parent = target.getAbsoluteFile().getParentFile();
         if (parent == null || !parent.isDirectory()) throw new IOException("missing directory");
         File temp = File.createTempFile("backup-", ".tmp", parent);
         boolean ready = false;
         try {
-            if (!AtomicConfigFile.isAndroidRuntime(System.getProperty("java.vm.name", ""))
-                    && System.getProperty("os.name", "").startsWith("Windows")) {
+            if (windows()) {
                 WindowsPrivateFile.restrict(temp);
             } else if (!temp.setReadable(false, false) || !temp.setWritable(false, false)
                     || !temp.setReadable(true, true) || !temp.setWritable(true, true)) throw new IOException("permissions");

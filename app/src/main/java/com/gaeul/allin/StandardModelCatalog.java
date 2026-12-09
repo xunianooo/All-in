@@ -39,16 +39,30 @@ final class StandardModelCatalog {
 
     static List<String> fetch(String provider, String baseUrl, String token, JSONObject metaOut,
                               ConnectionFactory factory) {
-        return fetchDetailed(provider, baseUrl, token, metaOut, factory, null).models;
+        return fetchDetailed(provider, baseUrl, token, metaOut, factory, null, Long.MAX_VALUE).models;
     }
     static List<String> fetchCustom(JSONObject custom, String token, JSONObject metaOut, ConnectionFactory factory) {
         return fetchCustomDetailed(custom, token, metaOut, factory).models;
     }
     static Result fetchCustomDetailed(JSONObject custom, String token, JSONObject metaOut, ConnectionFactory factory) {
-        return fetchDetailed(custom.optString("protocol"), custom.optString("baseUrl"), token, metaOut, factory, custom);
+        return fetchCustomDetailed(custom, token, metaOut, factory, Long.MAX_VALUE);
     }
+
+    static Result fetchCustomDetailed(JSONObject custom, String token, JSONObject metaOut,
+                                      ConnectionFactory factory, long deadlineNanos) {
+        return fetchDetailed(custom.optString("protocol"), custom.optString("baseUrl"), token, metaOut, factory, custom, deadlineNanos);
+    }
+
+    private static int catalogTimeout(long deadlineNanos, int cap) throws SocketTimeoutException {
+        if (Thread.currentThread().isInterrupted()) throw new SocketTimeoutException("catalog interrupted");
+        if (deadlineNanos == Long.MAX_VALUE) return cap;
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0) throw new SocketTimeoutException("catalog deadline");
+        return (int) Math.min(cap, Math.max(1L, remaining / 1_000_000L));
+    }
+
     private static Result fetchDetailed(String provider, String baseUrl, String token, JSONObject metaOut,
-                                        ConnectionFactory factory, JSONObject custom) {
+                                        ConnectionFactory factory, JSONObject custom, long deadlineNanos) {
         try {
             URI base = new URI(baseUrl == null ? "" : baseUrl.trim());
             if (base.getHost() == null || base.getUserInfo() != null || base.getFragment() != null
@@ -76,12 +90,13 @@ final class StandardModelCatalog {
                         + "after_id=" + URLEncoder.encode(cursor, "UTF-8"));
                 HttpURLConnection conn = null;
                 try {
+                    catalogTimeout(deadlineNanos, 1);
                     conn = factory.open(url);
                     conn.setInstanceFollowRedirects(false);
                     conn.setUseCaches(false);
                     conn.setRequestMethod("GET");
-                    conn.setConnectTimeout(10000);
-                    conn.setReadTimeout(15000);
+                    conn.setConnectTimeout(catalogTimeout(deadlineNanos, 10000));
+                    conn.setReadTimeout(catalogTimeout(deadlineNanos, 15000));
                     conn.setRequestProperty("Content-Type", "application/json");
                     conn.setRequestProperty("Cache-Control", "no-cache");
                     conn.setRequestProperty("Pragma", "no-cache");
@@ -104,7 +119,9 @@ final class StandardModelCatalog {
                     ByteArrayOutputStream body = new ByteArrayOutputStream();
                     try (InputStream in = conn.getInputStream()) {
                         int n;
-                        while ((n = in.read(buffer)) != -1) {
+                        while (true) {
+                            if (deadlineNanos != Long.MAX_VALUE) catalogTimeout(deadlineNanos, 1);
+                            if ((n = in.read(buffer)) == -1) break;
                             if (n > MAX_BODY - body.size()) throw new CatalogFailure("上游模型目录响应体积过大");
                             body.write(buffer, 0, n);
                         }

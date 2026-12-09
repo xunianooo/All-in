@@ -133,7 +133,8 @@ public final class GatewayStreamReadOfflineTest {
         int before=ledgerLines(dir).size(); UsageLedger.Row row=new UsageLedger.Row(); row.prov="fixture";
         JSONObject stats=new JSONObject().put("prompt_tokens",7).put("completion_tokens",3);
         String terminal="data: "+new JSONObject().put("choices",new JSONArray().put(new JSONObject().put("index",0).put("delta",new JSONObject()).put("finish_reason","stop"))).put("usage",stats)+"\n\n";
-        Source source=new Source(content("hello")+terminal+"data: [DONE]\n\n"); Connection conn=new Connection();
+        JSONObject fragment = new JSONObject(content("hello").substring(6).trim()).put("error", JSONObject.NULL);
+        Source source=new Source("data: "+fragment+"\n\n"+terminal+"data: [DONE]\n\n"); Connection conn=new Connection();
         InputStream in=stream(gateway(),source,conn,null,row); String output=ResponsesGatewayOfflineTest.read(in);
         check(output.contains("[DONE]"),"usage fixture terminal missing");
         check(in.read()==-1 && in.read(new byte[8])==-1,"repeated EOF"); in.close();

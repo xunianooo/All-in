@@ -277,7 +277,13 @@ final class AccountTransferController {
                     summary=backend.commit(hash,parsed,choice,updates,System.currentTimeMillis());
                 }
                 ui(ticket,()->{
-                    finish();message("导入已保存：新增 "+summary.optInt("added")+"，更新 "+summary.optInt("updated")+"，跳过 "+summary.optInt("skipped")+"。登录有效性尚未验证。");
+                    finish();
+                    String changes = "新增 "+summary.optInt("added")+"，更新 "+summary.optInt("updated")+"，跳过 "+summary.optInt("skipped")+"。";
+                    if (summary.optBoolean("persistenceUnconfirmed")) {
+                        message("账号已应用，但持久化尚未确认。"+changes);
+                    } else {
+                        message("导入已保存："+changes+"登录有效性尚未验证。");
+                    }
                     listener.completed(summary);
                     if(summary.optBoolean("runtimeWarning"))message("账号已保存，但网关运行状态需检查，请查看状态页");
                 });

@@ -17,6 +17,7 @@ const copyCode = slice('    /** 统一的复制实现', '    function startEditA
 const setupCode = slice('    let setupState =', '    // 页面启动初始化');
 
 // ---------------------------------------------------------------- static guard
+const lanKeyStatusCode = html.slice(html.indexOf('    let lanKeyStatus = null;'), html.indexOf('    function lanKeyCopyNotice()'));
 const migration = setupCode.slice(
   setupCode.indexOf('    function showWeakKeyBanner('),
   setupCode.indexOf('    function openSetupWizard('));
@@ -102,6 +103,7 @@ const sessionStore={}, toasts=[], requests=[];
 try{Object.defineProperty(window,'sessionStorage',{configurable:true,value:{setItem:(k,v)=>{sessionStore[k]=v},getItem:k=>Object.prototype.hasOwnProperty.call(sessionStore,k)?sessionStore[k]:null}});}catch(e){}
 function showToast(m){toasts.push(m)}
 function renderCredentials(){}
+${lanKeyStatusCode}
 let gw={done:true,key:'magpie',mode:'ok'}, held=null;
 function response(data,ok=true,status=200){return {ok,status,json:async()=>JSON.parse(JSON.stringify(data))}}
 async function fetch(url,opt){

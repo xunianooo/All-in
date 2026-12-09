@@ -56,6 +56,7 @@ let appConfig = {
   ]
 };
 let serverGroups = JSON.parse(JSON.stringify(appConfig.groups));
+let dropNextGroupResponse = false;
 window.fetch = function(url, init) {
   const p = String(url);
   if (p === '/api/routing') {
@@ -68,6 +69,10 @@ window.fetch = function(url, init) {
       return Promise.resolve({ ok: false, status: 400, json: async () => ({ error: { message: '路由组至少要有一个目标' } }) });
     }
     serverGroups = body.groups.map(g => ({ id: g.id, name: g.name, strategy: g.strategy, targets: g.targets.slice(), pick: g.pick || '' }));
+    if (dropNextGroupResponse) {
+      dropNextGroupResponse = false;
+      return Promise.reject(new TypeError('IOException'));
+    }
     return Promise.resolve({ ok: true, json: async () => ({ ok: true, groups: serverGroups }) });
   }
   return Promise.resolve({ ok: true, json: async () => ({ ok: true, groups: serverGroups }) });
@@ -107,14 +112,17 @@ ${routeUiAndGroupsSlice}
   const modalBackdrop = document.getElementById('route-rename-backdrop');
   const modalInput = document.getElementById('route-rename-input');
   const modalOpened = !modalBackdrop.hidden;
-  modalInput.value = '轻量问答';
+  modalInput.value = '轻量・问答×AI';
   syncRouteRenamePreview();
   const previewDisplay = document.getElementById('route-rename-preview-display').textContent.trim();
   const previewId = document.getElementById('route-rename-preview-id').textContent.trim();
+  dropNextGroupResponse = true;
+  const accessSyncsBeforeRename = modelSurfaceSyncCalls.access;
   await submitRouteRenameModal();
   await new Promise(r => setTimeout(r, 30));
   const afterPrompt = {
     modalOpened,
+    accessSyncDelta: modelSurfaceSyncCalls.access - accessSyncsBeforeRename,
     previewDisplay,
     previewId,
     posted2: posted[2] && posted[2].groups[0],
@@ -138,7 +146,7 @@ ${routeUiAndGroupsSlice}
   // 5. Delete saved group while an empty draft group ("coding_fast") coexists:
   //    MUST filter out empty draft from POST /api/groups so server doesn't 400, and deleted card must vanish!
   window.confirm = () => true;
-  const delSavedBtn = document.querySelector('#groups-container .route-card[data-group-card="轻量问答"] [data-action="delgroup"]');
+  const delSavedBtn = document.querySelector('#groups-container .route-card[data-group-card="轻量问答AI"] [data-action="delgroup"]');
   delSavedBtn.click();
   await new Promise(r => setTimeout(r, 30));
   const afterDeleteWithEmptySibling = {
@@ -182,13 +190,14 @@ assert.equal(out.afterCollision.posted1.previousId, '日常对话-高速');
 assert.equal(out.afterCollision.chipText, 'group/主力编程-2');
 
 assert.equal(out.afterPrompt.modalOpened, true);
-assert.equal(out.afterPrompt.previewDisplay, '轻量问答');
-assert.equal(out.afterPrompt.previewId, 'group/轻量问答');
-assert.equal(out.afterPrompt.posted2.id, '轻量问答');
-assert.equal(out.afterPrompt.posted2.name, '轻量问答');
+assert.equal(out.afterPrompt.previewDisplay, '轻量・问答×AI');
+assert.equal(out.afterPrompt.previewId, 'group/轻量问答AI');
+assert.equal(out.afterPrompt.posted2.id, '轻量问答AI');
+assert.equal(out.afterPrompt.posted2.name, '轻量・问答×AI');
 assert.equal(out.afterPrompt.posted2.previousId, '主力编程-2');
-assert.equal(out.afterPrompt.chipText, 'group/轻量问答');
-assert.equal(out.afterPrompt.inputVal, '轻量问答');
+assert.equal(out.afterPrompt.chipText, 'group/轻量问答AI');
+assert.equal(out.afterPrompt.inputVal, '轻量・问答×AI');
+assert.equal(out.afterPrompt.accessSyncDelta, 1, 'confirmed readback refreshes model surfaces exactly once');
 
 assert.equal(out.afterEmpty.draftId, 'coding_fast');
 assert.equal(out.afterEmpty.draftName, 'coding_fast');

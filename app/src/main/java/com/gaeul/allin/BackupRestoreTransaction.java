@@ -3,6 +3,7 @@ package com.gaeul.allin;
 import java.io.File;
 import java.io.IOException;
 import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
@@ -40,13 +41,15 @@ final class BackupRestoreTransaction {
     }
     void apply(byte[] expectedHash, byte[] replacement, byte[] rollbackCiphertext, ProtectionMerge protectionMerge) throws Exception {
         byte[] original = null, disk = null;
-        boolean retired = false, replaced = false;
+        boolean retired = false, replaced = false, committing = false;
         // Set when the rollback could not write the previous configuration back, so the staged
         // snapshot holds its only remaining copy and must never be deleted.
         boolean lastCopy = false;
         File staged = null;
         String salvage = null;
+        File marker = stateFile(config, RESTORE_PENDING);
         try {
+            if (marker.exists()) throw new IOException("An earlier backup restore still requires recovery");
             EncryptedConfigBackup.validateConfig(replacement);
             original = engine.readCurrent();
             compare(expectedHash, original);
@@ -61,9 +64,14 @@ final class BackupRestoreTransaction {
             // older snapshot is left byte-identical instead of being overwritten with an
             // unrelated rollback state. The rescue copy holds the pre-restore bytes.
             if (rollbackCiphertext != null) {
-                staged = BackupFiles.stage(snapshot, rollbackCiphertext);
+                staged = stateFile(config, ROLLBACK_PENDING);
+                // No restore can have installed a new configuration without its journal.
+                BackupFiles.atomicWrite(staged, rollbackCiphertext);
                 salvage = salvageNameFor(rollbackCiphertext);
             }
+            Pending journal = new Pending(false, hex(expectedHash), digest(replacement),
+                    rollbackCiphertext == null ? "" : digest(rollbackCiphertext));
+            writePending(marker, journal);
             fault.at("snapshot");
             EncryptedConfigBackup.checkInterrupted();
             if (protectionMerge != null) {
@@ -71,21 +79,31 @@ final class BackupRestoreTransaction {
                 fault.at("protectionMerged");
                 EncryptedConfigBackup.checkInterrupted();
             }
-            BackupFiles.atomicWrite(config, replacement); replaced = true;
+            File candidate = BackupFiles.stage(config, replacement);
+            try {
+                BackupFiles.replace(candidate, config);
+                replaced = true;
+                BackupFiles.syncParent(config);
+            } finally {
+                if (candidate.exists()) candidate.delete();
+            }
             fault.at("replaced");
             EncryptedConfigBackup.checkInterrupted();
+            // Startup may migrate config.json. Record that the exact replacement was installed
+            // while the listener is still stopped, before its bytes can legitimately change.
+            journal = new Pending(true, journal.before, journal.after, journal.rollback);
+            writePending(marker, journal);
             engine.restart();
             fault.at("restarted");
             EncryptedConfigBackup.checkInterrupted();
-            if (staged != null) {
-                fault.at("commitSnapshot");
-                AtomicConfigFile.replace(staged, snapshot);
-                staged = null;
-                clearStaleMarker();
-            } else {
-                markSnapshotStale();
-            }
+            if (staged != null) fault.at("commitSnapshot");
+            committing = true;
+            finishInstalled(config, snapshot, journal, fault);
+            staged = null;
         } catch (Exception failure) {
+            // Once publication begins, the journal can finish it without rolling back a live
+            // configuration or mistakenly discarding the only copy after a successful rename.
+            if (committing) throw failure;
             // Rollback I/O must run even if cancellation interrupted the worker.
             boolean interrupted = Thread.interrupted();
             String kept = null;
@@ -106,6 +124,15 @@ final class BackupRestoreTransaction {
                     if (published != null) { staged = null; kept = published.getName(); }
                     else kept = staged.getName();
                 }
+                if (restored) {
+                    try {
+                        BackupFiles.removeDurably(marker);
+                        if (staged != null) BackupFiles.removeDurably(staged);
+                    } catch (Exception e) {
+                        if (rollbackFailure == null) rollbackFailure = e;
+                        else rollbackFailure.addSuppressed(e);
+                    }
+                }
                 if (stopped && restored) try { engine.restart(); }
                 catch (Exception e) { if (rollbackFailure == null) rollbackFailure = e; else rollbackFailure.addSuppressed(e); }
                 if (rollbackFailure != null) {
@@ -119,10 +146,117 @@ final class BackupRestoreTransaction {
             if (interrupted) Thread.currentThread().interrupt();
             throw failure;
         } finally {
-            if (staged != null && !lastCopy) staged.delete();
+            if (staged != null && !lastCopy && !marker.exists()) staged.delete();
             EncryptedConfigBackup.clear(original); EncryptedConfigBackup.clear(disk);
         }
     }
+    private static final String RESTORE_PENDING = "config-restore.pending";
+    private static final String ROLLBACK_PENDING = "backup-restore-pending.tmp";
+    private static final Fault NO_FAULT = stage -> { };
+
+    private static final class Pending {
+        final boolean installed;
+        final String before, after, rollback;
+
+        Pending(boolean installed, String before, String after, String rollback) {
+            this.installed = installed;
+            this.before = before;
+            this.after = after;
+            this.rollback = rollback;
+        }
+    }
+
+    private static File stateFile(File config, String name) {
+        return new File(config.getAbsoluteFile().getParentFile(), name);
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            int octet = value & 255;
+            out.append(Character.forDigit(octet >>> 4, 16));
+            out.append(Character.forDigit(octet & 15, 16));
+        }
+        return out.toString();
+    }
+
+    private static String digest(byte[] bytes) throws Exception {
+        byte[] hash = MessageDigest.getInstance("SHA-256").digest(bytes);
+        try { return hex(hash); }
+        finally { EncryptedConfigBackup.clear(hash); }
+    }
+
+    private static boolean matchesDigest(File file, String expected, int limit) throws Exception {
+        if (!file.isFile()) return false;
+        byte[] bytes = BackupFiles.readFile(file, limit);
+        try { return expected.equals(digest(bytes)); }
+        finally { EncryptedConfigBackup.clear(bytes); }
+    }
+
+    private static void writePending(File marker, Pending pending) throws IOException {
+        String state = (pending.installed ? "installed" : "prepared") + "\n"
+                + pending.before + "\n" + pending.after + "\n" + pending.rollback + "\n";
+        BackupFiles.atomicWrite(marker, state.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static Pending readPending(File marker) throws IOException {
+        byte[] bytes = BackupFiles.readFile(marker, 256);
+        String[] fields = new String(bytes, StandardCharsets.US_ASCII).split("\\n", -1);
+        if (fields.length != 5 || !fields[4].isEmpty()
+                || !("prepared".equals(fields[0]) || "installed".equals(fields[0]))
+                || !fields[1].matches("[0-9a-f]{64}") || !fields[2].matches("[0-9a-f]{64}")
+                || !(fields[3].isEmpty() || fields[3].matches("[0-9a-f]{64}")))
+            throw new IOException("Invalid backup restore state");
+        return new Pending("installed".equals(fields[0]), fields[1], fields[2], fields[3]);
+    }
+
+    /** Run before opening the gateway or accessing a stopped gateway's configuration. */
+    static void recoverPending(File config, File snapshot) throws Exception {
+        File marker = stateFile(config, RESTORE_PENDING);
+        if (!marker.exists()) return;
+        Pending pending = readPending(marker);
+        byte[] current = BackupFiles.readFile(config, EncryptedConfigBackup.MAX_CONFIG_BYTES);
+        try {
+            String actual = digest(current);
+            if (!actual.equals(pending.after) && actual.equals(pending.before)) {
+                BackupFiles.removeDurably(stateFile(config, ROLLBACK_PENDING));
+                BackupFiles.removeDurably(marker);
+                return;
+            }
+            if (!pending.installed && !actual.equals(pending.after))
+                throw new IOException("Configuration does not match interrupted backup restore");
+            EncryptedConfigBackup.validateConfig(current);
+            finishInstalled(config, snapshot, pending, NO_FAULT);
+        } finally { EncryptedConfigBackup.clear(current); }
+    }
+
+    private static void finishInstalled(File config, File snapshot, Pending pending, Fault fault) throws Exception {
+        File staged = stateFile(config, ROLLBACK_PENDING);
+        File stale = new File(snapshot.getAbsoluteFile().getParentFile(), STALE_MARKER);
+        if (!pending.rollback.isEmpty()) {
+            int limit = EncryptedConfigBackup.MAX_BACKUP_BYTES;
+            if (staged.exists()) {
+                if (!matchesDigest(staged, pending.rollback, limit))
+                    throw new IOException("Invalid pending rollback snapshot");
+                BackupFiles.replace(staged, snapshot);
+                fault.at("snapshotPublished");
+            } else if (!matchesDigest(snapshot, pending.rollback, limit)) {
+                File salvage = stateFile(config, "config-rollback-" + pending.rollback.substring(0, 16) + ".aibk");
+                if (!matchesDigest(salvage, pending.rollback, limit))
+                    throw new IOException("Pending rollback snapshot is missing");
+                // Copy rather than consume the independently addressable rescue artifact.
+                byte[] bytes = BackupFiles.readFile(salvage, limit);
+                try { BackupFiles.atomicWrite(snapshot, bytes); }
+                finally { EncryptedConfigBackup.clear(bytes); }
+            }
+            BackupFiles.syncParent(snapshot);
+            BackupFiles.removeDurably(stale);
+        } else if (snapshot.isFile()) {
+            BackupFiles.atomicWrite(stale, STALE_MARKER_BYTES);
+        }
+        BackupFiles.removeDurably(stateFile(config, RESTORE_PENDING));
+    }
+
     private static void compare(byte[] expected, byte[] data) throws Exception {
         byte[] actual = MessageDigest.getInstance("SHA-256").digest(data);
         try { if (expected == null || !MessageDigest.isEqual(expected, actual)) throw new IllegalStateException("configuration changed"); }
@@ -169,7 +303,8 @@ final class BackupRestoreTransaction {
                 // duplicate is really gone; otherwise the caller keeps the staged file.
                 return discardStaged(staged) ? target : null;
             }
-            AtomicConfigFile.replace(staged, target);
+            BackupFiles.replace(staged, target);
+            BackupFiles.syncParent(target);
             return target.isFile() && !staged.exists() ? target : null;
         } catch (Exception publishFailure) {
             if (rollbackFailure != null) rollbackFailure.addSuppressed(publishFailure);
@@ -199,26 +334,6 @@ final class BackupRestoreTransaction {
             byte[] b = BackupFiles.readFile(second, EncryptedConfigBackup.MAX_BACKUP_BYTES);
             try { return Arrays.equals(a, b); } finally { EncryptedConfigBackup.clear(a); EncryptedConfigBackup.clear(b); }
         } catch (Exception unreadable) { return false; }
-    }
-
-    /** Best effort: a missing marker only drops a UI warning, it never changes user data. */
-    private void markSnapshotStale() {
-        try {
-            File directory = snapshot.getAbsoluteFile().getParentFile();
-            if (directory == null || !snapshot.isFile()) return;
-            BackupFiles.atomicWrite(new File(directory, STALE_MARKER), STALE_MARKER_BYTES);
-        } catch (Exception ignored) { }
-    }
-
-    /** A freshly published snapshot is current again, so the warning no longer applies. */
-    private void clearStaleMarker() {
-        try {
-            File directory = snapshot.getAbsoluteFile().getParentFile();
-            if (directory == null) return;
-            File marker = new File(directory, STALE_MARKER);
-            // Leaving the marker only keeps a warning visible; never fail the restore for it.
-            if (marker.isFile()) marker.delete();
-        } catch (Exception ignored) { }
     }
 
     /** Seam for the durable write of a rescue copy; production uses the atomic writer. */

@@ -74,12 +74,16 @@ let appConfig = {
 };
 let routingEnabledState = false;
 let groupPostCount = 0;
+let onRoutingWrite;
 window.fetch = function(url, init) {
   const p = String(url);
   if (p === '/api/routing') {
     if (init && init.method === 'POST') {
       const b = JSON.parse(init.body);
-      if ('enabled' in b) routingEnabledState = !!b.enabled;
+      if ('enabled' in b) {
+        if (onRoutingWrite) return onRoutingWrite(b);
+        routingEnabledState = !!b.enabled;
+      }
     }
     return Promise.resolve({ ok: true, json: async () => ({ ok: true, enabled: routingEnabledState, bareModelFallback: false }) });
   }
@@ -136,6 +140,22 @@ eval(kaScript);
     boxPointerEvents: getComputedStyle(box).pointerEvents
   };
 
+  let settleDisable;
+  onRoutingWrite = b => new Promise(resolve => {
+    settleDisable = () => {
+      routingEnabledState = !!b.enabled;
+      resolve({ ok: true, json: async () => ({ ok: true, enabled: routingEnabledState }) });
+    };
+  });
+  const turningOff = setGroupsEnabled(false);
+  const lockedDuringDisable = addBtn.disabled && box.classList.contains('is-routing-disabled');
+  const beforePendingOps = groupDraft.length;
+  addNewGroup();
+  const blockedDuringDisable = groupDraft.length === beforePendingOps;
+  settleDisable();
+  await turningOff;
+  onRoutingWrite = null;
+
   // === Bug 2: Keep-alive center under reduced motion (Android 16 / data-motion="reduced") ===
   document.getElementById('tab-overview').classList.remove('active');
   document.getElementById('tab-routing').classList.add('active');
@@ -166,7 +186,7 @@ eval(kaScript);
   const frameStyle = getComputedStyle(frame);
 
   document.getElementById('result').textContent = JSON.stringify({
-    bug1: { lockedState, countBefore, afterLockedOps, unlockedState },
+    bug1: { lockedState, countBefore, afterLockedOps, unlockedState, lockedDuringDisable, blockedDuringDisable },
     bug2: {
       kaHidden: kaView.hidden,
       overviewActive: document.getElementById('tab-overview').classList.contains('active'),
@@ -210,6 +230,8 @@ assert.equal(out.bug1.unlockedState.addBtnDisabled, false);
 assert.equal(out.bug1.unlockedState.boxClass, false);
 assert.equal(out.bug1.unlockedState.boxInert, false);
 assert.notEqual(out.bug1.unlockedState.boxPointerEvents, 'none');
+assert.equal(out.bug1.lockedDuringDisable, true, 'pending close must immediately lock routing controls');
+assert.equal(out.bug1.blockedDuringDisable, true, 'pending close must guard direct mutation entry points');
 
 // Assert Bug 2
 assert.equal(out.bug2.kaHidden, false);

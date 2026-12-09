@@ -27,8 +27,8 @@ final class AppUpdateManager {
     static long nextDelay(JSONObject state,long now) {
         if(state.optBoolean("busy"))return 30000;
         long last=state.optLong("lastChecked",0);
-        if(last>now)return 1000;
-        long next=last>0?last+AppUpdateCore.INTERVAL:now+(state.optString("error").isEmpty()?AppUpdateCore.INTERVAL:AppUpdateCore.ERROR_BACKOFF);
+        long next=last>now?now+1000:last>0?last+AppUpdateCore.INTERVAL
+                :now+(state.optString("error").isEmpty()?AppUpdateCore.INTERVAL:AppUpdateCore.ERROR_BACKOFF);
         long retry=state.optLong("retryAfter",0);if(retry>now&&retry-now<=AppUpdateCore.MAX_BACKOFF)next=Math.max(next,retry);
         return Math.max(1000,Math.min(AppUpdateCore.MAX_BACKOFF,next-now));
     }

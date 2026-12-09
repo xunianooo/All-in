@@ -75,7 +75,7 @@ public final class TraeProtocol {
         int status; String safe;
         if(code.equals("1001") || code.equals("401")) {status=401;safe="Trae 登录已失效，请重新登录";}
         else if(code.equals("1005") && !plan.isEmpty()) {status=403;safe="当前 Trae 账号套餐（"+planDisplayName(plan)+"）不支持所选模型";}
-        else if(code.equals("4008") || code.equals("1005") || lower.matches("(?s).*\\b(quota|rate|exceed(?:ed|s|ing)?)\\b.*")) {status=429;safe="Trae 请求频率或额度已达限制，请稍后重试";}
+        else if(code.equals("4008") || code.equals("1005") || code.equals("4011") || lower.matches("(?s).*\\b(quota|rate|exceed(?:ed|s|ing)?)\\b.*")) {status=429;safe="Trae 请求频率或额度已达限制，请稍后重试";}
         else if(code.equals("4001") || code.equals("4023")) {status=400;safe="Trae 不支持请求的功能";}
         else {status=502;safe="Trae 上游返回错误";}
         return new UpstreamError(code,status,safe,plan);

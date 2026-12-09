@@ -103,8 +103,59 @@ public final class CodexPersistenceOfflineTest {
                 .getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0)
                 .optString("refresh").equals("old-refresh"), "pending recovery must not write credentials");
     }
+    static void ambiguousRefreshStaysFencedAfterRestart() throws Exception {
+        Fixture fixture = new Fixture();
+        java.util.concurrent.atomic.AtomicInteger posts = new java.util.concurrent.atomic.AtomicInteger();
+        com.sun.net.httpserver.HttpServer upstream = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        upstream.createContext("/", exchange -> {
+            try {
+                posts.incrementAndGet();
+                try (java.io.InputStream body = exchange.getRequestBody()) {
+                    while (body.read() != -1) { /* consume the synthetic POST */ }
+                }
+                byte[] malformed = "{\"access_token\":\"fixture\"} trailing".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, malformed.length);
+                exchange.getResponseBody().write(malformed);
+            } finally { exchange.close(); }
+        });
+        upstream.start();
+        CodexAuth.CatalogConnectionFactory saved = CodexAuth.refreshConnectionFactoryForTests;
+        try {
+            CodexAuth.refreshConnectionFactoryForTests = unused -> (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + upstream.getAddress().getPort()).openConnection();
+            try {
+                CodexAuth.refreshToken(fixture.bind(), "forced");
+                throw new AssertionError("ambiguous refresh accepted");
+            } catch (CodexAuth.RefreshFailure expected) {
+                check("parse_response".equals(expected.stage), "unexpected response classification");
+            }
+            check(posts.get() == 1, "first refresh must reach the upstream once");
+            for (int i = 0; i < 2; i++) {
+                try {
+                    CodexAuth.refreshToken(fixture.bind(), "forced");
+                    throw new AssertionError("fenced refresh accepted");
+                } catch (CodexAuth.RefreshFailure expected) {
+                    check("refresh_fenced".equals(expected.stage), "fenced failure was not classified");
+                }
+                if (i == 0) {
+                    fixture.gateway = RoutingSetupOfflineTest.server(new JSONObject(
+                            new String(Files.readAllBytes(fixture.file.toPath()), StandardCharsets.UTF_8)));
+                    fixture.field("configFile").set(fixture.gateway, fixture.file);
+                }
+            }
+            check(posts.get() == 1, "old refresh replayed after ambiguous response");
+            check(new File(fixture.file.getParentFile(), "refresh-uncertain.codex.fence").isFile(),
+                    "Codex fence must survive a gateway restart");
+        } finally {
+            CodexAuth.refreshConnectionFactoryForTests = saved;
+            upstream.stop(0);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         apiKeyLabelDoesNotDisclose();
+        ambiguousRefreshStaysFencedAfterRestart();
         recoveryDiagnostics();
         Fixture good=new Fixture(); CodexAuth.SignInInfo one=good.bind();
         one.refreshCommit.commit(oldInfo(),candidate());

@@ -10,6 +10,7 @@ import fi.iki.elonen.NanoHTTPD.Response;
 import fi.iki.elonen.NanoHTTPD.Response.Status;
 
 import com.gaeul.allin.json.JSONArray;
+import com.gaeul.allin.json.JSONException;
 import com.gaeul.allin.json.JSONObject;
 
 import java.io.*;
@@ -3034,7 +3035,8 @@ public class GatewayServer extends NanoHTTPD {
             return Long.MAX_VALUE;
         }
         if ("codex".equals(provider)) {
-            if (!"chatgpt".equalsIgnoreCase(account.optString("authMode", "chatgpt"))) return Long.MAX_VALUE;
+            if (!"chatgpt".equalsIgnoreCase(account.optString("authMode", "chatgpt"))
+                    || refreshFenceHit("codex", account.optString("refresh", ""))) return Long.MAX_VALUE;
             long expires = account.optLong("expires", 0L);
             long lastRefresh = account.optLong("lastRefresh", 0L);
             long byExpiry = expires > 0L ? expires - CODEX_SCHEDULED_LEAD_MS : Long.MAX_VALUE;
@@ -3928,7 +3930,9 @@ public class GatewayServer extends NanoHTTPD {
                 NetworkPolicy.parse(networkFromConfig(result.config));
                 GatewayAccessCatalog.preserveAccountScope(configJson,result.config);
                 Runnable hook=configWriteHookForTests;if(hook!=null)hook.run();
-                writeConfigAndConfirm(result.config.toString(2), 1, null);
+                if (!writeConfigAndConfirm(result.config.toString(2), 1, null)) {
+                    result.summary.put("persistenceUnconfirmed", true);
+                }
             } catch(Exception failure) {throw new IOException("账号保存失败，原有配置保留，请重试");}
             publishConfig(result.config);traeConfigEpoch++;runPostCommitEffects();
             clearImportedAntigravityRests(beforeTransfer, result.config);
@@ -5500,7 +5504,7 @@ public class GatewayServer extends NanoHTTPD {
                 try { routingReads.execute(()->{
                     try {
                         synchronized(GatewayServer.this){JSONObject p=getProviderById(id);if(stopping||p==null||"rotate".equals(AccountRoutingPolicy.mode(p))||!billingAccountCurrent(id,snapshot))return;}
-                        JSONObject allowance=safeAllowance(id,fetchBillingAllowance(id,snapshot));
+                        JSONObject allowance=safeAllowance(id,fetchBillingAllowance(id,snapshot,Long.MAX_VALUE));
                         synchronized(GatewayServer.this){if(!stopping&&billingAccountCurrent(id,snapshot))accountRouter().observe(routingSeat(id,snapshot),"loomy".equals(id)?ProviderAllowance.loomyRouting(allowance):allowance,System.currentTimeMillis());}
                     } catch(Exception unavailable) { /* Missing readings fall back to local load. */ }
                     finally {synchronized(GatewayServer.this){routingReadBusy.remove(seat.ref);}}
@@ -5540,7 +5544,7 @@ public class GatewayServer extends NanoHTTPD {
                         return saveCatPawLogin(name, token, uid, verifiedCredentials);
                     }
                     public JSONObject refreshBalance(JSONObject account, long revision) throws Exception {
-                        JSONObject row = billingAccountItem(CatPawAuth.ID, null, true, account, null);
+                        JSONObject row = billingAccountItem(CatPawAuth.ID, null, true, account, null, Long.MAX_VALUE);
                         synchronized (GatewayServer.this) {
                             if (available() && row != null && revision == revision(account.optString("id"))
                                     && billingAccountCurrent(CatPawAuth.ID, account)) {
@@ -5588,19 +5592,34 @@ public class GatewayServer extends NanoHTTPD {
         return m;
     }
 
-    private JSONObject fetchTraeAllowance(JSONObject account) throws Exception {
-        JSONObject active = account;
-        String accId = account == null ? "" : account.optString("id", "").trim();
-        if (!accId.isEmpty()) {
-            try {
-                JSONObject leased = traeControl().lease(accId, REQUEST_CONTEXT.get());
-                if (leased != null) active = leased;
-            } catch (Exception leaseFailure) {
-                if (account.optLong("expires", 0L) <= System.currentTimeMillis()) throw leaseFailure;
-            }
+    private JSONObject fetchTraeAllowance(JSONObject account, long softDeadlineNs) throws Exception {
+        String id = account.optString("id", "");
+        if (id.isEmpty()) throw new IOException("Trae account unavailable");
+        long previousRevision;
+        synchronized (this) {
+            if (!billingAccountCurrent("trae-cn", account)) throw new IOException("Trae account changed");
+            previousRevision = accountRevision("trae-cn", "id:" + id);
+            if (previousRevision == 0L) throw new IOException("Trae account unavailable");
         }
-        JSONObject usage=TraeAuth.request(active,"/trae/api/v2/pay/ide_user_ent_usage","POST",
-                new JSONObject().put("require_usage",true).put("req_source",0),NetworkPolicy.capture(),REQUEST_CONTEXT.get());
+        long timeoutMs = softDeadlineNs == Long.MAX_VALUE ? BILLING_BASE_TIMEOUT_MS
+                : Math.min(BILLING_BASE_TIMEOUT_MS, java.util.concurrent.TimeUnit.NANOSECONDS
+                        .toMillis(softDeadlineNs - System.nanoTime()));
+        if (timeoutMs <= 0L) throw new java.net.SocketTimeoutException("Trae billing deadline exceeded");
+        JSONObject usage;
+        try (RequestContext context = new RequestContext("trae-billing", NetworkPolicy.capture(), timeoutMs)) {
+            JSONObject active = traeControl().leaseForBilling(id, context, previousRevision);
+            long activeRevision = active.optLong("_traeEpoch", 0L);
+            active.remove("_traeEpoch");
+            synchronized (this) {
+                if (activeRevision == 0L || accountRevision("trae-cn", "id:" + id) != activeRevision
+                        || !billingAccountCurrent("trae-cn", active)) throw new IOException("Trae account changed");
+                // The billing response is checked against this worker's credential snapshot.
+                account.clear();
+                for (String field : active.keySet()) account.put(field, active.get(field));
+            }
+            usage = TraeAuth.request(active, "/trae/api/v2/pay/ide_user_ent_usage", "POST",
+                    new JSONObject().put("require_usage", true).put("req_source", 0), context.network, context);
+        }
         JSONArray packs=usage.optJSONArray("user_entitlement_pack_list");
         if(packs==null) throw new IOException("Trae usage response missing entitlement packs");
         long now=System.currentTimeMillis();
@@ -5666,7 +5685,7 @@ public class GatewayServer extends NanoHTTPD {
         return openVendorConnection(url);
     }
 
-    private JSONObject fetchBillingAllowance(String provider, JSONObject account) throws Exception {
+    private JSONObject fetchBillingAllowance(String provider, JSONObject account, long softDeadlineNs) throws Exception {
         ProviderBillingTransport fixture = billingTransport;
         if (fixture != null) return fixture.allowance(provider, account);
         String token = account.optString("token", "");
@@ -5780,7 +5799,7 @@ public class GatewayServer extends NanoHTTPD {
             }
             return result;
         }
-        case "trae-cn": return fetchTraeAllowance(account);
+        case "trae-cn": return fetchTraeAllowance(account, softDeadlineNs);
         case "loomy": {
             return ProviderAllowance.fromLoomy(loomyApi().usage(token),System.currentTimeMillis());
         }
@@ -6032,7 +6051,8 @@ public class GatewayServer extends NanoHTTPD {
         return Math.min(BILLING_MAX_TIMEOUT_MS, BILLING_BASE_TIMEOUT_MS + extraBatches * 5_000L);
     }
 
-    private JSONObject billingAccountItem(String id, JSONArray ids, boolean supported, JSONObject a, Map<String, Long> snapshotEpochs) throws Exception {
+    private JSONObject billingAccountItem(String id, JSONArray ids, boolean supported, JSONObject a,
+                                          Map<String, Long> snapshotEpochs, long softDeadlineNs) throws Exception {
         if(Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
         JSONObject item=new JSONObject().put("accountId",a.optString("id", "")).put("name",a.optString("name", ""));
         if("zcode".equals(id) && !a.optString("jwt","").isEmpty()) {
@@ -6049,7 +6069,7 @@ public class GatewayServer extends NanoHTTPD {
                 else item.put("errorKind","unknown");
             } catch(Exception e) { item.put("errorKind","unavailable"); }
         } else if(!supported && billingTransport==null) item.put("errorKind",java.util.Arrays.asList("qoder_cn","workbuddy","workbuddy-ai","raccoon","trae-cn","trae-international","loomy","antigravity").contains(id)?"not_provided":"unsupported");
-        else try { JSONObject allowance=safeAllowance(id,fetchBillingAllowance(id,a)); if(allowance==null) item.put("errorKind","unknown"); else item.put("allowance",allowance); }
+        else try { JSONObject allowance=safeAllowance(id,fetchBillingAllowance(id,a,softDeadlineNs)); if(allowance==null) item.put("errorKind","unknown"); else item.put("allowance",allowance); }
         catch(CatPawAuth.AccountFailure e) {
             item.put("errorKind", e.expired() ? "sign_in_required" : "unavailable")
                     .put("failureKind", FailureLayers.name(FailureLayers.http(e.httpStatus)));
@@ -6144,7 +6164,7 @@ public class GatewayServer extends NanoHTTPD {
         }
         if (enabledAccounts.size() <= 1) {
             for (JSONObject a : enabledAccounts) {
-                JSONObject item = billingAccountItem(id, ids, supported, a, snapshotEpochs);
+                JSONObject item = billingAccountItem(id, ids, supported, a, snapshotEpochs, softDeadlineNs);
                 if (item != null) results.put(item);
             }
             return new JSONObject().put("ok",true).put("provider",id).put("accounts",results).put("models",models);
@@ -6166,7 +6186,7 @@ public class GatewayServer extends NanoHTTPD {
                 workerAccounts.add(account);
                 java.util.concurrent.FutureTask<JSONObject> future = new java.util.concurrent.FutureTask<>(() -> {
                     slots.acquire();
-                    try { return billingAccountItem(id, ids, supported, account, snapshotEpochs); }
+                    try { return billingAccountItem(id, ids, supported, account, snapshotEpochs, softDeadlineNs); }
                     finally { slots.release(); }
                 });
                 futures.add(future);
@@ -8393,6 +8413,7 @@ public class GatewayServer extends NanoHTTPD {
         ret.put("done", done);
         if (setup != null) ret.put("doneAt", setup.optLong("doneAt", 0));
         ret.put("authKeyIsWeak", weak);
+        ret.put("lanAuthKeyUsable", done && !weak);
         ret.put("authKeyLength", key.length());
         ret.put("authKeyIsDefault", publishedDefault);
         ret.put("authKeyIsLegacyDefault", publishedDefault);
@@ -8402,7 +8423,7 @@ public class GatewayServer extends NanoHTTPD {
         ret.put("authKeyMinLengthForRemote", MIN_REMOTE_AUTH_KEY_LENGTH);
         ret.put("configRecovery", configRecoveryStatus());
         ret.put("port", getListeningPort());
-        ret.put("ip", getLocalIpAddress());
+        ret.put("ip", GatewayLanAddress.find(context));
         JSONObject listen = listenStatus();
         for (java.util.Iterator<String> names = listen.keys(); names.hasNext(); ) {
             String name = names.next();
@@ -8574,6 +8595,12 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    private static Response rejectBeforeBody(Response response) {
+        // NanoHTTPD would otherwise reuse this socket with the rejected request body still pending.
+        response.closeConnection(true);
+        return response;
+    }
+
     /** 鉴权失败的统一回包 */
     private Response unauthorizedResponse() {
         JSONObject err = new JSONObject();
@@ -8662,7 +8689,7 @@ public class GatewayServer extends NanoHTTPD {
         if (port > 0 && port <= 65535) {
             if ("0.0.0.0".equals(host) || "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
                 local = "http://127.0.0.1:" + port + "/v1";
-            if (validGatewayIpv4(ip) && ("0.0.0.0".equals(host) || host.equals(ip)))
+            if (GatewayLanAddress.isLanIpv4(ip) && ("0.0.0.0".equals(host) || host.equals(ip)))
                 lan = "http://" + ip + ":" + port + "/v1";
         }
         JSONObject info = new JSONObject();
@@ -8672,70 +8699,7 @@ public class GatewayServer extends NanoHTTPD {
         return info;
     }
 
-    private static boolean validGatewayIpv4(String ip) {
-        if (ip == null) return false;
-        String[] parts = ip.split("\\.", -1);
-        if (parts.length != 4) return false;
-        int[] octets = new int[4];
-        for (int i = 0; i < 4; i++) {
-            if (parts[i].isEmpty() || parts[i].length() > 3) return false;
-            for (int j = 0; j < parts[i].length(); j++)
-                if (parts[i].charAt(j) < '0' || parts[i].charAt(j) > '9') return false;
-            if (parts[i].length() > 1 && parts[i].charAt(0) == '0') return false;
-            octets[i] = Integer.parseInt(parts[i]);
-            if (octets[i] > 255) return false;
-        }
-        return octets[0] == 10 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
-                || (octets[0] == 192 && octets[1] == 168);
-    }
 
-    public static String getLocalIpAddress() {
-        // 以前的实现直接返回第一个非回环 IPv4，开着 Clash 时会先命中 tun0(172.19.0.1)，
-        // 面板「服务地址」就是错的，电脑根本连不上。
-        // 现在按可用性打分：
-        //   0 = Wi-Fi 局域网地址（192.168/10/172.16-31，且不是 tun/tap），最想让用户看到
-        //   1 = 蜂窝网络 IPv4（100.x 等），仅本机/同设备可用
-        //   2 = VPN 隧道地址（tun0），最后才用
-        String best = null;
-        int bestScore = Integer.MAX_VALUE;
-        try {
-            for (Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces(); en.hasMoreElements();) {
-                NetworkInterface intf = en.nextElement();
-                try {
-                    if (intf.isLoopback()) continue;
-                } catch (Exception ignored) {
-                }
-                String nm = intf.getName() == null ? "" : intf.getName().toLowerCase();
-                boolean tunnel = nm.startsWith("tun") || nm.startsWith("tap") || nm.startsWith("ip6")
-                        || nm.startsWith("sit") || nm.startsWith("dummy") || nm.startsWith("ifb");
-                boolean cellular = nm.startsWith("ccmni") || nm.startsWith("rmnet") || nm.startsWith("pdp")
-                        || nm.startsWith("wwan");
-                for (Enumeration<InetAddress> enumIpAddr = intf.getInetAddresses(); enumIpAddr.hasMoreElements();) {
-                    InetAddress inetAddress = enumIpAddr.nextElement();
-                    if (inetAddress.isLoopbackAddress() || !(inetAddress instanceof Inet4Address)) continue;
-                    if (inetAddress.isLinkLocalAddress()) continue;
-                    String ip = inetAddress.getHostAddress();
-                    if (ip == null || ip.isEmpty()) continue;
-                    boolean privateIp = ip.startsWith("192.168.") || ip.startsWith("10.")
-                            || ip.startsWith("172.16.") || ip.startsWith("172.17.") || ip.startsWith("172.18.")
-                            || ip.startsWith("172.19.") || ip.startsWith("172.2") || ip.startsWith("172.30.")
-                            || ip.startsWith("172.31.");
-                    int score;
-                    if (tunnel) score = 2;
-                    else if (privateIp) score = 0;
-                    else if (cellular) score = 1;
-                    else score = 1;
-                    // 192.168 段是家用/办公 Wi-Fi 最常见形态，同分时优先
-                    if (score < bestScore || (score == bestScore && ip.startsWith("192.168."))) {
-                        bestScore = score;
-                        best = ip;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return best == null ? "127.0.0.1" : best;
-    }
 
     private static boolean isEventStream(Response response) {
         if (response == null || response.getMimeType() == null) return false;
@@ -8823,14 +8787,14 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private Response serveWithNetworkScope(IHTTPSession session) {
-        if (stopping || backupRetired) return errorResponse(503, backupRetired ? "Gateway retired for restore" : "Gateway stopping");
+        if (stopping || backupRetired) return rejectBeforeBody(errorResponse(503, backupRetired ? "Gateway retired for restore" : "Gateway stopping"));
         if (GatewayAccessPolicy.management(session.getUri()) && !isLocalRequest(session) && managementAccessQuarantined()) {
-            return newFixedLengthResponse(Status.FORBIDDEN, "application/json",
-                    "{\"error\":{\"message\":\"LAN management access is quarantined. Use the phone app to recover.\"}}");
+            return rejectBeforeBody(newFixedLengthResponse(Status.FORBIDDEN, "application/json",
+                    "{\"error\":{\"message\":\"LAN management access is quarantined. Use the phone app to recover.\"}}"));
         }
         // Reject before preflight, held-response commitment, body reads, and any side effects.
         if (!GatewayAccessPolicy.originAllowed(session.getHeaders()))
-            return newFixedLengthResponse(Status.FORBIDDEN,"application/json","{\"error\":{\"message\":\"Untrusted request origin or Host\"}}");
+            return rejectBeforeBody(newFixedLengthResponse(Status.FORBIDDEN,"application/json","{\"error\":{\"message\":\"Untrusted request origin or Host\"}}"));
         try {
             Map<String, String> hs = session.getHeaders();
             CURRENT_ORIGIN.set(hs == null ? null : hs.get("origin"));
@@ -8838,7 +8802,7 @@ public class GatewayServer extends NanoHTTPD {
             CURRENT_ORIGIN.set(null);
         }
         if (!GatewayAccessPolicy.known(session.getUri()))
-            return newFixedLengthResponse(Status.NOT_FOUND,"application/json","{\"error\":{\"message\":\"Unknown gateway route\"}}");
+            return rejectBeforeBody(newFixedLengthResponse(Status.NOT_FOUND,"application/json","{\"error\":{\"message\":\"Unknown gateway route\"}}"));
         if (GatewayAccessPolicy.staticRoute(session.getUri()) && session.getMethod()!=Method.GET
                 && session.getMethod()!=Method.HEAD && session.getMethod()!=Method.OPTIONS) {
             Response rejected=errorResponse(405,"Static resources accept GET or HEAD only");
@@ -8847,8 +8811,8 @@ public class GatewayServer extends NanoHTTPD {
             return rejected;
         }
         if ("/api/health".equals(session.getUri())) {
-            if (!isLocalRequest(session)) return newFixedLengthResponse(Status.FORBIDDEN, "text/plain", "Loopback only");
-            if (session.getMethod() != Method.GET) return newFixedLengthResponse(Status.METHOD_NOT_ALLOWED, "text/plain", "GET required");
+            if (!isLocalRequest(session)) return rejectBeforeBody(newFixedLengthResponse(Status.FORBIDDEN, "text/plain", "Loopback only"));
+            if (session.getMethod() != Method.GET) return rejectBeforeBody(newFixedLengthResponse(Status.METHOD_NOT_ALLOWED, "text/plain", "GET required"));
             Response health = newFixedLengthResponse(Status.OK, "application/json; charset=UTF-8",
                     new JSONObject().put("ok", true).put("service", "com.gaeul.allin")
                             .put("instance", healthInstanceId()).toString());
@@ -8857,8 +8821,8 @@ public class GatewayServer extends NanoHTTPD {
         }
         if (!isModelRequest(session)) return serveTrackedRequest(session);
         final ForwardRequestGate gate = requestGate();
-        if (!gate.enter()) return newFixedLengthResponse(Status.SERVICE_UNAVAILABLE, "application/json",
-                "{\"error\":{\"message\":\"Gateway listener is recovering; retry shortly\"}}");
+        if (!gate.enter()) return rejectBeforeBody(newFixedLengthResponse(Status.SERVICE_UNAVAILABLE, "application/json",
+                "{\"error\":{\"message\":\"Gateway listener is recovering; retry shortly\"}}"));
         notifyRequestActivity();
         final RequestContext request;
         try {
@@ -8876,7 +8840,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean registered = false;
         try {
             registered = registerContext(request);
-            if (!registered) return errorResponse(503,"Gateway request capacity exhausted or stopping");
+            if (!registered) return rejectBeforeBody(errorResponse(503,"Gateway request capacity exhausted or stopping"));
         } finally {
             if (!registered) {
                 try { finishContext(request); } finally { gate.leave(); notifyRequestActivity(); }
@@ -8898,14 +8862,14 @@ public class GatewayServer extends NanoHTTPD {
             }
             Response response;
             PatiencePolicy resilience;
-            try { resilience=resiliencePolicy(); } catch(IllegalArgumentException invalid) { return errorResponse(503,"Invalid resilience settings"); }
+            try { resilience=resiliencePolicy(); } catch(IllegalArgumentException invalid) { return rejectBeforeBody(errorResponse(503,"Invalid resilience settings")); }
             RESILIENCE_SCOPE.set(resilience);
             boolean standard=java.util.Arrays.asList("/v1/chat/completions","/v1/messages","/v1/responses","/responses").contains(session.getUri()) && session.getMethod()==Method.POST;
             if(standard && resilience.heartbeat) {
                 // Complete auth and bounded ingress on the request thread before any HTTP commitment.
-                if(!setupDone() && !isLocalRequest(session)) return errorResponse(403,"Complete local setup first");
-                if(publishedDefaultKeyBlocksRequest(session)) return publishedDefaultKeyResponse();
-                if(!authorized(session,session.getUri())) return unauthorizedResponse();
+                if(!setupDone() && !isLocalRequest(session)) return rejectBeforeBody(errorResponse(403,"Complete local setup first"));
+                if(publishedDefaultKeyBlocksRequest(session)) return rejectBeforeBody(publishedDefaultKeyResponse());
+                if(!authorized(session,session.getUri())) return rejectBeforeBody(unauthorizedResponse());
                 String raw=readUtf8Body(session);
                 if(BODY_ERROR.get()!=null) return ingressErrorResponse(BODY_ERROR.get());
                 boolean streaming=false;
@@ -9105,7 +9069,7 @@ public class GatewayServer extends NanoHTTPD {
 
         // 向导完成前只允许本机访问，包括静态页面和预检请求。
         GATEWAY_EVENT_STAGE.set("auth");
-        if (!setupDone() && !isLocalRequest(session)) return errorResponse(403, "请先在手机本机完成首次设置");
+        if (!setupDone() && !isLocalRequest(session)) return rejectBeforeBody(errorResponse(403, "请先在手机本机完成首次设置"));
 
         // 关键：CORS 预检 OPTIONS 请求无条件优先放行，绝不能被鉴权拦截或读 body 阻塞！
         if ("OPTIONS".equalsIgnoreCase(method)) {
@@ -9116,10 +9080,10 @@ public class GatewayServer extends NanoHTTPD {
 
         // 鉴权闸门放在读 body 之前：未授权请求不该先把内存吃掉
         if(GatewayAccessPolicy.management(uri) && GatewayManagementCredential.get().isEmpty())
-            return errorResponse(503,"手机管理身份暂不可用，请检查应用存储后重新打开；不会自动替换已有凭证");
+            return rejectBeforeBody(errorResponse(503,"手机管理身份暂不可用，请检查应用存储后重新打开；不会自动替换已有凭证"));
         if (GatewayAccessPolicy.model(uri) && publishedDefaultKeyBlocksRequest(session))
-            return publishedDefaultKeyResponse();
-        if (!authorized(session, uri)) return unauthorizedResponse();
+            return rejectBeforeBody(publishedDefaultKeyResponse());
+        if (!authorized(session, uri)) return rejectBeforeBody(unauthorizedResponse());
 
         GATEWAY_EVENT_STAGE.set("ingress");
         final String rawBody;
@@ -9207,7 +9171,7 @@ public class GatewayServer extends NanoHTTPD {
                 JSONObject status = new JSONObject();
                 status.put("ok", true);
                 int port = getListeningPort();
-                String ip = getLocalIpAddress();
+                String ip = GatewayLanAddress.find(context);
                 ListenPlan plan = listenPlan();
                 JSONObject address = gatewayAddressInfo(port, ip, plan.host);
                 status.put("port", port);
@@ -9249,7 +9213,7 @@ public class GatewayServer extends NanoHTTPD {
 
             if ("/api/eta/import".equals(uri)) {
                 JSONObject ret = new JSONObject();
-                String base = gatewayAddressInfo(getListeningPort(), getLocalIpAddress(), listenPlan().host).getString("localBaseUrl");
+                String base = gatewayAddressInfo(getListeningPort(), "", listenPlan().host).getString("localBaseUrl");
                 String key = configuredAuthKey();
                 String recommended = "";
                 JSONArray modelsOut = new JSONArray();
@@ -10258,7 +10222,9 @@ public class GatewayServer extends NanoHTTPD {
                 }
 
                 JSONObject ret = buildSetupStatus();
-                ret.put("authKey", configuredAuthKey());
+                String key = configuredAuthKey();
+                ret.put("authKey", key);
+                ret.put("lanAuthKeyUsable", setupDone() && authKeyAllowsRemoteAccess(key));
                 return jsonResponse(ret);
             }
 
@@ -10325,14 +10291,17 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     ret.put("ok", true);
                     ret.put("authKey", newKey);
+                    ret.put("lanAuthKeyUsable", setupDone() && authKeyAllowsRemoteAccess(newKey));
                     return jsonResponse(ret);
                 }
                 ret.put("ok", true);
-                ret.put("authKey", configuredAuthKey());
+                String key = configuredAuthKey();
+                ret.put("authKey", key);
+                ret.put("lanAuthKeyUsable", setupDone() && authKeyAllowsRemoteAccess(key));
                 ret.put("authKeyConflict", inferenceCredentialConflicts());
                 ret.put("managementCredentialQuarantined", managementAccessQuarantined());
                 ret.put("port", getListeningPort());
-                ret.put("ip", getLocalIpAddress());
+                ret.put("ip", GatewayLanAddress.find(context));
                 return jsonResponse(ret);
             }
 
@@ -10370,6 +10339,13 @@ public class GatewayServer extends NanoHTTPD {
                     ret.put("error", "缺少 flowId");
                     return jsonResponse(ret);
                 }
+                ZCodeAuth.Flow flow = ZCodeAuth.loginFlow(flowId);
+                if (flow == null) {
+                    ret.put("ok", false).put("status", "failed").put("error", "登录流程不存在或已结束，请重新发起");
+                    return jsonResponse(ret);
+                }
+                synchronized (flow) {
+                if (flow.receipt != null && System.currentTimeMillis() <= flow.deadline) return jsonResponse(flow.receipt);
                 try {
                     ZCodeAuth.PollResult pr = ZCodeAuth.poll(flowId);
                     ret.put("ok", true);
@@ -10386,6 +10362,7 @@ public class GatewayServer extends NanoHTTPD {
                             ret.put("ok", false);
                             ret.put("status", "no-plan");
                             ret.put("error", "该账号没有 GLM Coding Plan（ZCode 的免费额度只能用 App 自身会话，不支持 API Key 方式）");
+                            flow.complete(ret);
                             return jsonResponse(ret);
                         }
                         String zcName = (pr.account == null || pr.account.isEmpty())
@@ -10416,24 +10393,28 @@ public class GatewayServer extends NanoHTTPD {
                             ret.put("duplicate", true);
                             ret.put("keyId", zcDup.optString("id", ""));
                             ret.put("error", dupMsg);
+                            flow.complete(ret);
                             return jsonResponse(ret);
                         }
 
                         String accId = addZCodeAccount(site, pr.signIn, pr.account);
                         if (!accountAddSucceeded(accId)) {
                             ret.put("ok", false);
-                            ret.put("error", "账号凭据已取到，但配置写入失败，未加入账号池，请重试");
+                            ret.put("status", "pending").put("retrySave", true);
+                            ret.put("error", "账号凭据已取到，配置暂未保存，正在重试写入");
                             return jsonResponse(ret);
                         }
                         ret.put("keyId", accId);
                         ret.put("plan", pr.signIn.plan == null ? "" : pr.signIn.plan);
                         ret.put("site", site);
+                        flow.complete(ret);
                     }
                 } catch (Exception e) {
                     ret.put("ok", false);
                     ret.put("error", e.getMessage() == null ? "轮询失败" : e.getMessage());
                 }
                 return jsonResponse(ret);
+                }
             }
 
             // 3.10 Qoder（国内版 qoder.cn）设备流登录初始化
@@ -11177,13 +11158,11 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 ret.put("ok", true);
                 ret.put("status", flow.status);
-                if ("done".equals(flow.status) && flow.result != null) {
-                    ret.put("account", flow.result.email);
-                    ret.put("plan", flow.result.planType);
-                    codexFlows.remove(flowId);
+                if ("done".equals(flow.status)) {
+                    ret.put("account", flow.account);
+                    ret.put("plan", flow.plan);
                 } else if ("failed".equals(flow.status)) {
                     ret.put("error", flow.error);
-                    codexFlows.remove(flowId);
                 }
                 return jsonResponse(ret);
             }
@@ -11215,7 +11194,7 @@ public class GatewayServer extends NanoHTTPD {
                     ret.put("account", info.email);
                     ret.put("plan", info.planType);
                     ret.put("accountId", info.accountId);
-                    codexFlows.remove(matchedFlow.flowId,matchedFlow);
+                    matchedFlow.complete(info);
                 } catch (Exception e) {
                     ret.put("ok", false);
                     ret.put("error", e.getMessage() == null ? "授权换取失败" : e.getMessage());
@@ -11230,7 +11209,8 @@ public class GatewayServer extends NanoHTTPD {
                     JSONObject req = rawBody.isEmpty() ? new JSONObject() : new JSONObject(rawBody);
                     String raw = req.optString("raw", "").trim();
                     if (raw.isEmpty()) return errorResponse(400, "凭据内容为空");
-                    CodexAuth.SignInInfo info = CodexAuth.parseCredentials(raw);
+                    CodexAuth.SignInInfo info = CodexAuth.parseCredentials(raw, (candidate, reason) ->
+                            exchangeCodexWithFence(candidate, reason, reserveCodexExchange(candidate.refreshToken)));
                     String accId = addCodexAccount(info, info.email);
                     if (!accountAddSucceeded(accId)) {
                         ret.put("ok", false);
@@ -12856,6 +12836,8 @@ public class GatewayServer extends NanoHTTPD {
                     return errorResponse(400, "invalid_messages: " + invalidMessages.getMessage());
                 }
                 CLIENT_OUTPUT_LIMIT.set(Integer.valueOf(positiveOutputLimit(payload)));
+                boolean clientWantsStream = wantsStream(payload, session);
+                if (clientWantsStream && !payload.has("stream")) payload.put("stream", true);
 
                 // ===== 上下文保护：按用户设置的「网关最大上下文 / 请求体上限 / 输出上限」主动裁剪与封顶 =====
                 ContextGuard.Config guardCfg = ContextGuard.Config.fromJson(configJson.optJSONObject("guard"));
@@ -12900,14 +12882,7 @@ public class GatewayServer extends NanoHTTPD {
 
                 // 记录客户端真实意图：WorkBuddy 上游强制流式，不能因此把非流式客户端也变成 SSE。
                 //
-                // 判定要同时看 body 和 Accept：
-                //   - body 里 stream 明确写了 true / false → 以 body 为准（OpenAI 规范）；
-                //   - body 没写 stream，但 Accept 含 text/event-stream → 按流式处理。
-                // 之前只看 body，导致「用 Accept 声明要流式」的客户端拿到一整块 JSON，
-                // 表现就是「模型生成完了才一次性返回」。
-                boolean clientWantsStream = wantsStream(payload, session);
-
-                // ===== OpenAI 形态的 zcode 请求优先走 gift：赠送额度只认 session，Key 花不到。
+                 // ===== OpenAI 形态的 zcode 请求优先走 gift：赠送额度只认 session，Key 花不到。
                 // 模型不在赠送额度支持范围内时返回 null，继续走原来的 Coding Plan 路径。
                 if ("zcode".equals(providerIdOf(requestedModel))
                         && !NativeAnthropicPolicy.requiresNative(NATIVE_REQUEST.get())) {
@@ -15005,7 +14980,7 @@ public class GatewayServer extends NanoHTTPD {
                         eventCount++;
                         try {
                             JSONObject event = new JSONObject(eventData);
-                            if (event.has("error")) {
+                            if (event.has("error") && !event.isNull("error")) {
                                 sawError = true;
                                 if (uRow != null && !uRow.upstreamSseObserved && (uRow.failureReason == null || uRow.failureReason.isEmpty())) {
                                     recordRowSseEvent(uRow, "error");
@@ -16724,7 +16699,7 @@ public class GatewayServer extends NanoHTTPD {
         for(Map.Entry<String,String> h:headers.entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
     }
     private static boolean affinitySemanticComplete(String raw, String protocol) {
-        try { JSONObject j=new JSONObject(raw); if(j.has("error")) return false;
+        try { JSONObject j=new JSONObject(raw); if(j.has("error") && !j.isNull("error")) return false;
             if("anthropic".equals(protocol)) return j.optJSONArray("content")!=null && !j.optString("stop_reason","").isEmpty() && !"null".equals(j.optString("stop_reason",""));
             JSONArray choices=j.optJSONArray("choices"); if(choices==null || choices.length()==0) return false;
             for(int i=0;i<choices.length();i++) { JSONObject c=choices.optJSONObject(i); if(c==null || c.optJSONObject("message")==null || c.isNull("finish_reason") || c.optString("finish_reason","").isEmpty()) return false; }
@@ -19533,7 +19508,7 @@ public class GatewayServer extends NanoHTTPD {
         return visibleCooldown(attempt, target, guard, true);
     }
     private Response visibleCooldown(Attempt attempt,RouteTarget target,ContextGuard.Result guard,boolean persistRateCooldown) {
-        if(attempt==null||attempt.ok||attempt.response==null||attempt.executionUnknown||!CooldownFeedback.limited(attempt.status,attempt.body))return attempt==null?null:attempt.response;
+        if(attempt==null||attempt.ok||attempt.response==null||attempt.executionUnknown||attempt.zcodeModelQuota||!CooldownFeedback.limited(attempt.status,attempt.body))return attempt==null?null:attempt.response;
         // Trae names quota and rate answers with the same HTTP 429. Only 4011 is a
         // confirmed rate rejection; keep its existing per-instance adapter cooldown.
         if(target!=null&&"trae-cn".equals(target.providerId)&&!containsAny(attempt.body,"code 4011"))return attempt.response;
@@ -19637,6 +19612,7 @@ public class GatewayServer extends NanoHTTPD {
         out.ok = r.ok;
         out.sent = r.sent; out.executionUnknown=r.executionUnknown;
         out.localRejection=r.localRejection; out.protocolFailure=r.protocolFailure;out.safeZcodeRejection=r.safeZcodeRejection;out.stopFallback=r.stopFallback;
+        out.zcodeModelQuota=r.zcodeModelQuota;
         out.redirected=r.redirected;
         out.failure = r.failure;
         out.status = r.status;
@@ -21285,7 +21261,7 @@ public class GatewayServer extends NanoHTTPD {
                     statusCode=classified.optInt("status",statusCode);out.status=statusCode;
                     JSONObject safe=new JSONObject().put("error",classified.getJSONObject("error"));errBody=safe.toString();
                 }
-                if ("github-copilot".equals(target.providerId) && errBody.contains("unsupported_api_for_model")) {
+                if ("github-copilot".equals(target.providerId) && copilotChatEndpointRejected(statusCode, errBody)) {
                     if(request!=null)request.detach(conn);
                     conn.disconnect();conn=null;
                     if(outboundTicket!=null){outboundTicket.close();outboundTicket=null;}
@@ -21354,12 +21330,17 @@ public class GatewayServer extends NanoHTTPD {
             break;
             }
 
-            ZhipuEnvelope.Result envelope = ZhipuEnvelope.inspect(conn, is, targetUrl);
+            ZhipuEnvelope.Result envelope = "zcode".equals(target.providerId)
+                    ? ZhipuEnvelope.inspectZCodePlan(conn, is, targetUrl) : ZhipuEnvelope.inspect(conn, is, targetUrl);
             is = envelope.body;
             if (envelope.adapted) {
                 is.close();
                 out.retryAfter = conn.getHeaderField("Retry-After");
                 setEnvelopeError(out, target, envelope, maskSession, guardResult);
+                if (envelope.modelQuota) {
+                    out.zcodeModelQuota = true;
+                    out.stopFallback = true;
+                }
                 recordCallReply(U_ROW.get(), out.status, out.retryAfter, out.body);
                 recordRowFailureMeta(U_ROW.get(), "read_response_body", "http_rejection");
                 if("zcode".equals(target.providerId)) {
@@ -21610,6 +21591,36 @@ public class GatewayServer extends NanoHTTPD {
             if (!(value instanceof JSONObject) || parser.nextClean() != 0) throw new IOException("Invalid upstream JSON");
             parsedResponse = (JSONObject) value;
         } catch (Exception invalid) { return failedProtocolAttempt(out); }
+        Object embedded = parsedResponse.opt("error");
+        if (!target.isAnthropic && embedded != null && embedded != JSONObject.NULL
+                && !Boolean.FALSE.equals(embedded) && !"".equals(embedded)) {
+            JSONObject error = parsedResponse.optJSONObject("error");
+            JSONArray choices = parsedResponse.optJSONArray("choices");
+            if (error != null && (!parsedResponse.has("choices") || (choices != null && choices.length() == 0))) {
+                String code = error.optString("code", "");
+                String type = error.optString("type", "");
+                boolean quota = "insufficient_quota".equals(code) || "insufficient_quota".equals(type);
+                boolean rate = "rate_limit_exceeded".equals(code) || "rate_limit_error".equals(type);
+                if (quota != rate) {
+                    out.ok = false;
+                    out.status = quota ? 402 : 429;
+                    out.body = new JSONObject().put("error", new JSONObject()
+                            .put("code", quota ? "insufficient_quota" : "rate_limit_exceeded")
+                            .put("message", quota ? "Upstream quota exhausted" : "Upstream rate limit")).toString();
+                    out.response = errorResponseWithDetail(out.status, new JSONObject(out.body).getJSONObject("error"));
+                    recordRowFailureMeta(U_ROW.get(), "read_response_body", "http_rejection", "upstream_explicit_error");
+                    return out;
+                }
+            }
+            out.stopFallback = true;
+            out.ok = false;
+            out.protocolFailure = true;
+            out.status = 502;
+            out.body = "Invalid upstream Chat error response";
+            out.response = errorResponse(out.status, out.body);
+            recordRowFailureMeta(U_ROW.get(), "read_response_body", "protocol", "invalid_upstream_error_envelope");
+            return out;
+        }
         if ("github-copilot".equals(target.providerId) && !target.isAnthropic) {
             copilotOpaque().observeCompletion(copilotAccountScope(target), target.upstreamModel, parsedResponse);
         }
@@ -21875,7 +21886,6 @@ public class GatewayServer extends NanoHTTPD {
         double waitSec = firstRetryAfterSec > 0 ? firstRetryAfterSec : 30.0d;
         boolean asked = false;
         int failures = 0;
-        int frozenP4Hits = 0;
         String lastStuckKey = "";
         long stuckSince = System.currentTimeMillis();
         final long STUCK_LIMIT_MS = 5 * 60 * 1000L;
@@ -21922,7 +21932,6 @@ public class GatewayServer extends NanoHTTPD {
             if (sk.isEmpty() || !sk.equals(lastStuckKey)) {
                 lastStuckKey = sk;
                 stuckSince = checkNow;
-                frozenP4Hits = 0;
             } else if (!st.ready() && checkNow - stuckSince >= STUCK_LIMIT_MS) {
                 return false;
             }
@@ -21934,12 +21943,10 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 return System.currentTimeMillis() < deadlineMs;
             }
-            // Qoder CN 冻结 p4 队列快速收敛（plugins#2186）：queueType=p4 且 queueCount<=1 且 retryAfterSeconds>=60
-            // 时服务端不会推进；避免移动端/测活接口白等数分钟触发客户端超时，立即收口释放租约并回报真实 503 队列诊断。
-            if ("p4".equalsIgnoreCase(activeType) && st.queueCount <= 1 && st.retryAfterSeconds >= 60.0d) {
-                if (++frozenP4Hits >= 1) return false;
-            }
             if (!st.waiting()) return false;
+            // This exact RESOURCE_LIMIT response was observed to park Qoder CN requests.
+            if ("p4".equalsIgnoreCase(activeType) && "RESOURCE_LIMIT".equalsIgnoreCase(st.subCode)
+                    && st.queueCount >= 0 && st.queueCount <= 1 && st.retryAfterSeconds >= 60.0d) return false;
         }
     }
 
@@ -21954,6 +21961,29 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    private static final class QoderQueueLease {
+        private final QoderAuth.SignIn signIn;
+        private final String requestSetId;
+        private final String modelKey;
+        private final long began = System.currentTimeMillis();
+        private final QoderAuth.ConnectionFactory connections;
+        private final java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
+
+        QoderQueueLease(QoderAuth.SignIn signIn, String requestSetId, String modelKey,
+                        QoderAuth.ConnectionFactory connections) {
+            this.signIn = signIn;
+            this.requestSetId = requestSetId;
+            this.modelKey = modelKey;
+            this.connections = connections;
+        }
+
+        void release() {
+            if (released.compareAndSet(false, true)) {
+                QoderAuth.releaseQueueLease(signIn, requestSetId, modelKey, began, connections);
+            }
+        }
+    }
+
     /** Qoder tools and live SSE share one decoder and the existing protocol/delivery wrappers. */
     private Attempt forwardQoder(RouteTarget target, JSONObject payload, boolean stream,
                                  String requested, PrivacyMasker.Session mask, ContextGuard.Result guard,
@@ -21963,6 +21993,7 @@ public class GatewayServer extends NanoHTTPD {
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
         final RequestContext req=ownsContext?new RequestContext("qoder-probe",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
         QoderStream.Stream converted=null; OutboundLimiter.Ticket ticket=null; boolean handoff=false;
+        QoderQueueLease queueLease = null;
         String qoderErrorType="";
         try {
             /* 7623 的原始历史校验比插件严格：它要求每个调用、每个结果自己都带 id（QoderProtocol.answer
@@ -22023,7 +22054,6 @@ public class GatewayServer extends NanoHTTPD {
             // outcome, and each send takes its own admission and releases it before the next.
             boolean relogged=false, clamped=false;
             int queueWaited=0;
-            long queueLeaseBegan=0L;
             long queueBudgetMs = Math.min(ownsContext ? 20_000L : 180_000L, Math.max(0L, req.remainingMillis() - 5_000L));
             final long queueDeadline=System.currentTimeMillis() + queueBudgetMs;
             for(int send=0;;send++) {
@@ -22090,21 +22120,19 @@ public class GatewayServer extends NanoHTTPD {
                     clamped=true;
                     continue;
                 }
-                /* 10605 排队等待与租约释放（对齐上游 0.2.94 index.mjs:4620-4652）：
-                 * 仅在无后续备选候选（!hasFallback）时轮询 queue/status 等待出队，用同一 request_set_id + 新 request_id 重发；
-                 * 放弃等待时发送 ask/finish 释放服务端队列租约，避免账号长期占坑（plugins#1560）。 */
-                if (!hasFallback && refusal.queued) {
-                    if (queueLeaseBegan == 0L) queueLeaseBegan = System.currentTimeMillis();
+                if (refusal.queued) {
+                    if (queueLease == null) {
+                        queueLease = new QoderQueueLease(si, qoderTask, target.upstreamModel, qoderConnectionsForTests);
+                    }
                     String[] queueDiag = new String[1];
-                    if (queueWaited < 10 && System.currentTimeMillis() < queueDeadline) {
+                    if (!hasFallback && queueWaited < 10 && System.currentTimeMillis() < queueDeadline) {
                         String qModel = refusal.queueModelKey.isEmpty() ? target.upstreamModel : refusal.queueModelKey;
-                        boolean ready = false;
+                        boolean ready;
                         try {
                             ready = waitQoderQueue(si, qoderTask, qModel, refusal.queueType,
                                     body.optString("request_id", ""), body.optString("session_id", ""),
                                     refusal.retryAfter, req, queueDeadline, queueDiag);
                         } catch (IOException waitCancelled) {
-                            QoderAuth.releaseQueueLease(si, qoderTask, target.upstreamModel, queueLeaseBegan, qoderConnectionsForTests);
                             if (req.isCancelled()) throw waitCancelled;
                             throw refusal;
                         }
@@ -22113,7 +22141,6 @@ public class GatewayServer extends NanoHTTPD {
                             continue;
                         }
                     }
-                    QoderAuth.releaseQueueLease(si, qoderTask, target.upstreamModel, queueLeaseBegan, qoderConnectionsForTests);
                     if (queueDiag[0] != null && !queueDiag[0].isEmpty()) {
                         throw new QoderStream.Failure(refusal.status, refusal.code, refusal.retryAfter, refusal.maxTokensCap,
                                 refusal.sentOrUnknown, refusal.getMessage() + " (" + queueDiag[0] + ")",
@@ -22121,11 +22148,6 @@ public class GatewayServer extends NanoHTTPD {
                     }
                 }
                 throw refusal;
-            }
-            if (queueLeaseBegan > 0L) {
-                final QoderAuth.SignIn leaseSi = si;
-                final long leaseStart = queueLeaseBegan;
-                QoderAuth.releaseQueueLease(leaseSi, qoderTask, target.upstreamModel, leaseStart, qoderConnectionsForTests);
             }
             break;
             }
@@ -22136,9 +22158,14 @@ public class GatewayServer extends NanoHTTPD {
                 Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(converted,requested,mask,guard,converted.connection)
                         :streamForwardResponse(converted,mask,guard,converted.connection,out.modelRef);
                 final QoderStream.Stream held=converted;
+                final QoderQueueLease heldQueueLease = queueLease;
                 final java.util.concurrent.atomic.AtomicBoolean released=new java.util.concurrent.atomic.AtomicBoolean();
                 Runnable release=()->{if(released.compareAndSet(false,true)) {
-                    try {held.close();} catch(IOException ignored) {} finally {opened.close();if(ownsContext)req.close();}
+                    try { held.close(); } catch (IOException ignored) { }
+                    finally {
+                        try { opened.close(); if (ownsContext) req.close(); }
+                        finally { if (heldQueueLease != null) heldQueueLease.release(); }
+                    }
                 }};
                 req.onClose(release);
                 response.setData(new OutboundStream(response.getData(),release,req));
@@ -22189,7 +22216,15 @@ public class GatewayServer extends NanoHTTPD {
                 if(reason!=null && reason.matches("[A-Za-z0-9 _;:>=./()\\-]{1,180}")) out.body+=" : "+reason;
             }
         } finally {
-            if(!handoff) {if(converted!=null)try{converted.close();}catch(IOException ignored){}if(ticket!=null)ticket.close();if(ownsContext)req.close();}
+            if (!handoff) {
+                try {
+                    if (converted != null) try { converted.close(); } catch (IOException ignored) { }
+                    if (ticket != null) ticket.close();
+                    if (ownsContext) req.close();
+                } finally {
+                    if (queueLease != null) queueLease.release();
+                }
+            }
         }
         if("content_filter".equals(qoderErrorType)) {
             out.response=errorResponseWithDetail(out.status, new JSONObject()
@@ -23658,9 +23693,16 @@ public class GatewayServer extends NanoHTTPD {
 
             InputStream zcodeInput=null;
             if(zcodeMessages) {
-                ZhipuEnvelope.Result envelope=ZhipuEnvelope.inspect(conn,conn.getInputStream(),url);
+                ZhipuEnvelope.Result envelope=ZhipuEnvelope.inspectZCodePlan(conn,conn.getInputStream(),url);
                 if(envelope.adapted){
                     out.status=envelope.status;out.body=envelope.errorBody;
+                    if (envelope.modelQuota) {
+                        out.zcodeModelQuota = true;
+                        out.stopFallback = true;
+                        out.response = errorResponse(429, "ZCode model quota is exhausted");
+                        envelope.body.close();
+                        return out;
+                    }
                     if (out.status == 401 || out.status == 403) {
                         ZCodeAuth.evictProjectToken(target.account, target.apiKey);
                     }
@@ -23916,7 +23958,8 @@ public class GatewayServer extends NanoHTTPD {
         int answered;
         if(status==401 || "1001".equals(code) || "401".equals(code) || (status==403 && TRAE_LAPSED.matcher(message).find())) answered=401;
         else if("1005".equals(code) && !plan.isEmpty()) answered=403;
-        else if(status==429 || "4008".equals(code) || "1005".equals(code) || (status==403 && TRAE_QUOTA.matcher(message).find())) answered=429;
+        else if(status==429 || "4008".equals(code) || "1005".equals(code) || "4011".equals(code)
+                || (status==403 && TRAE_QUOTA.matcher(message).find())) answered=429;
         else answered=status>=400?status:502;
         String safe=answered==401?"Trae 登录已失效，请重新登录"
                 :("1005".equals(code) && !plan.isEmpty())?"当前 Trae 账号套餐（"+TraeProtocol.planDisplayName(plan)+"）不支持所选模型"
@@ -24019,6 +24062,12 @@ public class GatewayServer extends NanoHTTPD {
         } catch(Exception e) { traeRelease(call,req,true); throw e; }
         catch(Error e) { traeRelease(call,req,true); throw e; }
     }
+    private void markTraeRateLimit(Attempt attempt, String account, String code) {
+        if (attempt.status != 429 || account.isEmpty() || !"4011".equals(code)) return;
+        traeRateUntil().put(account, System.currentTimeMillis() + 60_000L);
+        attempt.retryAfter = "60";
+    }
+
     private Response traeErrorResponse(Attempt out, JSONArray rejections) {
         if (rejections.length()==0) return errorResponse(out.status,out.body);
         JSONObject detail = new JSONObject().put("message", out.body).put("type", "gateway_error")
@@ -24107,7 +24156,10 @@ public class GatewayServer extends NanoHTTPD {
                 if(call.error!=null) throw call.error;
                 if(call.stream==null) {
                     out.status=call.status; out.body=call.body;
-                    out.response=traeErrorResponse(out,rejections); return out;
+                    markTraeRateLimit(out, selectedAccount, call.code);
+                    out.response=traeErrorResponse(out,rejections);
+                    if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);
+                    return out;
                 }
                 call.usage.serve();
                 traeServedFunction().put(account.optString("id"),function);
@@ -24144,10 +24196,7 @@ public class GatewayServer extends NanoHTTPD {
             UsageLedger.Row trRow = U_ROW.get();
             if (trRow != null && e.code != null && !e.code.isEmpty()) trRow.upstreamErrorCode = e.code;
             out.status=e.status;out.body=e.safeMessage+"（code "+e.code+"）";out.ok=false;
-            if(e.status==429 && target.account!=null) {
-                traeRateUntil().put(target.account.optString("id"),System.currentTimeMillis()+60000L);
-                out.retryAfter="60";
-            }
+            if (target.account != null) markTraeRateLimit(out, target.account.optString("id"), e.code);
         } catch(OutboundRejected e) {
             recordRowFailureMeta(U_ROW.get(), "outbound_admission", "local_rejection");
             out.localRejection=!out.sent;out.status=e.status;out.body="Trae outbound admission rejected";
@@ -24364,7 +24413,7 @@ public class GatewayServer extends NanoHTTPD {
             // The shared gateway credential cannot identify which client owns a conversation.
             final DoubaoWorkContext.Turn turn = doubaoWorkContext().begin(accountKey, "", "", prepared, selected,
                     id -> DoubaoWorkAuth.withCookieObserver(
-                            cookies -> absorbDoubaoSetCookies(accSnapshot, cookies, true),
+                            cookies -> absorbDoubaoSetCookies(accSnapshot, cookies),
                             () -> DoubaoWorkAuth.deleteConversationOnWorker(accSnapshot, id, factory, origin)));
             JSONObject upstream = DoubaoWorkProtocol.upstreamBody(account.optString("botId", ""), prepared, selected, attachments, turn.reuse);
             if (ledgerRow != null) { ledgerRow.outboundAt = System.currentTimeMillis(); ledgerRow.ep = "doubao-work"; }
@@ -24658,6 +24707,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean zcodePlanDenied;
         boolean zcodePatUnavailable;
         boolean safeZcodeRejection;
+        boolean zcodeModelQuota;
         boolean affinitySemanticComplete;
         boolean ok;
         boolean sent;
@@ -24995,10 +25045,6 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private void absorbDoubaoSetCookies(JSONObject snapshot, java.util.List<String> setCookies) {
-        absorbDoubaoSetCookies(snapshot, setCookies, false);
-    }
-
-    private void absorbDoubaoSetCookies(JSONObject snapshot, java.util.List<String> setCookies, boolean requireSameSession) {
         if (snapshot == null || setCookies == null || setCookies.isEmpty()) return;
         String id = snapshot.optString("id", "").trim();
         String uid = snapshot.optString("uid", "").trim();
@@ -25018,7 +25064,7 @@ public class GatewayServer extends NanoHTTPD {
             }
             if (live == null) return;
             String currentCookie = live.optString("cookie", live.optString("token", ""));
-            if (requireSameSession && !DoubaoWorkAuth.sameSessionIdentity(snapshotCookie, currentCookie)) return;
+            if (!DoubaoWorkAuth.sameSessionIdentity(snapshotCookie, currentCookie)) return;
             String merged = DoubaoWorkAuth.mergeSetCookies(currentCookie, setCookies);
             if (merged == null || merged.equals(currentCookie) || !DoubaoWorkAuth.hasSessionCookie(merged)) return;
             try {
@@ -26327,17 +26373,32 @@ public class GatewayServer extends NanoHTTPD {
         JSONObject checked=CustomProvider.validate(provider);
         if(!CustomProvider.ready(checked) || CustomProvider.self(checked,customListeningPort())) throw new IllegalArgumentException("请先填好 API 地址与认证，不可指向本机网关");
         List<CommercialKeyPool.Credential> credentials=CommercialKeyPool.list(CustomProvider.routeKeys(checked));
-        String key=credentials.isEmpty()?"":credentials.get(0).secret();
-        StandardModelCatalog.Result fetched=StandardModelCatalog.fetchCustomDetailed(checked,key,new JSONObject(),this::openVendorConnection);
-        List<String> models=fetched.models;
-        if(models.isEmpty()) {
-            String reason = fetched.error.isEmpty() ? "云端模型目录为空" : fetched.error;
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(18);
+        Set<String> models = new LinkedHashSet<>();
+        String failure = "";
+        int count = Math.max(1, credentials.size());
+        for (int i = 0; i < count; i++) {
+            if (System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted()) {
+                failure = "目录查询已达到时间上限";
+                break;
+            }
+            String key = credentials.isEmpty() ? "" : credentials.get(i).secret();
+            StandardModelCatalog.Result fetched = StandardModelCatalog.fetchCustomDetailed(
+                    checked, key, new JSONObject(), this::openVendorConnection, deadline);
+            if (!fetched.error.isEmpty()) failure = fetched.error;
+            else models.addAll(fetched.models);
+            if (models.size() > 2000) throw new IllegalArgumentException("模型目录超过 2000 个，原候选与勾选保留");
+        }
+        if (models.isEmpty()) {
+            String reason = failure.isEmpty() ? "云端模型目录为空" : failure;
             throw new IllegalStateException(reason + "（原候选与勾选保留；也可手动添加模型）");
         }
-        JSONArray list=new JSONArray();for(String model:models)list.put(model);
+        JSONArray list = new JSONArray();
+        for (String model : models) list.put(model);
         JSONObject shape=new JSONObject(checked.toString());shape.remove("catalogModels");shape.remove("modelAliases");shape.put("models",list);
         JSONArray valid=CustomProvider.validate(shape).getJSONArray("models");
-        return new JSONObject().put("ok",true).put("providerId",checked.getString("id")).put("models",valid).put("count",valid.length()).put("saved",false);
+        return new JSONObject().put("ok",true).put("providerId",checked.getString("id")).put("models",valid)
+                .put("count",valid.length()).put("saved",false).put("complete",failure.isEmpty());
     }
     private Response previewCustomCatalog(String body) {
         try {
@@ -26376,6 +26437,13 @@ public class GatewayServer extends NanoHTTPD {
                 JSONObject current=getProviderById(expected.getString("id"));
                 if(current==null || !jsonEquivalent(expected,current))return errorResponse(409,"供应商已变化，原候选和入池模型保留");
                 JSONObject staged=new JSONObject(configJson.toString()),target=findProviderById(staged.getJSONArray("providers"),expected.getString("id"));
+                if (!fetched.optBoolean("complete", true)) {
+                    Set<String> merged = new LinkedHashSet<>();
+                    JSONArray previous = target.optJSONArray("catalogModels");
+                    for (int i = 0; previous != null && i < previous.length(); i++) merged.add(previous.getString(i));
+                    for (int i = 0; i < candidates.length(); i++) merged.add(candidates.getString(i));
+                    candidates = new JSONArray(merged);
+                }
                 target.put("catalogModels",candidates);
                 // Fetching only refreshes the candidate catalog; only explicit checked models are routed.
                 new CustomModelNames(staged).persist(staged);validateCustomProviders(staged);
@@ -26383,7 +26451,10 @@ public class GatewayServer extends NanoHTTPD {
                 advanceProviderStateRevision(expected.getString("id"));
                 return jsonResponse(new JSONObject().put("ok",true).put("provider",expected.getString("id")).put("models",candidates)
                         .put("count",candidates.length()).put("selectedCount",target.getJSONArray("models").length())
-                        .put("message","已读取 "+candidates.length()+" 个云端候选；入池选项未改变，请在编辑菜单勾选"));
+                        .put("complete",fetched.optBoolean("complete", true))
+                        .put("message",fetched.optBoolean("complete", true)
+                                ? "已读取 "+candidates.length()+" 个云端候选；入池选项未改变，请在编辑菜单勾选"
+                                : "部分凭据目录未能核实，原候选与勾选已保留"));
             }
         }catch(IllegalArgumentException invalid){return errorResponse(400,invalid.getMessage());}
         catch(IllegalStateException unavailable){return errorResponse(502,unavailable.getMessage());}
@@ -26510,8 +26581,7 @@ public class GatewayServer extends NanoHTTPD {
                         if (matchedFlow != null) matchedFlow.status = "pending";
                     } else {
                         if (matchedFlow != null) {
-                            matchedFlow.status = "done";
-                            matchedFlow.result = info;
+                            matchedFlow.complete(info);
                         }
                         accName = info.email;
                         ok = true;
@@ -27604,6 +27674,16 @@ public class GatewayServer extends NanoHTTPD {
         return value;
     }
 
+    private static boolean copilotChatEndpointRejected(int status, String body) {
+        if (status != 400) return false;
+        try {
+            JSONObject error = new JSONObject(body).optJSONObject("error");
+            return error != null && "unsupported_api_for_model".equals(error.opt("code"));
+        } catch (JSONException invalid) {
+            return false;
+        }
+    }
+
     private static String safeUpstreamErrorJson(String body, RouteTarget target) {
         try {
             com.gaeul.allin.json.JSONTokener parser = new com.gaeul.allin.json.JSONTokener(body);
@@ -28642,6 +28722,9 @@ public class GatewayServer extends NanoHTTPD {
         if (rf != null && rf.signInGone) {
             return errorResponse(401, "Codex 登录态已失效，请重新登录" + (rf.errorCode.isEmpty() ? "" : " (" + rf.errorCode + ")"));
         }
+        if (rf != null && "refresh_fenced".equals(rf.stage)) {
+            return errorResponse(503, rf.getMessage());
+        }
         return errorResponse(502, "Codex credential refresh failed");
     }
 
@@ -28699,6 +28782,20 @@ public class GatewayServer extends NanoHTTPD {
                 return false;
             }
         };
+        info.refreshWire = (candidate, reason) -> {
+            final FenceReservation reservation;
+            synchronized (GatewayServer.this) {
+                if (scheduled != null) scheduled.requireCurrent();
+                JSONObject current = findCodexAccount(configJson, expected[0]);
+                if (backupRetired || stopping || incarnation == 0 || accountIncarnation("codex", identity) != incarnation
+                        || current == null || !CodexAuth.matchesRefreshState(current, CodexAuth.snapshotRefreshState(expected[0]))
+                        || !candidate.refreshToken.equals(current.optString("refresh", ""))) {
+                    throw new CodexAuth.RefreshFailure(0, "", "before_send", "Codex 账号已变化，请重新读取", null);
+                }
+                reservation = reserveCodexExchange(candidate.refreshToken);
+            }
+            exchangeCodexWithFence(candidate, reason, reservation);
+        };
         info.refreshCommit = (before, candidate) -> {
             synchronized (GatewayServer.this) {
                 if (backupRetired || stopping || incarnation == 0 || accountIncarnation("codex", identity) != incarnation) throw new IOException("Codex configuration changed");
@@ -28739,6 +28836,34 @@ public class GatewayServer extends NanoHTTPD {
             }
         };
     }
+    private synchronized FenceReservation reserveCodexExchange(String refresh) throws CodexAuth.RefreshFailure {
+        try {
+            if (backupRetired || stopping) throw new RefreshFenceBlocked("网关正在切换，已暂停 Codex 刷新");
+            return reserveRefreshFenceToken("codex", refresh);
+        } catch (IOException blocked) {
+            throw new CodexAuth.RefreshFailure(0, "", "refresh_fenced", blocked.getMessage(), blocked);
+        }
+    }
+
+    private void exchangeCodexWithFence(CodexAuth.SignInInfo candidate, String reason,
+                                        FenceReservation reservation) throws Exception {
+        String oldRefresh = candidate.refreshToken;
+        try {
+            CodexAuth.refreshTokenExchange(candidate, reason);
+            if (refreshValueRotated("codex", oldRefresh, candidate.refreshToken)) {
+                noteSpentRefreshFence("codex", oldRefresh);
+            } else {
+                releaseReservedRefreshFence(reservation);
+            }
+        } catch (CodexAuth.RefreshFailure failure) {
+            if ("before_send".equals(failure.stage)) releaseReservedRefreshFence(reservation);
+            else if (failure.signInGone) noteSpentRefreshFence("codex", oldRefresh);
+            throw failure;
+        } finally {
+            finishRefreshInFlight(reservation);
+        }
+    }
+
     private synchronized boolean finishCodexPendingRotation(JSONObject account, String identity, CodexAuth.SignInInfo info) {
         if (identity == null || !hasPendingRotation("codex", identity) || backupRetired || stopping) return false;
         PendingRotation pending = pendingRotationRecords().get(pendingRotationKey("codex", identity));
@@ -29799,7 +29924,9 @@ public class GatewayServer extends NanoHTTPD {
                                 matched.status = "failed";
                                 matched.error = "凭据已取到，但配置写入失败，未加入账号池";
                             }
-                        } else if (matched != null) { matched.status = "done"; matched.result = info; }
+                        } else if (matched != null) {
+                            matched.complete(info);
+                        }
                     } catch (Exception failure) {
                         if (matched != null) {
                             matched.status = "failed";

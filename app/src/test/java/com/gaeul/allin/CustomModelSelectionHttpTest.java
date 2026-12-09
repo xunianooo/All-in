@@ -20,7 +20,34 @@ public final class CustomModelSelectionHttpTest {
     static String token(GatewayServer g,String id)throws Exception{return CustomProviderHttpTest.view(g).getJSONObject("providerStateTokens").getString(id);}
     static JSONObject current(GatewayServer g,String id)throws Exception{for(Object raw:ResponsesGatewayOfflineTest.config(g).getJSONArray("providers")){JSONObject p=(JSONObject)raw;if(id.equals(p.optString("id")))return p;}throw new AssertionError("missing provider");}
     static void save(GatewayServer g,JSONObject p,String token){JSONObject q=new JSONObject().put("action","save").put("provider",userFields(p));if(token!=null)q.put("expectedStateToken",token);check(call(g,"/api/providers/custom",q,true)==200,"save failed");}
+    static void multipleKeys() throws Exception {
+        try (CustomProviderHttpTest.Peer peer = new CustomProviderHttpTest.Peer("openai")) {
+            JSONObject builtin = new JSONObject().put("id","openai").put("protocol","openai")
+                    .put("baseUrl", peer.base()).put("enabled", true)
+                    .put("keys", new JSONArray().put("fixture-builtin")).put("models", new JSONArray().put("builtin"));
+            GatewayServer gateway = RoutingSetupOfflineTest.server(CustomProviderHttpTest.config(builtin));
+            gateway.setVendorConnectionsForTests(u -> (java.net.HttpURLConnection)new java.net.URL(u).openConnection());
+            JSONObject draft = CustomProviderHttpTest.provider("openai","auto",peer.base())
+                    .put("id","custom-ccfb7e9b-ad37-44f4-a946-2b2ff1db8a16")
+                    .put("keys", new JSONArray().put("fixture-first").put("fixture-second"));
+            java.util.concurrent.atomic.AtomicBoolean fail = new java.util.concurrent.atomic.AtomicBoolean();
+            peer.hook = () -> {
+                boolean second = peer.header("Authorization").endsWith("fixture-second");
+                peer.status = second && fail.get() ? 401 : 200;
+                peer.catalog = new JSONObject().put("data", new JSONArray()
+                        .put(new JSONObject().put("id", second ? "second-model" : "first-model"))).toString();
+            };
+            JSONObject complete = preview(gateway,draft,null);
+            check(complete.getBoolean("complete") && complete.getJSONArray("models").length() == 2
+                    && peer.calls.get() == 2, "each enabled key's directory must contribute");
+            fail.set(true);
+            JSONObject partial = preview(gateway,draft,null);
+            check(!partial.getBoolean("complete") && partial.getJSONArray("models").length() == 1,
+                    "a failed key must make the directory explicitly incomplete");
+        }
+    }
     public static void main(String[] args)throws Exception{
+        multipleKeys();
         JSONObject scoped=CustomProviderHttpTest.provider("openai","none","https://example.invalid/v1").put("models",new JSONArray().put("zcode/special").put("group/special").put("org/model")).put("catalogModels",new JSONArray().put("zcode/unselected"));
         JSONObject scopedCfg=CustomProviderHttpTest.config(scoped);scopedCfg.getJSONArray("providers").put(new JSONObject().put("id","zcode").put("models",new JSONArray()));
         CustomModelNames scopedNames=new CustomModelNames(scopedCfg);

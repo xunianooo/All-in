@@ -45,13 +45,49 @@ final class MiniMaxAllowance {
     static JSONObject fetch(String access, String group, MiniMaxAuth.AllowanceConnectionFactory factory) throws Exception {
         if (access == null || access.isEmpty()) throw new IOException("MiniMax access unavailable");
         long now = System.currentTimeMillis();
-        interrupted();
-        JSONObject identity = checked(MiniMaxAuth.signedAllowanceGet("/v1/api/user/info", access, "", now, factory));
-        JSONObject u = data(identity).optJSONObject("userInfo");
-        if (u == null) u = data(identity).optJSONObject("user_info");
-        String uid = u == null ? "" : u.optString("realUserID", u.optString("real_user_id", ""));
-        if (!uid.matches("[A-Za-z0-9_-]{1,128}")) throw new IOException("MiniMax account identity unavailable");
-        String displayName = extractDisplayName(u, uid);
+        JSONObject credits = null;
+        JSONObject plan = null;
+        Exception creditFailure = null;
+        Exception planFailure = null;
+        String displayName = "";
+        try {
+            interrupted();
+            JSONObject identity = checked(MiniMaxAuth.signedAllowanceGet("/v1/api/user/info", access, "", now, factory));
+            JSONObject u = data(identity).optJSONObject("userInfo");
+            if (u == null) u = data(identity).optJSONObject("user_info");
+            String uid = u == null ? "" : u.optString("realUserID", u.optString("real_user_id", ""));
+            if (!uid.matches("[A-Za-z0-9_-]{1,128}")) throw new IOException("MiniMax account identity unavailable");
+            displayName = extractDisplayName(u, uid);
+            credits = fetchCredits(access, uid, now, factory);
+        } catch (Exception failure) {
+            interrupted();
+            creditFailure = failure;
+        }
+        if (group != null && !group.isEmpty()) {
+            try {
+                interrupted();
+                plan = ProviderAllowance.fromMiniMax(MiniMaxAuth.fetchAllowance(access, group, factory), now);
+            } catch (Exception failure) {
+                interrupted();
+                planFailure = failure;
+            }
+        }
+        if (credits == null && plan == null) {
+            if (creditFailure != null) throw creditFailure;
+            if (planFailure != null) throw planFailure;
+            throw new IOException("MiniMax allowance unavailable");
+        }
+        JSONObject result = credits == null ? plan : credits;
+        if (credits != null && plan != null) {
+            result.put("windows", plan.getJSONArray("windows"));
+            if (plan.has("modelPools")) result.put("modelPools", plan.opt("modelPools"));
+        }
+        if (!displayName.isEmpty()) result.put("_displayName", displayName);
+        return result;
+    }
+
+    private static JSONObject fetchCredits(String access, String uid, long now,
+                                           MiniMaxAuth.AllowanceConnectionFactory factory) throws Exception {
         JSONArray details = new JSONArray();
         HashSet<String> pageBodies = new HashSet<>();
         int expected = -1;
@@ -74,23 +110,7 @@ final class MiniMaxAllowance {
                 details.put(row);
             }
             if (details.length() > expected) throw new IOException("MiniMax credit count invalid");
-            if (details.length() == expected) {
-                JSONObject out = fromCredits(details, now);
-                // Plan windows are additional metadata, never a reason to lose known credits.
-                if (group != null && !group.isEmpty()) {
-                    interrupted();
-                    try {
-                        JSONObject plan = ProviderAllowance.fromMiniMax(MiniMaxAuth.fetchAllowance(access, group, factory), now);
-                        if (plan != null) {
-                            out.put("windows", plan.getJSONArray("windows"));
-                            if (plan.has("modelPools")) out.put("modelPools", plan.opt("modelPools"));
-                        }
-                    } catch (java.io.InterruptedIOException e) { if (Thread.currentThread().isInterrupted()) throw e; }
-                      catch (Exception ignored) { }
-                }
-                if (!displayName.isEmpty()) out.put("_displayName", displayName);
-                return out;
-            }
+            if (details.length() == expected) return fromCredits(details, now);
             if (rows.length() == 0) throw new IOException("MiniMax credit page missing");
         }
         throw new IOException("MiniMax credits exceed bounded pagination");

@@ -584,8 +584,8 @@ public class BackupDamagedConfigWiringOfflineTest {
             check(!rollback.exists(), "a failed restore must not publish the documented snapshot slot");
             check(residue(dir).isEmpty(),
                     "a verified identical copy must not leave the staged duplicate behind, actual " + residue(dir));
-            check(names(dir).length == 2,
-                    "only the blocked configuration path and the verified copy may remain, actual "
+            check(names(dir).length == 3 && new File(dir, "config-restore.pending").isFile(),
+                    "retain only the blocked configuration, verified copy and recovery journal, actual "
                             + Arrays.toString(names(dir)));
             check(thrown.getMessage() != null && thrown.getMessage().contains(salvageName),
                     "the failure must name the verified copy: " + thrown.getMessage());
