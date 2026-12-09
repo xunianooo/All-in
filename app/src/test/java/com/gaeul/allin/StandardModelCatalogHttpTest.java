@@ -94,6 +94,7 @@ public class StandardModelCatalogHttpTest {
                     url -> (HttpURLConnection) new URL(url).openConnection());
             assertEquals(Arrays.asList("gpt-5", "claude-4"), res.models);
             assertEquals("", res.error);
+            assertTrue(server.requests.get(0).toLowerCase(Locale.ROOT).contains("cache-control: no-cache"));
         }
         // 2. Both data and models present on custom relay: prefers data array.
         try (Server server = new Server(ok("{\"data\":[{\"id\":\"m-a\"}],\"models\":[]}"))) {

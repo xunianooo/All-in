@@ -1,12 +1,26 @@
-# All In 1.3.1-test（构建 254）更新日志
+# All In 1.3.1-test（构建 263）更新日志
 
-> **对比基线**：GitHub 仓库最新发行版 **`v1.3.0-test`（构建 `214`，commit `d29d18d`）** → 当前 **`1.3.1-test`（构建 `254`）**（累计包含 `215–254` 全部改动；最终版本号已确认为 `1.3.1-test`）。
+> **对比基线**：GitHub 仓库最新发行版 **`v1.3.0-test`（构建 `214`，commit `d29d18d`）** → 当前 **`1.3.1-test`（构建 `263`）**（累计包含 `215–263` 全部改动；最终版本号已确认为 `1.3.1-test`）。
 
 ---
 
-## 一、核心新功能与修复汇总（215 → 254）
+## 一、核心新功能与修复汇总（215 → 263）
 
-### 0. 全平台可登录供应商防隔夜掉线治理、WorkBuddy 方案 B、账号路由修复、液态玻璃 Dock 优化、弱动效模式、独立终审安全收口与 Android 7.0（API 24）全链路实机收口（223–254）
+### 0. 全平台可登录供应商防隔夜掉线治理、WorkBuddy 方案 B、账号路由修复、液态玻璃 Dock 优化、弱动效模式、独立终审安全收口、Android 7.0（API 24）实机收口与实测体验修复（223–263）
+- **构建 263 · 第三方自定义 API「拉取云端模型」完全按上游最新列表刷新并自动清除已下线旧模型**（`dashboard.html`、`StandardModelCatalog.java`、`tests/dashboard-custom-selection.cjs`、`StandardModelCatalogHttpTest.java`）：
+  - **【P1】根治旧/不可用模型粘连无法清除**：移除第三方 API 编辑页点击「拉取云端模型」时把既有 `selectedModels` 强行合并回新列表的逻辑，改为直接以云端最新去重目录替换候选池，并自动从已勾选池中剔除上游已下线的旧模型（仍在线的原有勾选自动保留、新增模型默认不勾选；在状态行与 Toast 明确提示自动清除数量；拉取失败、取消或草稿变更时仍原样保留既有选项）；
+  - **【P2】禁用目录 HTTP 缓存与保存后联动刷新**：前端请求补充 `cache: 'no-store'`、后端 `StandardModelCatalog.fetchDetailed()` 显式设置 `setUseCaches(false)` 与 `Cache-Control: no-cache` / `Pragma: no-cache`（位于自定义请求头之前不覆盖显式配置）；保存/删除自定义供应商后经 `customProviderWrite` 联动调用 `gatewayAccessPolicyChanged()` 即时同步「接入」页暴露模型列表；
+- **构建 261–262 · Qoder CN 对齐上游 `@magpie-community/opencode-qoder-auth@0.2.94` 修复与冻结队列快速收敛**（`QoderAuth.java`、`QoderFailurePolicy.java`、`QoderStream.java`、`QoderUsage.java`、`GatewayAccessCatalog.java`、`GatewayServer.java`、`LoginActivity.java` 及多组 Qoder 回归）：
+  - **【P1】升级协议版本、补齐单候选 10605 排队轮询与 `p4` 冻结队列快速收敛**：`COSY_VERSION` 升级至 `1.1.102-hotfix.6`（对齐 Qoder CN 桌面端 `0.6.6`）；单候选调用遇 `10605` 时按 `queue/status` 轮询并在完成或放弃时 best-effort 调用 `ask/finish` 释放服务端队列租约；识别服务端侧 `p4 / RESOURCE_LIMIT` 冻结队列并在 ~0.4s 内释放租约、明确返回 `HTTP 503`（不再挂死 60s–240s 或超时误报 `502`）；
+  - **【P1】过期可续期账号路由门禁、目录 401/403 自动刷新与 BOM 防烧令牌**：`GatewayAccessCatalog` 保留过期但持有有效 `refresh` 的 Qoder 账号可路由；`syncQoderCatalog` 遇 401/403 自动进围栏刷新并维护多账号目录并集；`QoderFailurePolicy`/`QoderStream` 剥离 UTF-8 BOM 防误判 401 烧毁一次性刷新令牌；修复 `QoderUsage` 401 自动刷新、`poll()` 嵌套 `data`/非空 `uid` 校验、RFC3339 1–9 位小数秒解析、提示词清洗与 `LoginActivity` 非 HTTP Scheme 拦截；
+- **构建 256–260 · 路由组自定义名称同步 Agent、All In 风格改名弹窗与删除同步修复**（`GatewayServer.java`、`dashboard.html`、`tests/dashboard-group-custom-name.cjs`、`RecentUsageRoutingHttpTest.java`）：
+  - **【P1】路由组支持自定义名称同步显示名与调用 ID**：后端 `/v1/models` 为路由组写入 `name` / `display_name`、`/api/groups` 支持可读 Unicode 自定义组 ID（保留 `group/` 命名空间）及 `previousId` 自动迁移白名单；前端在路由组卡片提供独立「改名」入口按钮、点击动效反馈与 All In 风格自定义改名弹窗（实时预览显示名与 `group/<调用名>`，支持重名自动后缀去重）；
+  - **【P1】修复路由组删除仅变灰未消失及模型列表未同步消失问题**：修复路由组删除动作落地与 DOM 移除链路，并在路由组变更/删除成功后同步联动刷新「接入」页暴露模型列表、测试面板与 ETA 卡片；
+- **构建 255 · 4 项用户实测反馈 Bug 精准修复**（`dashboard.html`、`tests/dashboard-bugfix-255.cjs`）：
+  - **【P1】关闭路由组开关后锁定全部路由组编辑入口**（禁用新建、容器 `inert` / `pointer-events:none` 及事件守卫拦截）；
+  - **【P1】修复 Android 16 弱动效/关闭系统动画点击右上角绿色盾牌进入白板**（`.ka-stagger` 改为默认可见 + `from { opacity:0 } both`，弱动效显式强制可见，补齐无源卡片进入保活页的路径清理）；
+  - **【P1】修复账号列表「更多操作」弹出「备注 / 移除」后整屏变白色蒙版**（收窄 `#account-manage-modal` 样式选择器排除 `.glass-menu-overlay`）；
+  - **【P1】修复网关高级设置杀后台冷启显示 `读取失败: IOException` 并回退默认值**（幂等 `GET` 原生桥冷启短退避重试，网关就绪与进入高级设置页自动补拉最新配置）；
 - **构建 254 · Android 7.0（API 24，Chrome 69 WebView）实机首启实锤 P0 控制台语法崩溃彻底修复**（`dashboard.html`、`tests/dashboard-api24-webview-compat.cjs`、`scripts/run-dashboard-regressions.cjs`）：
   - **【P0】根治 Android 7.0 系统 WebView（Chrome 69）控制台脚本解析崩溃与运行期缺 API 故障**：实机在 Android 7.0（`ro.build.version.sdk=24`）冷启 Build 253 时捕获 `Uncaught SyntaxError: Unexpected token .`（`dashboard.html:8260`、`:11780` 与 `:24284`），导致主脚本完全无法执行、控制台停死在「读取网关状态」。现将 `dashboard.html` 全量 **226 处** ES2020/ES2022 语法（216 处可选链 `?.`、9 处空值合并 `??`、2 处 `.at(-1)`）全部安全改写为自包含 ES2018 写法，并在主脚本内补充零开销 `Animation.prototype.finished`（Chrome < 84）、`Array.prototype.flatMap`（Chrome < 69）与 `Element.prototype.replaceChildren` / `DocumentFragment.prototype.replaceChildren`（Chrome < 86）兼容垫片（现代 WebView 自动跳过）；新增逐字符词法剥离守卫 `tests/dashboard-api24-webview-compat.cjs` 纳入 **77 项**前端回归守门防回退；
 - **构建 248–253 · 独立发版终审安全与持久性全面收口**（`GatewayServer.java`、`GatewayManagementCredential.java`、`GatewayAccessPolicy.java`、`ResponsesBridge.java`、`MainActivity.java`、`LoginActivity.java`、`GatewayService.java`、`DesktopDurableReplace.java`、`AndroidManifest.xml`、`backup_data_extraction_rules.xml` 及多组新增/修订回归）：
@@ -223,7 +237,17 @@
 
 ## 二、测试与验证口径（实测与未测严格区分）
 
-- **最终发布版 `1.3.1-test`（构建 `254`）全量验收与 Android 7.0（API 24）+ Android 14（API 34）双系统实测（2026-12-09 全部实跑通过）**：
+- **最新交付版 `1.3.1-test`（构建 `263`）回归验证与 `emulator-5580` 实机验收（2026-12-09 全部实跑通过）**：
+  - **面板全套回归**（`node scripts/run-dashboard-regressions.cjs`）：**79/79 通过**（`0 failed`，含 Build 263 扩充后的 `tests/dashboard-custom-selection.cjs`〔旧勾选/未勾选下线模型彻底清除、多轮重拉、失败/过期草稿保护与 360/390 窄屏不溢出〕、`tests/dashboard-group-custom-name.cjs`〔改名弹窗、删除彻底移除与模型面联动刷新〕、`tests/dashboard-bugfix-255.cjs`〔4 项实测 Bug 回归〕与逐字符 API 24 词法守卫 `tests/dashboard-api24-webview-compat.cjs`）。
+  - **Java 专项回归、Fatal Lint 与原签校验**：
+    - Build 263 自定义目录套件：`StandardModelCatalogHttpTest`（含 `cache-control: no-cache` 校验）、`CustomModelSelectionHttpTest`（53 断言）、`CustomProviderHttpTest`（270 断言）**3/3 PASS**；
+    - Build 261–262 Qoder 与目录门禁套件：**18/18 PASS**（0 失败），Build 256 `:app:recentUsageRoutingHttpTests`（含 `customGroupNameSyncAndExposure()`）PASS；
+    - `:app:lintVitalRelease`（API 24 `fatal 'NewApi'` **0 错误**）+ `:app:assembleRelease` 全绿，`apksigner verify --min-sdk-version 24` 原证书 `CN=Gaeul`（SHA-256 `34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443`，v2+v3），`versionCode=263` / `versionName=1.3.1-test` / `minSdk=24` / `targetSdk=34`。
+  - **Android 14（API 34，`emulator-5580`，`AllIn_UserTest_API34`）覆盖升级与实机验证（Builds `255 → 263`）**：
+    - Build 263 原签覆装冷启 `/api/health` 200，`LOGCAT_JS_ERR=0, FATAL=0`；对接返回 `Cache-Control: max-age=3600` 的合成上游连续两轮实调 `/api/providers/custom/catalog`，均实打上游且携带 `Cache-Control: no-cache` / `Pragma: no-cache`，第二轮干净返回最新目录 `["keep-alive-1","brand-new-2"]`，在线 `dashboard.html` 已核验生效最新清理逻辑；
+    - Build 261–262 Qoder CN 真号实机验收：设备流登录、`/api/auth/qoder_cn/sync-models`（15 模型 `SYNC_OK=True`）、`/v1/models`、`usage`、`queue/status` 与 `ask/finish` 全通；实机 + 官方 Qoder CN 桌面端同号对照证实当前 `p4 / 10605 / RESOURCE_LIMIT` 属 Qoder CN 服务端侧限流排队（对应上游 `magpie-community/plugins#2186`），Build 262 实测 **387 ms** 快速收敛释放租约并返回 `503`；
+    - Build 255–260 实机验收：关闭路由组开关锁定、`animator_duration_scale=0` 点绿盾正常渲染、高级设置强杀冷启完整保留无 `IOException`、中文路由组自定义改名与删除后 `/v1/models` 即时同步全部通过。
+- **阶段里程碑 `1.3.1-test`（构建 `254`）Android 7.0（API 24）+ Android 14（API 34）双系统全链路验收（2026-12-09 历史基线）**：
   - 前端面板回归（`node scripts/run-dashboard-regressions.cjs`）：**77/77 通过**（`0 failed`，含新增逐字符词法守卫 `tests/dashboard-api24-webview-compat.cjs`）。
   - Java 构建、`NewApi` Fatal Lint 与原签校验（继承 Build 253 零 Java 代码变更的全量回归基线 + Build 254 复跑 `:app:codexDiagnosticsAndRedactionHttpTest :app:compileDebugAndroidTestJavaWithJavac :app:lintVitalRelease :app:assembleRelease`）：**100% 通过**；`apksigner verify --min-sdk-version 24` 原证书 `CN=Gaeul`（SHA-256 `34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443`，v2+v3），`aapt2 dump badging` 确认 `com.gaeul.allin` / `versionCode=254` / `versionName=1.3.1-test` / `minSdkVersion='24'` / `targetSdkVersion='34'`。
   - **Android 7.0（API 24，`emulator-5582`，`AllIn_Api24Test`，`ro.build.version.sdk=24`，`x86_64`，`NVIDIA GeForce RTX 5070 Ti Laptop GPU`，Chrome 69 WebView）完整运行验收通过**：

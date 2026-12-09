@@ -305,10 +305,48 @@ public final class QoderFailurePolicy {
      * maps it (a lapsed sign-in and the queue are 401 and 503, a vendor failure 502, and a range
      * 400), so the classification never invents a status Qoder did not answer.
      */
+    /** JS String.prototype.trim() 语义：同时剥离首尾空白与 UTF-8 BOM（\uFEFF），防止 403+BOM+10605 解析失败误判 401。 */
+    static String trimBom(String s) {
+        if (s == null || s.isEmpty()) return "";
+        int start = 0, end = s.length();
+        while (start < end && (s.charAt(start) <= ' ' || s.charAt(start) == '\uFEFF')) start++;
+        while (end > start && (s.charAt(end - 1) <= ' ' || s.charAt(end - 1) == '\uFEFF')) end--;
+        return s.substring(start, end);
+    }
+
+    /** 供队列状态轮询复用：对齐上游 0.2.94 queueState(text)（index.mjs:2066-2097），从 data/result/message/body/queue 解包状态对象。 */
+    static JSONObject parseQueueState(String text) {
+        JSONObject root = object(trimBom(text));
+        if (root == null) return null;
+        java.util.ArrayDeque<JSONObject> todo = new java.util.ArrayDeque<JSONObject>();
+        java.util.IdentityHashMap<JSONObject, Boolean> seen = new java.util.IdentityHashMap<JSONObject, Boolean>();
+        todo.add(root);
+        int visited = 0;
+        while (!todo.isEmpty() && visited < 32) {
+            JSONObject o = todo.poll();
+            if (o == null || seen.put(o, Boolean.TRUE) != null) continue;
+            visited++;
+            if ((o.has("isQueued") && !o.isNull("isQueued"))
+                    || (o.has("serviceAvailable") && !o.isNull("serviceAvailable"))) {
+                return o;
+            }
+            for (String k : new String[]{"data", "result", "message", "body", "queue"}) {
+                if (!o.has(k) || o.isNull(k)) continue;
+                Object v = o.opt(k);
+                if (v instanceof JSONObject) todo.add((JSONObject) v);
+                else if (v instanceof String) {
+                    JSONObject parsed = object(trimBom((String) v));
+                    if (parsed != null) todo.add(parsed);
+                }
+            }
+        }
+        return null;
+    }
+
     public static JSONObject failure(int upstreamStatus, String body) throws Exception {
         // (:1595) A status outside 400..599 is 502 before anything else is read.
         final int answered = upstreamStatus >= 400 && upstreamStatus <= 599 ? upstreamStatus : 502;
-        String raw = body == null ? "" : body.trim();
+        String raw = trimBom(body);
         /* (:1600-1610) The answer as Qoder sent it, plus the one unwrap the plugin makes: when the
          * outer code is absent, 401 or 403 and its message is itself the JSON of a body whose code is
          * the queue's, that inner body is the answer. Nothing else is unwrapped — a real auth,
@@ -320,7 +358,7 @@ public final class QoderFailurePolicy {
             String outer = code(root);
             Object message = root.opt("message");
             if ((outer.isEmpty() || "401".equals(outer) || "403".equals(outer)) && message instanceof String) {
-                JSONObject inner = object(((String) message).trim());
+                JSONObject inner = object(trimBom((String) message));
                 if (inner != null && inner.opt("code") != null && QUEUED.equals(String.valueOf(inner.opt("code"))))
                     answer = inner;
             }
@@ -344,7 +382,7 @@ public final class QoderFailurePolicy {
             JSONObject detailObject;
             boolean aborted = false;
             if (details instanceof String) {
-                detailObject = object(((String) details).trim());
+                detailObject = object(trimBom((String) details));
                 aborted = detailObject == null;
             } else detailObject = details instanceof JSONObject ? (JSONObject) details : null;
             JSONObject detailError = detailObject == null ? null : object(detailObject.opt("error"));
@@ -390,6 +428,13 @@ public final class QoderFailurePolicy {
         out.put("qoder_code", found); out.put("error_kind", kind);
         if (!errorType.isEmpty()) out.put("error_type", errorType);
         out.put("lapsed", lapsed);
+        out.put("queued", queued);
+        if (queued && queue != null) {
+            String qType = queue.optString("queueType", "").trim();
+            if (!qType.isEmpty()) out.put("queue_type", qType);
+            String qModel = queue.optString("modelKey", "").trim();
+            if (!qModel.isEmpty()) out.put("queue_model_key", qModel);
+        }
         if (retry > 0) out.put("retry_after", retry);
         return out;
     }

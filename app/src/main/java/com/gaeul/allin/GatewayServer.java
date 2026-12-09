@@ -3720,9 +3720,19 @@ public class GatewayServer extends NanoHTTPD {
                     JSONObject live=qoderLive(id); QoderAuth.SignIn si=qoderSignIn(live);
                     boolean generationChanged=!jsonEquivalent(qoderGeneration(old),qoderGeneration(live));
                     boolean expired=si.expiresAt>0 && si.expiresAt<=System.currentTimeMillis();
+                    boolean authRejected=false;
                     QoderAuth.Catalog catalog=null;
-                    if (!expired) { stage="catalog"; catalog=qoderRead(si); }
-                    if (expired || (catalog.freeView && !generationChanged && (live.optLong("catalogRenewedAt",0)<=0 || System.currentTimeMillis()-live.optLong("catalogRenewedAt",0)>=300000))) {
+                    if (!expired) {
+                        stage="catalog";
+                        try {
+                            catalog=qoderRead(si);
+                        } catch (QoderAuth.QoderHttpException authErr) {
+                            // 上游提前令 jobToken 失效返回 401/403（plugins#474）：走统一刷新围栏换新后再读目录。
+                            if (authErr.status == 401 || authErr.status == 403) authRejected = true;
+                            else throw authErr;
+                        }
+                    }
+                    if (expired || authRejected || (catalog.freeView && !generationChanged && (live.optLong("catalogRenewedAt",0)<=0 || System.currentTimeMillis()-live.optLong("catalogRenewedAt",0)>=300000))) {
                         stage="refresh";
                         // 统一获取 qoderReloginLock（锁序：qoderSyncLock -> qoderReloginLock -> GatewayServer.this）
                         // 并先补写 PendingRotation，杜绝与 qoderRelogin/后台保活并发双发同一枚一次性 refresh token。
@@ -3732,7 +3742,7 @@ public class GatewayServer extends NanoHTTPD {
                             si = qoderSignIn(live);
                             boolean stillExpired = si.expiresAt > 0 && si.expiresAt <= System.currentTimeMillis();
                             boolean refreshedMeanwhile = !jsonEquivalent(qoderGeneration(old), qoderGeneration(live));
-                            if (stillExpired || (!refreshedMeanwhile && catalog != null && catalog.freeView
+                            if (stillExpired || (authRejected && !refreshedMeanwhile) || (!refreshedMeanwhile && catalog != null && catalog.freeView
                                     && (live.optLong("catalogRenewedAt",0)<=0 || System.currentTimeMillis()-live.optLong("catalogRenewedAt",0)>=300000))) {
                                 FenceReservation[] inFlight = new FenceReservation[1];
                                 try {
@@ -3807,6 +3817,7 @@ public class GatewayServer extends NanoHTTPD {
                 if(applied.size()!=updated.size()) return errorResponse(409,"Qoder 账号已变化");
                 if(models.length()==0) return errorResponse(502,"Qoder 目录不可用，保留原目录");
                 cp.put("models",models); cp.put("modelMeta",meta);
+                if (cp.has("accessCatalogPool")) cp.put("accessCatalogPool", GatewayAccessCatalog.poolFingerprint(cp));
                 try { writeConfigFileGuarded(copy); publishConfig(copy); } catch(Exception e) { return errorResponse(409,"Qoder 目录保存失败"); }
                 String message=partial?"部分账号同步失败，保留原目录":disabledListing.length()>0?"上游列出 "+discoveredKeys.size()+" 个模型，当前凭据启用 "+models.length()+" 个；其余由上游禁用，可重新授权后再同步":"同步成功";
                 if (signInRequired) message += "；" + (blockedHint.isEmpty()
@@ -10115,20 +10126,25 @@ public class GatewayServer extends NanoHTTPD {
                     JSONObject staged = new JSONObject(configJson.toString());
                     JSONArray out = new JSONArray();
                     java.util.Set<String> seenIds = new java.util.HashSet<String>();
+                    java.util.Map<String, String> renamedGroupIds = new java.util.LinkedHashMap<String, String>();
                     for (int i = 0; i < in.length(); i++) {
                         JSONObject g = in.optJSONObject(i);
                         if (g == null) continue;
                         String gid = g.optString("id", "").trim();
                         String gname = g.optString("name", "").trim();
+                        String prevId = g.optString("previousId", "").trim();
                         if (gid.isEmpty()) {
                             return errorResponse(400, "第 " + (i + 1) + " 个路由组缺少 id");
                         }
-                        if (!gid.matches("[a-zA-Z0-9_-]{1,48}")) {
+                        if (!isValidGroupId(gid)) {
                             return errorResponse(400, "路由组 id「" + gid
-                                    + "」只能用字母、数字、下划线、连字符，且不超过 48 个字符");
+                                    + "」不能包含斜杠、空白或控制字符，仅支持文字、数字、_、-、.，且不超过 48 个字符");
                         }
                         if (!seenIds.add(gid)) {
                             return errorResponse(400, "路由组 id「" + gid + "」重复了");
+                        }
+                        if (!prevId.isEmpty() && !prevId.equals(gid) && isValidGroupId(prevId)) {
+                            renamedGroupIds.put(prevId, gid);
                         }
 
                         String strategy = g.optString("strategy", "order");
@@ -10166,6 +10182,7 @@ public class GatewayServer extends NanoHTTPD {
                     }
 
                     staged.put("groups", out);
+                    syncExposedGroupIds(staged, renamedGroupIds, seenIds);
                     if (!saveConfig(staged)) return errorResponse(500, "路由组保存失败，未生效");
                     JSONObject ret = new JSONObject();
                     ret.put("ok", true);
@@ -12538,6 +12555,11 @@ public class GatewayServer extends NanoHTTPD {
                         if (onlyListed && !allowSet.contains(gid)) continue;
                         JSONObject m = new JSONObject();
                         m.put("id", gid);
+                        String gname = g.optString("name", "").trim();
+                        if (!gname.isEmpty()) {
+                            m.put("name", gname);
+                            m.put("display_name", gname);
+                        }
                         m.put("object", "model");
                         m.put("owned_by", "magpie");
                         arr.put(m);
@@ -13257,14 +13279,35 @@ public class GatewayServer extends NanoHTTPD {
             acc=AccountPoolPolicy.upsert(qp,acc,"qoder_cn");
             accId=acc.optString("id");
 
-            // 登录成功后顺手拉一次账号自己的模型清单（连同每个模型的 config）
+            // 登录成功后顺手拉一次账号自己的模型清单（含 disabledModels 与多账号并集合并）
             try {
-                JSONObject meta = new JSONObject();
-                com.gaeul.allin.json.JSONArray ms = QoderAuth.fetchModels(si, meta);
-                if (ms != null && ms.length() > 0) {
-                    acc.put("models", new JSONArray(ms.toString()));
-                    acc.put("modelMeta", new JSONObject(meta.toString()));
-                    if (accounts.length()==1) { qp.put("models", ms); qp.put("modelMeta", meta); }
+                QoderAuth.Catalog cat = QoderAuth.readCatalog(si, this::openVendorConnection);
+                if (cat != null && cat.models != null && cat.models.length() > 0) {
+                    JSONObject normalizedQoder = new JSONObject(cat.meta.toString());
+                    normalizeCatalog("qoder_cn", normalizedQoder);
+                    acc.put("models", new JSONArray(cat.models.toString()));
+                    acc.put("modelMeta", normalizedQoder);
+                    acc.put("catalogFreeView", cat.freeView);
+                    QoderCatalog.remember(acc, cat.disabledModels);
+                    JSONArray unionModels = new JSONArray();
+                    JSONObject unionMeta = new JSONObject();
+                    java.util.HashSet<String> seenUnion = new java.util.HashSet<>();
+                    for (int ai = 0; ai < accounts.length(); ai++) {
+                        JSONObject one = accounts.optJSONObject(ai);
+                        if (!qoderEnabled(one)) continue;
+                        JSONArray am = one.optJSONArray("models");
+                        JSONObject mm = one.optJSONObject("modelMeta");
+                        for (int mi = 0; am != null && mi < am.length(); mi++) {
+                            String mk = am.optString(mi, "");
+                            if (mk.isEmpty() || mm == null || mm.optJSONObject(mk) == null) continue;
+                            if (seenUnion.add(mk)) { unionModels.put(mk); unionMeta.put(mk, mm.optJSONObject(mk)); }
+                        }
+                    }
+                    if (unionModels.length() > 0) {
+                        qp.put("models", unionModels);
+                        qp.put("modelMeta", unionMeta);
+                        if (qp.has("accessCatalogPool")) qp.put("accessCatalogPool", GatewayAccessCatalog.poolFingerprint(qp));
+                    }
                 }
             } catch (Exception ignored) {
             }
@@ -17729,7 +17772,7 @@ public class GatewayServer extends NanoHTTPD {
                             else request.accountRouteReason="allocate";
                         }
                         if (probe != null) setModelProbeOutputLimit(payload, target);
-                        last = forwardAttempt(target, payload, stream, requestedModel, mask, guardCfg, guardResult);
+                        last = forwardAttempt(target, payload, stream, requestedModel, mask, guardCfg, guardResult, !remaining.isEmpty());
                         if (probe != null) {
                             probe.record(target, last);
                             if (!last.ok && (last.executionUnknown || (last.sent && (last.status <= 0 || last.protocolFailure)))) {
@@ -18953,6 +18996,49 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     /** 路由组内是否至少还有一个目标指向有凭据的供应商；全死则整组没意义 */
+    static boolean isValidGroupId(String gid) {
+        if (gid == null || gid.isEmpty() || gid.length() > 48) return false;
+        if (".".equals(gid) || "..".equals(gid)) return false;
+        for (int i = 0; i < gid.length(); i++) {
+            char c = gid.charAt(i);
+            if (!(Character.isLetterOrDigit(c) || c == '_' || c == '-' || c == '.')) return false;
+        }
+        return true;
+    }
+
+    private static void syncExposedGroupIds(JSONObject cfg, java.util.Map<String, String> renamed, java.util.Set<String> activeIds) {
+        if (cfg == null) return;
+        JSONObject exposed = cfg.optJSONObject("exposed");
+        if (exposed == null) return;
+        JSONArray items = exposed.optJSONArray("items");
+        if (items == null || items.length() == 0) return;
+        java.util.LinkedHashSet<String> next = new java.util.LinkedHashSet<String>();
+        boolean changed = false;
+        for (int i = 0; i < items.length(); i++) {
+            String raw = items.optString(i, "").trim();
+            if (raw.isEmpty()) continue;
+            if (raw.startsWith("group/")) {
+                String oldId = raw.substring(6);
+                String mapped = renamed == null ? null : renamed.get(oldId);
+                if (mapped != null && (activeIds == null || !activeIds.contains(oldId))) {
+                    next.add("group/" + mapped);
+                    changed = true;
+                    continue;
+                }
+                if (activeIds != null && !activeIds.contains(oldId)) {
+                    changed = true;
+                    continue;
+                }
+            }
+            next.add(raw);
+        }
+        if (changed) {
+            JSONArray out = new JSONArray();
+            for (String item : next) out.put(item);
+            exposed.put("items", out);
+        }
+    }
+
     private boolean groupHasLiveTarget(JSONObject g) {
         if (g == null) return false;
         JSONArray targets = g.optJSONArray("targets");
@@ -20035,6 +20121,13 @@ public class GatewayServer extends NanoHTTPD {
     private Attempt forwardAttempt(RouteTarget target, JSONObject payloadIn, boolean clientWantsStream,
                                    String requestedModel, PrivacyMasker.Session maskSession,
                                    ContextGuard.Config guardCfg, ContextGuard.Result guardResult) {
+        return forwardAttempt(target, payloadIn, clientWantsStream, requestedModel, maskSession, guardCfg, guardResult, false);
+    }
+
+    private Attempt forwardAttempt(RouteTarget target, JSONObject payloadIn, boolean clientWantsStream,
+                                   String requestedModel, PrivacyMasker.Session maskSession,
+                                   ContextGuard.Config guardCfg, ContextGuard.Result guardResult,
+                                   boolean hasFallback) {
         long reset = workBuddyQuotaReset(target, System.currentTimeMillis());
         if (reset > 0) {
             RecentUsageScheduler.Lease lease = ATTEMPT_LEASE.get();
@@ -20087,7 +20180,7 @@ public class GatewayServer extends NanoHTTPD {
         }
         Attempt denied = zcodeCodingPlanAdmission(target, guardResult);
         if (denied != null) return denied;
-        return forwardUnheldAttempt(target, payloadIn, clientWantsStream, requestedModel, maskSession, guardCfg, guardResult);
+        return forwardUnheldAttempt(target, payloadIn, clientWantsStream, requestedModel, maskSession, guardCfg, guardResult, hasFallback);
     }
 
     private ZCodePlanGate zcodePlanGate;
@@ -20344,7 +20437,8 @@ public class GatewayServer extends NanoHTTPD {
 
     private Attempt forwardUnheldAttempt(RouteTarget target, JSONObject payloadIn, boolean clientWantsStream,
                                    String requestedModel, PrivacyMasker.Session maskSession,
-                                   ContextGuard.Config guardCfg, ContextGuard.Result guardResult) {
+                                   ContextGuard.Config guardCfg, ContextGuard.Result guardResult,
+                                   boolean hasFallback) {
         Attempt out = new Attempt();
         out.providerId = target.providerId;
         out.modelRef = target.providerId + "/" + target.upstreamModel;
@@ -20604,7 +20698,7 @@ public class GatewayServer extends NanoHTTPD {
 
             // ===== Qoder：不是 OpenAI 兼容接口，要过 COSY 签名 + 自定义响应解码 =====
             if ("qoder".equals(target.protocol)) {
-                Attempt result=forwardQoder(target,payload,clientWantsStream,requestedModel,maskSession,guardResult);
+                Attempt result=forwardQoder(target,payload,clientWantsStream,requestedModel,maskSession,guardResult,hasFallback);
                 if(result.ok && clientWantsStream) handedOff=true;
                 return adopt(out,result);
             }
@@ -21771,9 +21865,99 @@ public class GatewayServer extends NanoHTTPD {
         public void close() throws IOException { in.close(); }
     }
 
+    /** Qoder 10605 排队轮询等待：对齐上游 0.2.94 queueWait（index.mjs:2173-2225），并兼容移动端超时与 p4 冻结队列快返。 */
+    private boolean waitQoderQueue(QoderAuth.SignIn si, String requestSetId, String modelKey,
+                                   String queueType, String requestId, String sessionId,
+                                   int firstRetryAfterSec, RequestContext req, long deadlineMs,
+                                   String[] queueDiagOut) throws IOException {
+        String activeModel = modelKey;
+        String activeType = queueType == null ? "" : queueType;
+        double waitSec = firstRetryAfterSec > 0 ? firstRetryAfterSec : 30.0d;
+        boolean asked = false;
+        int failures = 0;
+        int frozenP4Hits = 0;
+        String lastStuckKey = "";
+        long stuckSince = System.currentTimeMillis();
+        final long STUCK_LIMIT_MS = 5 * 60 * 1000L;
+        while (true) {
+            req.check();
+            long now = System.currentTimeMillis();
+            if (now >= deadlineMs) return false;
+            if (asked) {
+                long pauseMs = Math.min(30000L, Math.max(500L, Math.round((waitSec > 0 ? waitSec : 30.0d) * 1000.0d)));
+                if (now + pauseMs >= deadlineMs) return false;
+                if (!sleepQoderQueue(pauseMs, req)) return false;
+            }
+            asked = true;
+            now = System.currentTimeMillis();
+            if (now >= deadlineMs) return false;
+            QoderAuth.QueueStatus st;
+            try {
+                st = QoderAuth.queryQueueStatus(si, requestSetId, activeModel, activeType,
+                        requestId, sessionId, qoderConnectionsForTests, req, Math.min(15000L, Math.max(1000L, deadlineMs - now)));
+            } catch (IOException ioe) {
+                req.check();
+                if (++failures >= 3) return false;
+                waitSec = 30.0d;
+                continue;
+            } catch (Exception ex) {
+                req.check();
+                if (++failures >= 3) return false;
+                waitSec = 30.0d;
+                continue;
+            }
+            if (st == null || st.notFound || st.unreadable) return false;
+            failures = 0;
+            if (!st.modelKey.isEmpty()) activeModel = st.modelKey;
+            if (!st.queueType.isEmpty()) activeType = st.queueType;
+            waitSec = st.retryAfterSeconds > 0 ? st.retryAfterSeconds : 30.0d;
+            if (queueDiagOut != null && queueDiagOut.length > 0 && !activeType.isEmpty()) {
+                StringBuilder diag = new StringBuilder(activeType);
+                if (st.queueCount >= 0) diag.append(", ahead=").append(st.queueCount);
+                if (!st.subCode.isEmpty() && st.subCode.matches("[A-Za-z0-9_.-]{1,40}")) diag.append(", ").append(st.subCode);
+                queueDiagOut[0] = diag.toString();
+            }
+            String sk = st.stuckFingerprint();
+            long checkNow = System.currentTimeMillis();
+            if (sk.isEmpty() || !sk.equals(lastStuckKey)) {
+                lastStuckKey = sk;
+                stuckSince = checkNow;
+                frozenP4Hits = 0;
+            } else if (!st.ready() && checkNow - stuckSince >= STUCK_LIMIT_MS) {
+                return false;
+            }
+            if (st.ready()) {
+                if (st.retryAfterSeconds > 0) {
+                    long postPause = Math.min(30000L, Math.max(500L, Math.round(st.retryAfterSeconds * 1000.0d)));
+                    if (System.currentTimeMillis() + postPause >= deadlineMs) return false;
+                    if (postPause > 0 && !sleepQoderQueue(postPause, req)) return false;
+                }
+                return System.currentTimeMillis() < deadlineMs;
+            }
+            // Qoder CN 冻结 p4 队列快速收敛（plugins#2186）：queueType=p4 且 queueCount<=1 且 retryAfterSeconds>=60
+            // 时服务端不会推进；避免移动端/测活接口白等数分钟触发客户端超时，立即收口释放租约并回报真实 503 队列诊断。
+            if ("p4".equalsIgnoreCase(activeType) && st.queueCount <= 1 && st.retryAfterSeconds >= 60.0d) {
+                if (++frozenP4Hits >= 1) return false;
+            }
+            if (!st.waiting()) return false;
+        }
+    }
+
+    private static boolean sleepQoderQueue(long totalMs, RequestContext req) throws IOException {
+        long until = System.currentTimeMillis() + Math.max(0L, totalMs);
+        while (true) {
+            req.check();
+            long left = until - System.currentTimeMillis();
+            if (left <= 0L) return true;
+            try { Thread.sleep(Math.min(200L, left)); }
+            catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException("Qoder queue wait interrupted"); }
+        }
+    }
+
     /** Qoder tools and live SSE share one decoder and the existing protocol/delivery wrappers. */
     private Attempt forwardQoder(RouteTarget target, JSONObject payload, boolean stream,
-                                 String requested, PrivacyMasker.Session mask, ContextGuard.Result guard) {
+                                 String requested, PrivacyMasker.Session mask, ContextGuard.Result guard,
+                                 boolean hasFallback) {
         final Attempt out=new Attempt(); out.providerId=target.providerId;
         out.modelRef=target.providerId+"/"+target.upstreamModel; out.stopFallback=true;
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
@@ -21838,6 +22022,10 @@ public class GatewayServer extends NanoHTTPD {
             // Only a received refusal can reach this path, so nothing is resent on an unknown
             // outcome, and each send takes its own admission and releases it before the next.
             boolean relogged=false, clamped=false;
+            int queueWaited=0;
+            long queueLeaseBegan=0L;
+            long queueBudgetMs = Math.min(ownsContext ? 20_000L : 180_000L, Math.max(0L, req.remainingMillis() - 5_000L));
+            final long queueDeadline=System.currentTimeMillis() + queueBudgetMs;
             for(int send=0;;send++) {
             /* Every resend after the first is the same request under the same request_set_id with a
              * new request_id and chat_record_id, as Qoder's own client sends it (index.mjs:3632-3636
@@ -21902,7 +22090,42 @@ public class GatewayServer extends NanoHTTPD {
                     clamped=true;
                     continue;
                 }
+                /* 10605 排队等待与租约释放（对齐上游 0.2.94 index.mjs:4620-4652）：
+                 * 仅在无后续备选候选（!hasFallback）时轮询 queue/status 等待出队，用同一 request_set_id + 新 request_id 重发；
+                 * 放弃等待时发送 ask/finish 释放服务端队列租约，避免账号长期占坑（plugins#1560）。 */
+                if (!hasFallback && refusal.queued) {
+                    if (queueLeaseBegan == 0L) queueLeaseBegan = System.currentTimeMillis();
+                    String[] queueDiag = new String[1];
+                    if (queueWaited < 10 && System.currentTimeMillis() < queueDeadline) {
+                        String qModel = refusal.queueModelKey.isEmpty() ? target.upstreamModel : refusal.queueModelKey;
+                        boolean ready = false;
+                        try {
+                            ready = waitQoderQueue(si, qoderTask, qModel, refusal.queueType,
+                                    body.optString("request_id", ""), body.optString("session_id", ""),
+                                    refusal.retryAfter, req, queueDeadline, queueDiag);
+                        } catch (IOException waitCancelled) {
+                            QoderAuth.releaseQueueLease(si, qoderTask, target.upstreamModel, queueLeaseBegan, qoderConnectionsForTests);
+                            if (req.isCancelled()) throw waitCancelled;
+                            throw refusal;
+                        }
+                        if (ready) {
+                            queueWaited++;
+                            continue;
+                        }
+                    }
+                    QoderAuth.releaseQueueLease(si, qoderTask, target.upstreamModel, queueLeaseBegan, qoderConnectionsForTests);
+                    if (queueDiag[0] != null && !queueDiag[0].isEmpty()) {
+                        throw new QoderStream.Failure(refusal.status, refusal.code, refusal.retryAfter, refusal.maxTokensCap,
+                                refusal.sentOrUnknown, refusal.getMessage() + " (" + queueDiag[0] + ")",
+                                refusal.errorType, refusal.queued, refusal.queueType, refusal.queueModelKey);
+                    }
+                }
                 throw refusal;
+            }
+            if (queueLeaseBegan > 0L) {
+                final QoderAuth.SignIn leaseSi = si;
+                final long leaseStart = queueLeaseBegan;
+                QoderAuth.releaseQueueLease(leaseSi, qoderTask, target.upstreamModel, leaseStart, qoderConnectionsForTests);
             }
             break;
             }

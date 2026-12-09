@@ -1226,5 +1226,109 @@ public final class QoderGatewayHttpTest {
             check(ROTATED.equals(storedToken(cancelled.gateway.configFile)),
                     "a renewal that finished must still be stored; store said \"" + storedToken(cancelled.gateway.configFile) + "\"");
         } finally { cancelled.close(); }
+
+        // Single-target direct qoder_cn/fixture-model hitting 10605 polls queue/status, resends under the
+        // same request_set_id with a fresh request_id/chat_record_id, succeeds 200, and calls ask/finish.
+        singleTargetQueueWaitAndLeaseRelease();
+    }
+
+    private static void singleTargetQueueWaitAndLeaseRelease() throws Exception {
+        final java.util.concurrent.atomic.AtomicInteger chatCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger statusCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger finishCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.List<JSONObject> chatBodies = java.util.Collections.synchronizedList(new java.util.ArrayList<JSONObject>());
+        final java.util.concurrent.atomic.AtomicReference<JSONObject> finishPayload = new java.util.concurrent.atomic.AtomicReference<>();
+        com.sun.net.httpserver.HttpServer srv = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            byte[] reqBytes = ex.getRequestBody().readAllBytes();
+            String reqStr = new String(reqBytes, "UTF-8");
+            if (path.contains("/ask/queue/status")) {
+                int n = statusCalls.incrementAndGet();
+                String body = n == 1
+                        ? "{\"data\":{\"isQueued\":true,\"serviceAvailable\":false,\"retryAfterSeconds\":0.5,\"queueCount\":2,\"queueType\":\"p3\"}}"
+                        : "{\"data\":{\"isQueued\":false,\"serviceAvailable\":true,\"retryAfterSeconds\":0,\"queueCount\":0,\"queueType\":\"p3\"}}";
+                byte[] out = body.getBytes("UTF-8");
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, out.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(out); }
+                return;
+            }
+            if (path.contains("/ask/finish")) {
+                finishCalls.incrementAndGet();
+                try {
+                    JSONObject outer = new JSONObject(QoderAuth.decodeBody(reqStr));
+                    finishPayload.set(new JSONObject(outer.getString("payload")));
+                } catch (Exception ignored) { }
+                byte[] out = "{\"ok\":true}".getBytes("UTF-8");
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, out.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(out); }
+                return;
+            }
+            int n = chatCalls.incrementAndGet();
+            try { chatBodies.add(new JSONObject(QoderAuth.decodeBody(reqStr))); } catch (Exception ignored) { }
+            if (n == 1) {
+                byte[] out = "\uFEFF{\"code\":10605,\"queue\":{\"isQueued\":true,\"retryAfterSeconds\":0.5,\"queueType\":\"p3\",\"modelKey\":\"fixture-model\"}}".getBytes("UTF-8");
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(403, out.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(out); }
+                return;
+            }
+            String sseBody = "data: " + new JSONObject().put("statusCodeValue", 200).put("body",
+                    new JSONObject().put("choices", new JSONArray().put(new JSONObject()
+                            .put("delta", new JSONObject().put("content", "queued-ok"))
+                            .put("finish_reason", "stop"))).toString()) + "\n\n"
+                    + "data: " + new JSONObject().put("body", "[DONE]") + "\n\n";
+            byte[] out = sseBody.getBytes("UTF-8");
+            ex.getResponseHeaders().set("Content-Type", "text/event-stream");
+            ex.sendResponseHeaders(200, out.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(out); }
+        });
+        srv.start();
+        NanoHTTPD gw = null;
+        try {
+            JSONObject cfg = config(new Upstream(http(500, "unused")), renewableAccount(), 30000L);
+            GatewayServer inner = RoutingSetupOfflineTest.server(cfg);
+            java.nio.file.Path isolated = Files.createTempDirectory("qoder-queue-");
+            UsageLedger.init(isolated.toFile());
+            RoutingAuditOfflineTest.file(inner, isolated.resolve("config.json").toFile());
+            Field f = GatewayServer.class.getDeclaredField("groupTurns"); f.setAccessible(true);
+            f.set(inner, new ConcurrentHashMap<String, Integer>());
+            final int port = srv.getAddress().getPort();
+            inner.setQoderConnectionsForTests(u -> {
+                URL parsed = new URL(u);
+                String q = parsed.getQuery();
+                String local = "http://127.0.0.1:" + port + parsed.getPath() + (q == null ? "" : "?" + q);
+                return (HttpURLConnection) new URL(local).openConnection(Proxy.NO_PROXY);
+            });
+            gw = new NanoHTTPD("127.0.0.1", 0) { public Response serve(IHTTPSession s) { return inner.serve(s); } };
+            gw.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
+            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + gw.getListeningPort() + "/v1/chat/completions").openConnection(Proxy.NO_PROXY);
+            c.setConnectTimeout(4000); c.setReadTimeout(15000); c.setRequestMethod("POST"); c.setDoOutput(true);
+            c.setRequestProperty("Authorization", "Bearer fixture-auth"); c.setRequestProperty("Content-Type", "application/json");
+            String body = "{\"model\":\"qoder_cn/fixture-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+            try (OutputStream os = c.getOutputStream()) { os.write(body.getBytes("UTF-8")); }
+            int code = c.getResponseCode();
+            String resp = new String((code >= 400 ? c.getErrorStream() : c.getInputStream()).readAllBytes(), "UTF-8");
+            c.disconnect();
+            check(code == 200 && resp.contains("queued-ok"), "direct qoder 10605 queue wait succeeds: status=" + code + " body=" + resp);
+            check(chatCalls.get() == 2, "direct qoder 10605 resends once after queue ready; chatCalls=" + chatCalls.get());
+            check(statusCalls.get() == 2, "queue/status polled until ready; statusCalls=" + statusCalls.get());
+            check(finishCalls.get() == 1, "ask/finish released queue lease; finishCalls=" + finishCalls.get());
+            check(chatBodies.size() == 2 && chatBodies.get(0).getString("request_set_id").equals(chatBodies.get(1).getString("request_set_id")),
+                    "queue resend preserves request_set_id");
+            check(!chatBodies.get(0).getString("request_id").equals(chatBodies.get(1).getString("request_id"))
+                    && chatBodies.get(1).getString("request_id").equals(chatBodies.get(1).getString("chat_record_id")),
+                    "queue resend rotates request_id and chat_record_id");
+            check(finishPayload.get() != null
+                    && chatBodies.get(0).getString("request_set_id").equals(finishPayload.get().optString("request_set_id"))
+                    && "fixture-model".equals(finishPayload.get().optString("model_key"))
+                    && "fixture-uid".equals(finishPayload.get().optString("user_id")),
+                    "ask/finish payload matches request_set_id, model_key and user_id");
+        } finally {
+            if (gw != null) gw.stop();
+            srv.stop(0);
+        }
     }
 }

@@ -28,18 +28,27 @@ public final class QoderStream {
         public final int maxTokensCap;
         public final boolean sentOrUnknown;
         public final String errorType;
+        public final boolean queued;
+        public final String queueType;
+        public final String queueModelKey;
 
         public Failure(int status, int code, int retryAfter, boolean sentOrUnknown, String message) {
-            this(status, code, retryAfter, 0, sentOrUnknown, message, "");
+            this(status, code, retryAfter, 0, sentOrUnknown, message, "", false, "", "");
         }
 
         public Failure(int status, int code, int retryAfter, int maxTokensCap,
                 boolean sentOrUnknown, String message) {
-            this(status, code, retryAfter, maxTokensCap, sentOrUnknown, message, "");
+            this(status, code, retryAfter, maxTokensCap, sentOrUnknown, message, "", false, "", "");
         }
 
         public Failure(int status, int code, int retryAfter, int maxTokensCap,
                 boolean sentOrUnknown, String message, String errorType) {
+            this(status, code, retryAfter, maxTokensCap, sentOrUnknown, message, errorType, false, "", "");
+        }
+
+        public Failure(int status, int code, int retryAfter, int maxTokensCap,
+                boolean sentOrUnknown, String message, String errorType,
+                boolean queued, String queueType, String queueModelKey) {
             super(message);
             this.status = status;
             this.code = code;
@@ -47,6 +56,9 @@ public final class QoderStream {
             this.maxTokensCap = Math.max(0, maxTokensCap);
             this.sentOrUnknown = sentOrUnknown;
             this.errorType = errorType == null ? "" : errorType;
+            this.queued = queued;
+            this.queueType = queueType == null ? "" : queueType;
+            this.queueModelKey = queueModelKey == null ? "" : queueModelKey;
         }
     }
 
@@ -62,7 +74,8 @@ public final class QoderStream {
                 cap = QoderFailurePolicy.rangeCap(body);
             }
             return new Failure(f.optInt("status", 502), f.optInt("qoder_code", 0),
-                    f.optInt("retry_after", 0), cap, sent, message, f.optString("error_type", ""));
+                    f.optInt("retry_after", 0), cap, sent, message, f.optString("error_type", ""),
+                    f.optBoolean("queued", false), f.optString("queue_type", ""), f.optString("queue_model_key", ""));
         } catch (Exception ex) {
             throw new IOException("Invalid Qoder failure");
         }
@@ -99,6 +112,7 @@ public final class QoderStream {
             byte[] bytes = wire.getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(bytes.length);
             conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("User-Agent", "Qoder");
             for (Map.Entry<String, String> entry : headers.entrySet()) {
                 conn.setRequestProperty(entry.getKey(), entry.getValue());
             }
@@ -120,7 +134,11 @@ public final class QoderStream {
             source = decodeEncoding(source, encoding);
             if (status < 200 || status >= 300)
                 throw failure(status, readError(source, declaredBytes(conn, encoding)), true);
-            verifyMime(conn.getContentType());
+            String mime = conn.getContentType();
+            if (mime != null && mime.split(";", 2)[0].trim().equalsIgnoreCase("application/json")) {
+                throw failure(status, readError(source, declaredBytes(conn, encoding)), true);
+            }
+            verifyMime(mime);
             if (source == null) throw new IOException("Missing Qoder response stream");
             Stream stream = new Stream(conn, source, original, model, context, observer);
             stream.prime();
@@ -569,7 +587,7 @@ public final class QoderStream {
                 if (code != 200) throw failure(code, body instanceof String ? (String) body : text, true);
             }
             if (!(body instanceof String)) throw new IOException("Invalid Qoder envelope");
-            String payload = ((String) body).trim();
+            String payload = QoderFailurePolicy.trimBom((String) body);
             if (payload.equals("[DONE]")) finish(out);
             else acceptChunk(object(payload), out);
         }
@@ -601,7 +619,7 @@ public final class QoderStream {
                         // A fully framed finish followed by clean EOF is a valid terminal; partial frames never are.
                         if (!sawLine && finishSeen) finish(out);
                         else throw new IOException("Qoder stream truncated");
-                    } else if (hasData) acceptEnvelope(data.toString().trim(), out);
+                    } else if (hasData) acceptEnvelope(QoderFailurePolicy.trimBom(data.toString()), out);
                     pending = out.toByteArray(); offset = 0;
                     if (pending.length == 0) {
                         skipped += frameSize;

@@ -139,14 +139,20 @@ public final class QoderUsage {
             conn.setRequestProperty("Cosy-ClientType", "10");
             conn.setRequestProperty("User-Agent", "Qoder");
             int status = answer(conn, limit, deadlineNanos);
-            InputStream stream = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
+            if (status != 200) {
+                InputStream errStream = conn.getErrorStream();
+                if (errStream != null) {
+                    try { text(errStream, limit, deadlineNanos); } catch (Exception ignored) { } finally { closeQuietly(errStream); }
+                }
+                throw new QoderAuth.QoderHttpException(status, "Qoder usage: upstream HTTP " + status);
+            }
+            InputStream stream = conn.getInputStream();
             String body;
             try {
                 body = text(stream, limit, deadlineNanos);
             } finally {
                 closeQuietly(stream);
             }
-            if (status != 200) throw new IOException("Qoder usage: upstream HTTP " + status);
             return decode(body);
         } finally {
             if (conn != null) {

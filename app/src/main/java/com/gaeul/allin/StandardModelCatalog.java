@@ -78,10 +78,13 @@ final class StandardModelCatalog {
                 try {
                     conn = factory.open(url);
                     conn.setInstanceFollowRedirects(false);
+                    conn.setUseCaches(false);
                     conn.setRequestMethod("GET");
                     conn.setConnectTimeout(10000);
                     conn.setReadTimeout(15000);
                     conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setRequestProperty("Cache-Control", "no-cache");
+                    conn.setRequestProperty("Pragma", "no-cache");
                     conn.setRequestProperty("User-Agent", "MagpiePocket/1.0");
                     if (custom != null) CustomProvider.apply(conn, custom, token, false);
                     else if ("anthropic".equals(provider)) {
