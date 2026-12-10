@@ -87,7 +87,7 @@ public final class CodexClientCompatibilityHttpTest {
         public Response serve(IHTTPSession session) { return gateway.serve(session); }
         public void close() { stop(); }
     }
-    static final class Reply { int status; String text; }
+    static final class Reply { int status; String text, retry; }
     static Reply post(Front front, String path, JSONObject body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + front.getListeningPort() + path).openConnection(Proxy.NO_PROXY);
         c.setConnectTimeout(10000); c.setReadTimeout(10000); c.setRequestMethod("POST"); c.setDoOutput(true);
@@ -95,7 +95,7 @@ public final class CodexClientCompatibilityHttpTest {
         c.setRequestProperty("session-id", "original-session"); c.setRequestProperty("thread-id", "original-session");
         byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8); c.setFixedLengthStreamingMode(bytes.length);
         try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
-        Reply reply = new Reply(); reply.status = c.getResponseCode();
+        Reply reply = new Reply(); reply.status = c.getResponseCode(); reply.retry = c.getHeaderField("Retry-After");
         try (InputStream in = reply.status < 400 ? c.getInputStream() : c.getErrorStream()) { reply.text = ResponsesGatewayOfflineTest.read(in); }
         finally { c.disconnect(); }
         return reply;
@@ -270,8 +270,115 @@ public final class CodexClientCompatibilityHttpTest {
             check(r.status == 400 && r.text.contains("Unsupported field: cache_control"), "mixed pool retains original local-rejection/fallback policy"); }
         check(mixedOpens.get() == 0, "compatibility adds no fallback/reorder dispatch");
     }
+    static void nativeOverload() throws Exception {
+        GatewayServer gateway=CodexRequestPolicyOfflineTest.gateway(1);
+        JSONObject provider=ResponsesGatewayOfflineTest.config(gateway).getJSONArray("providers").getJSONObject(0);
+        JSONArray accounts=provider.getJSONArray("accounts");
+        JSONObject first=accounts.getJSONObject(0);
+        accounts.put(new JSONObject(first.toString()).put("id","codex-two").put("accountId","upstream-two"));
+        AtomicInteger sends=new AtomicInteger();
+        int[] upstream={529};
+        String refusal="{\"error\":{\"code\":\"server_is_overloaded\",\"type\":\"server_error\"}}";
+        String[] wire={refusal};
+        gateway.setVendorConnectionsForTests(url -> new HttpURLConnection(new URL(url)) {
+            @Override public void connect() {}
+            @Override public void disconnect() {}
+            @Override public boolean usingProxy(){return false;}
+            @Override public OutputStream getOutputStream() { sends.incrementAndGet(); return new ByteArrayOutputStream(); }
+            @Override public int getResponseCode(){return upstream[0];}
+            @Override public String getContentType(){return upstream[0]==200?"text/event-stream":"application/json";}
+            @Override public String getHeaderField(String name){return "Retry-After".equalsIgnoreCase(name)?"13":null;}
+            @Override public InputStream getInputStream(){return new ByteArrayInputStream(wire[0].getBytes(StandardCharsets.UTF_8));}
+            @Override public InputStream getErrorStream(){return getInputStream();}
+        });
+        List<UsageLedger.Row> ledger=Collections.synchronizedList(new ArrayList<>());
+        UsageLedger.setHooks(ledger::add);
+        String path="/backend-api/codex/responses";
+        JSONObject req=body(path,"text",true,false).put("model","m");
+        try (Front front=new Front(gateway)) {
+            Reply rejected=post(front,path,req);
+            Reply held=post(front,path,req);
+            check(rejected.status==529 && held.status==529 && sends.get()==1
+                    && held.retry!=null && Integer.parseInt(held.retry)<=13,"next turn returns the held 529 without dispatch" + ": first=" + rejected.status + " " + rejected.text + ", second=" + held.status + " " + held.text + ", sends=" + sends.get() + ", Retry-After=" + held.retry);
+            upstream[0]=200;wire[0]=events(false);
+            check(post(front,path,req.put("model","other")).status==200 && sends.get()==2,"another model is available");
+            first.put("enabled",false);
+            check(post(front,path,req.put("model","m")).status==200 && sends.get()==3,"another account is available");
+            upstream[0]=503;wire[0]=refusal;
+            check(post(front,path,req.put("model","explicit-503")).status==503 && sends.get()==4,"explicit 503 received");
+            check(post(front,path,req).status==503 && sends.get()==4,"explicit 503 is held");
+            upstream[0]=500;wire[0]="{\"error\":{\"type\":\"server_error\"}}";
+            check(post(front,path,req.put("model","plain-500")).status==500 && sends.get()==5,"ordinary 500 relayed");
+            upstream[0]=200;wire[0]=events(false);
+            check(post(front,path,req).status==200 && sends.get()==6,"ordinary 500 creates no cooldown");
+
+            String prefix=event("response.created",new JSONObject().put("response",new JSONObject().put("id","r2").put("status","in_progress")));
+            wire[0]=prefix+event("response.failed",new JSONObject().put("response",new JSONObject().put("id","r2")
+                    .put("status","failed").put("error",new JSONObject().put("code","server_is_overloaded"))));
+            Reply late=post(front,path,req.put("model","late-overload"));
+            check(late.status==200 && late.text.equals(wire[0]) && sends.get()==7,"late overload relays exact bytes once");
+            check(post(front,path,req).status==529 && sends.get()==7,"late overload holds only the next turn");
+
+            wire[0]=prefix+event("response.failed",new JSONObject().put("response",new JSONObject().put("id","r3")
+                    .put("status","failed").put("error",new JSONObject().put("code","rate_limit_exceeded"))));
+            Reply rate=post(front,path,req.put("model","late-rate"));
+            check(rate.status==200 && rate.text.equals(wire[0]) && sends.get()==8,"late 429 relays wire status and bytes");
+            checkNativeLedger(ledger,"late-rate",429);
+            wire[0]=events(false);
+            check(post(front,path,req).status==200 && sends.get()==9,"late rate limit does not hold the next turn");
+
+            wire[0]=prefix+event("response.failed",new JSONObject().put("response",new JSONObject()
+                    .put("error",new JSONObject().put("type","rate_limit_error").put("code","server_is_overloaded"))));
+            Reply conflict=post(front,path,req.put("model","late-conflict"));
+            check(conflict.status==200 && conflict.text.equals(wire[0]) && sends.get()==10,
+                    "conflicting rate-limit detail relays exact bytes once");
+            checkNativeLedger(ledger,"late-conflict",429);
+            wire[0]=events(false);
+            check(post(front,path,req).status==200 && sends.get()==11,"classified 429 cannot also create cooldown");
+
+            String largeText="x".repeat(9000);
+            JSONObject failure=new JSONObject().put("response",new JSONObject()
+                    .put("output",new JSONArray().put(new JSONObject().put("text",largeText)))
+                    .put("error",new JSONObject().put("status",429)));
+            wire[0]=prefix+event("response.failed",failure);
+            Reply largeFailure=post(front,path,req.put("model","large-failure"));
+            check(largeFailure.status==200 && largeFailure.text.equals(wire[0]) && sends.get()==12,
+                    "oversized failed event relays exact bytes once");
+            checkNativeLedger(ledger,"large-failure",502);
+
+            wire[0]=prefix+"data: {\"response\":{\"output\":\""+largeText
+                    +"\",\"error\":{\"status\":429}},\"type\":\"response.failed\"}\n\n";
+            Reply dataOnly=post(front,path,req.put("model","large-data-only-failure"));
+            check(dataOnly.status==200 && dataOnly.text.equals(wire[0]) && sends.get()==13,
+                    "data-only failure with its type beyond the window is not booked as success");
+            checkNativeLedger(ledger,"large-data-only-failure",502);
+            wire[0]=events(false);
+            check(post(front,path,req).status==200 && sends.get()==14,"unclassified oversized failure creates no cooldown");
+
+            wire[0]=prefix+event("response.output_text.delta",new JSONObject().put("delta",largeText))+events(false);
+            Reply largeSuccess=post(front,path,req.put("model","large-success"));
+            check(largeSuccess.status==200 && largeSuccess.text.equals(wire[0]) && sends.get()==15,
+                    "oversized text followed by completion is delivered in full");
+            checkNativeLedger(ledger,"large-success",200);
+        } finally { UsageLedger.setHooks(null); }
+    }
+
+    static void checkNativeLedger(List<UsageLedger.Row> ledger,String model,int status) throws Exception {
+        for (int i=0;i<50;i++) {
+            synchronized (ledger) {
+                for (UsageLedger.Row row : ledger) {
+                    if (!model.equals(row.model)) continue;
+                    check(row.status==status && row.tries==1,"native ledger status for "+model+" is "+status);
+                    return;
+                }
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("no native ledger row for "+model);
+    }
+
     public static void main(String[] args) throws Exception {
-        matrix(); invalidBeforeDispatch(); routingAndIsolation();
+        matrix(); invalidBeforeDispatch(); routingAndIsolation(); nativeOverload();
         System.out.println("CodexClientCompatibilityHttpTest passed: " + requests + " successful real-HTTP requests, " + checks + " checks");
     }
 }

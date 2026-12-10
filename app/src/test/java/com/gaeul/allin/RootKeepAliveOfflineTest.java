@@ -70,6 +70,12 @@ public final class RootKeepAliveOfflineTest {
         // 4. 档位 B：守护脚本覆盖全部 6 大防坑特性
         String script = RootKeepAlive.buildWatchdogScript("com.gaeul.allin", 10181, "/data/user/0/com.gaeul.allin/files");
         check(script.contains("/sys/fs/cgroup/cgroup.procs"), "watchdog escapes app cgroup");
+        check(script.contains("printf '%s000\\n' \"$S\"") && !script.contains("$((S * 1000))"),
+                "watchdog generates decimal milliseconds without overflowing Android mksh");
+        check(script.contains("''|0*|*[!0-9]*) printf '0\\n'")
+                && script.contains("NOW_MS=$(now_ms)") && script.contains("LAST_UNFREEZE_MS=$(now_ms)")
+                && script.contains("LAST_REVIVE_MS=$(now_ms)"),
+                "heartbeat, thaw and revive use the same JSON-safe timestamp conversion");
         check(script.contains("kill -CONT"), "watchdog counters SIGSTOP freeze");
         check(script.contains("cgroup.freeze"), "watchdog counters cgroup v2 freeze");
         check(script.contains("/dev/freezer/thawed/cgroup.procs"), "watchdog counters cgroup v1 freezer");

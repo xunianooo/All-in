@@ -19,7 +19,49 @@ public final class TraeAccountsOfflineTest {
  }
  static JSONObject account()throws Exception{return new JSONObject().put("id","x").put("generation","1").put("enabled",true).put("token","a").put("refresh","r").put("expires",1);}
  static JSONObject rotated(JSONObject a)throws Exception{return a.put("token","new").put("refresh","newrefresh").put("expires",System.currentTimeMillis()+3600000);}
+ static void refreshEnd() throws Exception {
+  long now=System.currentTimeMillis();
+  JSONObject due=account().put("expires",now+1800000).put("refreshExpiresAt",now+30000).put("refreshLead",60000);
+  AtomicInteger count=new AtomicInteger();
+  S early=new S(new JSONObject(due.toString()));
+  TraeAccounts.Refresher rotatedTicket=(a,n,r)->{
+   count.incrementAndGet();ok("pending".equals(early.a.optString("refreshState")),"durable early refresh intent");
+   return rotated(a).put("refreshExpiresAt",now+3600000).put("refreshLead",1800000);
+  };
+  ok("new".equals(new TraeAccounts(rotatedTicket).lease("x",early,null,null).optString("token")));
+  new TraeAccounts(rotatedTicket).lease("x",early,null,null);
+  ok(count.get()==1 && early.writes==2,"rotated deadline remains after restart");
+  S refused=new S(new JSONObject(due.toString()));
+  TraeAccounts.Refresher reject=(a,n,r)->{ count.incrementAndGet(); throw new TraeAuth.Failure("requires_relogin"); };
+  ok("a".equals(new TraeAccounts(reject).lease("x",refused,null,null).optString("token")));
+  ok(refused.a.optBoolean("refreshEndRefused") && "a".equals(new TraeAccounts(reject).lease("x",refused,null,null).optString("token")),
+          "known rejection leaves live JWT usable without retry");
+  fails(()->new TraeAccounts(reject).lease("x",refused,null,null,true,"a"));
+  refused.a.put("expires",1);
+  fails(()->new TraeAccounts(reject).lease("x",refused,null,null));
+  ok(count.get()==2,"expired JWT or explicit 401 must not spend a refused refresh credential again");
+  S uncertain=new S(new JSONObject(due.toString()));
+  TraeAccounts.Refresher unknown=(a,n,r)->{ count.incrementAndGet(); throw new TraeAuth.Failure("outcome_unknown"); };
+  TraeAccounts coordinator=new TraeAccounts(unknown);
+  ok("a".equals(coordinator.lease("x",uncertain,null,null).optString("token")),"in-flight inference keeps the live JWT");
+  ok("a".equals(coordinator.lease("x",uncertain,null,null).optString("token")),"quarantine fences refresh, while allowing live JWT");
+  ok("a".equals(new TraeAccounts(unknown).lease("x",uncertain,null,null).optString("token")),"live JWT survives coordinator restart");
+  fails(()->new TraeAccounts(unknown).lease("x",uncertain,null,null,true,"a"));
+  uncertain.a.put("expires",1);
+  fails(()->new TraeAccounts(unknown).lease("x",uncertain,null,null));
+  ok(count.get()==3 && uncertain.writes==1 && "pending".equals(uncertain.a.optString("refreshState")),
+          "neither a forced refresh nor an expired JWT can spend the fenced ticket");
+  S changed=new S(new JSONObject(due.toString()));
+  TraeAccounts replaced=new TraeAccounts((a,n,r)->{
+   changed.a=new JSONObject(due.toString()).put("generation","2").put("token","different");
+   throw new TraeAuth.Failure("transient_http");
+  });
+  fails(()->replaced.lease("x",changed,null,null));
+  ok("different".equals(changed.a.optString("token")),"failed exchange cannot return or overwrite a replaced account");
+ }
+
  public static void main(String[] args)throws Exception {
+  refreshEnd();
   AtomicInteger calls=new AtomicInteger();S pendingFail=new S(account());pendingFail.failAt=1;
   TraeAccounts m=new TraeAccounts((a,n,r)->{calls.incrementAndGet();return rotated(a);});fails(()->m.lease("x",pendingFail,null,null));ok(calls.get()==0&&pendingFail.a.optString("refreshState").isEmpty());
   S uncertain=new S(account());TraeAccounts unknown=new TraeAccounts((a,n,r)->{calls.incrementAndGet();ok("pending".equals(uncertain.a.optString("refreshState")));throw new TraeAuth.Failure("outcome_unknown");});

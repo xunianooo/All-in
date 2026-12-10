@@ -543,17 +543,24 @@ public final class DoubaoWorkGatewayHttpTest {
                         "a notice without a year can specify February 29");
 
                 mock.chatMode = "quota_after_reasoning";
-                for (String route : new String[]{"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
-                    for (boolean stream : new boolean[]{false, true}) {
-                        int initial = mock.chatCalls.get();
-                        JSONObject rejected = httpJson(port, "POST", route, quotaPayload(route, stream, "quota").toString());
-                        String wire = rejected.getString("_raw");
-                        check(rejected.getInt("_status") == (stream ? 200 : 429) && wire.contains("quota_exhausted")
-                                && !wire.contains("Upstream stream read failed") && !wire.contains("[DONE]")
-                                && !wire.contains("event: message_stop") && !wire.contains("event: response.completed")
-                                && mock.chatCalls.get() == initial + 1, route + " preserves late quota and sends once: " + rejected);
+                java.util.concurrent.BlockingQueue<UsageLedger.Row> ledger = new java.util.concurrent.LinkedBlockingQueue<>();
+                UsageLedger.setHooks(ledger::offer);
+                try {
+                    for (String route : new String[]{"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+                        for (boolean stream : new boolean[]{false, true}) {
+                            int initial = mock.chatCalls.get();
+                            JSONObject rejected = httpJson(port, "POST", route, quotaPayload(route, stream, "quota").toString());
+                            String wire = rejected.getString("_raw");
+                            check(rejected.getInt("_status") == (stream ? 200 : 429) && wire.contains("quota_exhausted")
+                                    && !wire.contains("Upstream stream read failed") && !wire.contains("[DONE]")
+                                    && !wire.contains("event: message_stop") && !wire.contains("event: response.completed")
+                                    && mock.chatCalls.get() == initial + 1, route + " preserves late quota and sends once: " + rejected);
+                            UsageLedger.Row row = ledger.poll(3, TimeUnit.SECONDS);
+                            check(row != null && row.status == 429, route + " books terminal quota as 429 for stream=" + stream
+                                    + (row == null ? " (no row)" : " (booked " + row.status + ")"));
+                        }
                     }
-                }
+                } finally { UsageLedger.setHooks(null); }
 
                 // 7. Tool calling (streaming + non-streaming)
                 mock.chatMode = "tool";

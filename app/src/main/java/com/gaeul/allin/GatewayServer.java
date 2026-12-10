@@ -14375,9 +14375,12 @@ public class GatewayServer extends NanoHTTPD {
         final NativeAnthropicStream[] streamRef = new NativeAnthropicStream[1];
         NativeAnthropicStream stream = new NativeAnthropicStream(upstream, session, new NativeAnthropicStream.Listener() {
             long first = -1, last = -1;
+            boolean terminalRateLimited;
             @Override public void onEvent(JSONObject event) {
                 if (row == null) return;
-                recordRowSseEvent(row, event.optString("type", ""));
+                String kind = event.optString("type", "");
+                if ("error".equals(kind)) terminalRateLimited=StreamFailureStatus.rateLimited(StreamFailureStatus.detail(event));
+                recordRowSseEvent(row, kind);
                 JSONObject message = event.optJSONObject("message");
                 if (message != null) absorbUsage(row, message.optJSONObject("usage"));
                 absorbUsage(row, event.optJSONObject("usage"));
@@ -14407,7 +14410,8 @@ public class GatewayServer extends NanoHTTPD {
                 boolean upstreamDone = owned != null && owned.isUpstreamCompleted();
                 boolean cancelled=affinityRequest!=null && affinityRequest.isCancelled()
                         && !"finished".equals(affinityRequest.cancelReason());
-                int failedStatus=cancelled?(affinityRequest.remainingMillis()==0 || "deadline".equals(affinityRequest.cancelReason())?504:499):502;
+                int failedStatus=cancelled?(affinityRequest.remainingMillis()==0 || "deadline".equals(affinityRequest.cancelReason())?504:499)
+                        :(terminalRateLimited?429:502);
                 row.status = success ? 200 : failedStatus;
                 if (success) {
                     row.err = "";
@@ -14599,6 +14603,7 @@ public class GatewayServer extends NanoHTTPD {
                     }
                 }
             }
+            private boolean terminalRateLimited;
             private boolean end(java.util.List<String> events) {
                 boolean failed = state.isFailed();
                 boolean stopped = false;
@@ -14607,7 +14612,7 @@ public class GatewayServer extends NanoHTTPD {
                     if (event.startsWith("event: message_stop\n")) stopped = true;
                 }
                 success = !failed && stopped;
-                if (!success) commit(502, "Upstream stream failed or incomplete");
+                if (!success) commit(terminalRateLimited?429:502, "Upstream stream failed or incomplete");
                 return emit(events);
             }
             private boolean emit(java.util.List<String> events) {
@@ -14651,6 +14656,7 @@ public class GatewayServer extends NanoHTTPD {
                         chunk = new JSONObject(data);
                         unmask.apply(chunk);
                         if (chunk.has("error") && !chunk.isNull("error")) {
+                            terminalRateLimited = StreamFailureStatus.rateLimited(StreamFailureStatus.detail(chunk));
                             if (row != null && !row.upstreamSseObserved && (row.failureReason == null || row.failureReason.isEmpty())) {
                                 recordRowSseEvent(row, "error");
                                 recordRowFailureReason(row, "upstream_explicit_error");
@@ -14835,12 +14841,13 @@ public class GatewayServer extends NanoHTTPD {
             private int eventCount = 0;
             private String streamErrorDetail = null;
             private Throwable streamCause = null;
+            private boolean terminalRateLimited;
 
             private synchronized void recordUsage() {
                 if (uRow == null || uCommitted[0] || (writeStarted && !deliveryConfirmed)
                         || (!readComplete && !sawError && !closed)
                         || (awaitDelivery && !deliveryConfirmed && !sawError)) return;
-                uCommitted[0]=true; uRow.ms=System.currentTimeMillis()-uStart; uRow.status=sawError?(downstreamCancelled?499:502):200;
+                uCommitted[0]=true; uRow.ms=System.currentTimeMillis()-uStart; uRow.status=sawError?(downstreamCancelled?499:(terminalRateLimited?429:502)):200;
                 if (!uRow.upstreamSseObserved && uRow.sseTerminal == null) {
                     recordRowSseTerminal(uRow, readComplete && (sawDone || choicesComplete()));
                 }
@@ -14997,6 +15004,7 @@ public class GatewayServer extends NanoHTTPD {
                             JSONObject event = new JSONObject(eventData);
                             if (event.has("error") && !event.isNull("error")) {
                                 sawError = true;
+                                terminalRateLimited = StreamFailureStatus.rateLimited(StreamFailureStatus.detail(event));
                                 if (uRow != null && !uRow.upstreamSseObserved && (uRow.failureReason == null || uRow.failureReason.isEmpty())) {
                                     recordRowSseEvent(uRow, "error");
                                     recordRowFailureReason(uRow, "upstream_explicit_error");
@@ -26808,6 +26816,12 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    private CodexOverloadCooldown codexNativeOverload;
+    private synchronized CodexOverloadCooldown codexNativeOverload() {
+        if (codexNativeOverload == null) codexNativeOverload = new CodexOverloadCooldown();
+        return codexNativeOverload;
+    }
+
     private Response handleCodexNative(IHTTPSession session, String uri, String method, Map<String, String> headers, String rawBody) {
         NativeResponseLifecycle lifecycle=null;
         if(uri.contains("/responses") && "POST".equalsIgnoreCase(method)) {
@@ -26912,6 +26926,19 @@ public class GatewayServer extends NanoHTTPD {
                 String targetUrl = uri.endsWith("/compact") 
                         ? CodexAuth.CODEX_BASE + "/responses/compact" 
                         : CodexAuth.CODEX_RESPONSES;
+                String model = codexInbound.optString("model", "").trim();
+                String overloadKey = model.isEmpty() || model.length() > 256 ? null
+                        : CredentialIdentity.credential("codex", CodexAuth.CODEX_BASE, null, activeAcc, info.accessToken)
+                                + "/" + info.accountId.length() + ":" + info.accountId + "/" + model;
+                long now = System.currentTimeMillis();
+                CodexOverloadCooldown.Hold hold = codexNativeOverload().current(overloadKey, now);
+                if (hold != null) {
+                    String message = "Codex upstream model is temporarily overloaded";
+                    Response held = errorResponseWithDetail(hold.status, new JSONObject().put("type","overloaded_error")
+                            .put("code","server_is_overloaded").put("message",message));
+                    held.addHeader("Retry-After", Long.toString((hold.until - now + 999) / 1000));
+                    return held;
+                }
                 conn = openVendorConnection(targetUrl);
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod("POST");
@@ -26970,12 +26997,18 @@ public class GatewayServer extends NanoHTTPD {
                     String upstreamMime=conn.getContentType();
                     boolean json=uri.endsWith("/compact") || (upstreamMime!=null && upstreamMime.toLowerCase(java.util.Locale.ROOT).startsWith("application/json"));
                     String mime=json?"application/json; charset=UTF-8":"text/event-stream; charset=UTF-8";
-                    Response resp = newChunkedResponse(Status.OK,mime,lifecycle.wrap(is,conn,code));
+                    String retry = conn.getHeaderField("Retry-After");
+                    InputStream nativeBody = json ? lifecycle.wrap(is,conn,code) : lifecycle.wrapSse(is,conn,
+                            status -> codexNativeOverload().observe(overloadKey,
+                                    status, retry, System.currentTimeMillis()));
+                    Response resp = newChunkedResponse(Status.OK,mime,nativeBody);
                     streamHandoff=true;
                     addCorsHeaders(resp);
                     return resp;
                 } else {
                     String errorBody=readLimitedText(is, INFERENCE_ERROR_MAX_BYTES);
+                    codexNativeOverload().observe(overloadKey, CodexOverloadCooldown.overloadStatus(code,errorBody),
+                            conn.getHeaderField("Retry-After"), System.currentTimeMillis());
                     Response.IStatus nativeStatus=Status.lookup(code);
                     if(nativeStatus==null) {
                         final int upstreamCode=code;
@@ -27278,6 +27311,7 @@ public class GatewayServer extends NanoHTTPD {
             volatile boolean writeStarted,writeFinished,readComplete,closed,deliveryConfirmed,deliverySucceeded;
             boolean completed;
             volatile int resultStatus=200;volatile String resultError="";
+            int terminalErrorStatus=502;
             final java.util.concurrent.atomic.AtomicBoolean released=new java.util.concurrent.atomic.AtomicBoolean();
             static final int MAX_EVENT_CHARS=8*1024*1024;
             void release() {
@@ -27360,6 +27394,7 @@ public class GatewayServer extends NanoHTTPD {
                             if(response!=null && clientModel!=null && response.has("model")) response.put("model",clientModel);
                             if(response!=null) { lastResponse=response; JSONObject usage=response.optJSONObject("usage"); if(row!=null && usage!=null)synchronized(this){if(!closed)absorbUsage(row,usage);} }
                             if("error".equals(type)) {
+                                if (StreamFailureStatus.rateLimited(StreamFailureStatus.detail(event))) terminalErrorStatus=429;
                                 recordRowSseTerminal(row, false);
                                 recordRowFailureMeta(row, "read_response_body", "http_rejection", "upstream_explicit_error");
                                 if (row != null) row.bridgeStatus = "upstream_aborted";
@@ -27376,6 +27411,7 @@ public class GatewayServer extends NanoHTTPD {
                                 completed="response.completed".equals(type) || "response.incomplete".equals(type);
                                 recordRowSseTerminal(row, true);
                                 if ("response.failed".equals(type)) {
+                                    if (StreamFailureStatus.rateLimited(StreamFailureStatus.detail(event))) terminalErrorStatus=429;
                                     recordRowFailureMeta(row, "read_response_body", "http_rejection", "upstream_explicit_error");
                                     if (row != null && row.bridgeStatus.isEmpty()) row.bridgeStatus = "native";
                                 } else if (row != null) {
@@ -27403,7 +27439,7 @@ public class GatewayServer extends NanoHTTPD {
                                     result+=flushDelta(prefix);
                                 }
                                 result+=emit(type,event);
-                                if(terminal) finish("response.failed".equals(type)?502:200,"response.failed".equals(type)?"Upstream response failed":"");
+                                if(terminal) finish("response.failed".equals(type)?terminalErrorStatus:200,"response.failed".equals(type)?"Upstream response failed":"");
                             }
                         }
                     } catch(Exception ex) {
@@ -27418,7 +27454,7 @@ public class GatewayServer extends NanoHTTPD {
                         }
                         try { result=failure("Invalid or interrupted Responses stream"); } catch(Exception ignored) { finish(502,"Invalid or interrupted Responses stream"); throw new IOException(ex); }
                     }
-                    if(ended && !terminal) finish(502,"Invalid or interrupted Responses stream");
+                    if(ended && !terminal) finish(terminalErrorStatus,"Invalid or interrupted Responses stream");
                     if(closed)return false;
                     if(!result.isEmpty()) { bytes=result.getBytes(java.nio.charset.StandardCharsets.UTF_8); offset=0; return true; }
                 } return true;

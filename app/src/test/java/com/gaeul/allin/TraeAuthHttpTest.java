@@ -25,6 +25,10 @@ public class TraeAuthHttpTest {
    else if(m.equals("badgateway")){status=502;b="<html>synthetic-private-reason</html>".getBytes(StandardCharsets.UTF_8);}
    else if(m.equals("oddcode")){status=403;b="{\"code\":\"synthetic-private-reason\"}".getBytes(StandardCharsets.UTF_8);}
    else if(m.equals("redirect")){status=302;b=new byte[0];extra="Location: http://127.0.0.1:"+ss.getLocalPort()+"/redirected\r\n";}
+   else if(m.equals("keep")){b=new JSONObject().put("Result",new JSONObject().put("Token","new")
+           .put("TokenExpireAt",System.currentTimeMillis()+86400000)).toString().getBytes(StandardCharsets.UTF_8);}
+   else if(m.equals("moved")){b=new JSONObject().put("Result",new JSONObject().put("Token","new").put("RefreshToken","refresh")
+           .put("TokenExpireAt",System.currentTimeMillis()+86400000).put("RefreshExpireAt",System.currentTimeMillis()+1800000)).toString().getBytes(StandardCharsets.UTF_8);}
    else {b="{\"Result\":{\"Token\":\"new\",\"RefreshToken\":\"newrefresh\",\"TokenExpireAt\":\"2026-11-06T01:02:03Z\"}}".getBytes(StandardCharsets.UTF_8);}
    OutputStream out=c.getOutputStream();out.write(("HTTP/1.1 "+status+" OK\r\nContent-Length: "+b.length+"\r\n"+extra+"Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));out.write(b);out.flush();}catch(Exception ignored){}}
   public void close()throws Exception{ss.close();TraeAuth.setFixtureBase(null);thread.join(1000);}
@@ -66,6 +70,44 @@ public class TraeAuthHttpTest {
  }
  public static void main(String[] args)throws Exception {
   diagnosticCases();
+  try (Fixture fixture=new Fixture()) {
+   fixture.mode="keep";
+   long now=System.currentTimeMillis(), callbackEnd=now/1000+3600;
+   try (TraeAuth.Flow flow=TraeAuth.startLogin()) {
+    int p=port(flow);String jwt=enc(new JSONObject().put("Token","old").put("RefreshToken","refresh").toString());
+    String info=enc(new JSONObject().put("UserID","123").put("Host","https://api.trae.com.cn").toString());
+    int status=call(p,"GET "+callbackPath(flow)+"&refreshExpireAt="+callbackEnd+"&userJwt="+jwt+"&userInfo="+info
+            +" HTTP/1.1"+CRLF+"Host: 127.0.0.1:"+p+CRLF+CRLF);
+    JSONObject signedIn=flow.takeResult();
+    ok(status==200 && signedIn!=null && signedIn.optLong("refreshExpiresAt")==callbackEnd*1000
+            && signedIn.optLong("refreshLead")>0 && signedIn.optLong("refreshLead")<=1800000
+            && !signedIn.optBoolean("refreshEndSettled"),"initial binding keeps the callback deadline and earliest renewal");
+   }
+   TraeAccountsOfflineTest.S store=new TraeAccountsOfflineTest.S(account().put("id","x")
+           .put("expires",now+3600000).put("refreshExpiresAt",now+45000).put("refreshLead",60000));
+   int before=fixture.count.get();
+   new TraeAccounts().lease("x",store,null,null);
+   new TraeAccounts().lease("x",store,null,null);
+   ok(fixture.count.get()==before+1 && store.a.optBoolean("refreshEndSettled"),"same ticket is settled durably");
+   fixture.mode="moved";
+   new TraeAccounts().lease("x",store,null,null,true);
+   ok(store.a.optLong("refreshExpiresAt")>now+1000000 && !store.a.optBoolean("refreshEndSettled"),
+           "same ticket with a new later deadline clears settlement");
+
+   fixture.mode="badgateway";
+   TraeAccountsOfflineTest.S browser=new TraeAccountsOfflineTest.S(account().put("id","x")
+           .put("bound",false).put("authMode","browser").put("browserSessionVerified",true)
+           .put("clientId","ono9krqynydwx5").put("expires",now+3600000)
+           .put("refreshExpiresAt",now+45000).put("refreshLead",60000));
+   before=fixture.count.get();
+   ok("old".equals(new TraeAccounts().lease("x",browser,null,null).optString("token")),
+           "ordinary exchange 502 leaves the current access token usable");
+   ok("old".equals(new TraeAccounts().lease("x",browser,null,null).optString("token")),
+           "reopening the coordinator cannot replay the ordinary exchange");
+   TraeAccountsOfflineTest.fails(()->new TraeAccounts().lease("x",browser,null,null,true,"old"));
+   ok(fixture.count.get()==before+1 && browser.writes==1
+           && "pending".equals(browser.a.optString("refreshState")),"one POST and the durable fence survives a 502");
+  }
   for(String alias:new String[]{"https://api.trae.cn","https://api.trae.com.cn","api.trae.com.cn","https://api.trae.com.cn/"})ok(TraeAuth.consumerCallbackHost(alias,true),"consumer auth alias");
   for(String hostile:new String[]{"https://api.trae.com.cn.evil.example","https://api.trae.com.cn@evil.example","http://api.trae.com.cn","https://api.trae.com.cn:8443","https://api.trae.com.cn/path","https://api.trae.com.cn?x=1"})ok(!TraeAuth.consumerCallbackHost(hostile,true),"reject untrusted alias");
   ok(TraeAuth.expiry("2026-11-06T01:02:03Z")==1793926923000L,"ISO");ok(TraeAuth.expiry("2026-11-06T09:02:03+08:00")==1793926923000L,"offset");ok(TraeAuth.expiry("1793926923")==1793926923000L,"seconds");ok(TraeAuth.expiry("1793926923000")==1793926923000L,"milliseconds");

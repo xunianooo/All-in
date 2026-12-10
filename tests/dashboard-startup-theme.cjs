@@ -10,6 +10,9 @@ const end=source.indexOf('    // ==================== 每日用量热力图',sta
 assert(start>0&&end>start);
 const theme=source.slice(start,end);
 assert(native.includes('PanelThemePage.readAndSeed(getAssets().open("dashboard.html"), isSystemDark())'));
+assert(native.includes('return bridgeAllowed() ? panelMotionMode() : "";'));
+assert(native.includes('if (migrate && !panelMotionMode().isEmpty()) return true;'));
+assert(native.includes('.putString(PREF_PANEL_MOTION_MODE, mode).commit()'));
 assert(native.includes('if (view != webView || bridgeDestroyed || !bridgeAllowed() || isFinishing() || isDestroyed()) return;'));
 assert(native.includes('window.__allinInitialSystemDark=null;'));
 let checks=0;
@@ -79,10 +82,67 @@ for(const scenario of ['existing-write-fails','read-fails','read-fails-after-sta
  system=true;systemListener();system=false;systemListener();
  check(document.documentElement.dataset.motion==='reduced'&&motionModeNow()==='reduced','system event overwrote manual choice');
  check(document.getElementById('motion-hint').innerText.includes('已开启'),'manual hint lost');
- ${scenario==='existing-write-fails'?"check(stored==='standard'&&window.__motionStorageFailed,'failed write did not preserve old stored value');":''}
+ ${scenario==='existing-write-fails'?"check(stored==='standard','failed write did not preserve old stored value');":''}
  document.getElementById('result').textContent='PASS';
  }catch(e){document.getElementById('result').textContent='FAIL '+e.message;}</script>`;
  const page='<!doctype html><html><head>'+setup+head+'</head><body><input type="checkbox" id="reduced-motion-toggle"><p id="motion-hint"></p><pre id="result">WAIT</pre>'+exercise+'</body></html>';
  assert.equal(dom(page,500).match(/id="result"[^>]*>([^<]+)/)?.[1],'PASS',scenario);checks++;
 }
-console.log('Startup theme and motion: '+checks+' browser scenarios passed, including storage failures.');
+
+// Run the first-frame script, post-load legacy migration, and setter with a native store.
+for(const [snapshot,legacy,expected,migration,failSave,lateBridge] of [
+ ['', 'reduced', 'reduced', true, false],
+ ['', 'standard', 'standard', true, false],
+ ['', null, 'auto', false, false],
+ ['reduced', null, 'reduced', false, false],
+ ['standard', 'reduced', 'standard', false, false],
+ ['reduced', null, 'reduced', false, true],
+ ['reduced', 'standard', 'reduced', false, false, true],
+]){
+ const setup=`<script>
+ let stored=${JSON.stringify(legacy)}, saved=${JSON.stringify(snapshot)}, calls=[], toasts=[], system=false, systemListener;
+ let ready=${!lateBridge};
+ Object.defineProperty(window,'localStorage',{value:{
+  getItem:key=>key==='allin_motion_mode'?stored:null,
+  setItem:()=>{throw Error('native panel should not depend on local storage writing');}
+ }});
+ window.AllInNative={getPanelMotionMode:()=>ready?saved:'',savePanelMotionMode:(mode,migrate)=>{
+  calls.push([mode,migrate]);
+  if(${failSave})return false;
+  if(!migrate||!saved)saved=mode;
+  return true;
+ }};
+ function showToast(message){toasts.push(message);}
+ window.matchMedia=query=>({get matches(){return query.includes('motion')&&system;},addEventListener:(type,fn)=>{if(query.includes('motion'))systemListener=fn;}});
+ </script>`;
+ const exercise=`<script>${motion}
+ try {
+  const check=(ok,message)=>{if(!ok)throw Error(message);};
+  const root=document.documentElement;
+  const toggle=document.getElementById('reduced-motion-toggle');
+  refreshMotionUI();
+  const firstMode='${lateBridge?legacy:expected}';
+  check(root.dataset.motionMode===firstMode && toggle.checked===(firstMode==='reduced'),'first frame');
+  ready=true;
+  window.__restorePanelMotionMode();
+  window.__restorePanelMotionMode();
+  check(root.dataset.motionMode==='${expected}' && toggle.checked===${expected==='reduced'},'reconcile after the bridge is ready');
+  check(calls.length===${migration?1:0},'migrate only one valid legacy choice when native is unset');
+  ${migration?`check(saved==='${expected}'&&calls[0][1],'save migrated value');`:''}
+  stored=null;
+  system=true;systemListener();system=false;systemListener();
+  check(root.dataset.motionMode==='${expected}' && toggle.checked===${expected==='reduced'},'storage clearance and system event');
+  toggle.checked=${expected!=='reduced'};
+  setReducedMotionEnabled(toggle.checked);
+  check(calls.length===${migration?2:1}&&!calls[calls.length-1][1],'explicit switch invokes only native save');
+  const finalMode='${failSave?expected:expected==='reduced'?'standard':'reduced'}';
+  check(saved===finalMode&&root.dataset.motionMode===finalMode&&toggle.checked===(finalMode==='reduced'),'switch reflects saved native choice');
+  check(toasts.length===${failSave?1:0},'report native write failure');
+  document.getElementById('result').textContent='PASS';
+ }catch(e){document.getElementById('result').textContent='FAIL '+e.message;}
+ </script>`;
+ const page='<!doctype html><html><head>'+setup+head+'</head><body><input type="checkbox" id="reduced-motion-toggle"><p id="motion-hint"></p><pre id="result">WAIT</pre>'+exercise+'</body></html>';
+ assert.equal(dom(page,500).match(/id="result"[^>]*>([^<]+)/)?.[1],'PASS',JSON.stringify({snapshot,legacy,failSave}));
+ checks++;
+}
+console.log('Startup theme and motion: '+checks+' browser scenarios passed, including native migration and storage failures.');

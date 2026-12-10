@@ -1781,9 +1781,18 @@
         if (mode === 'standard') return false;
         return sysReduced();
       }
-      var mode = 'auto';
-      try { mode = localStorage.getItem(MOTION_KEY) || 'auto'; } catch (e) { }
-      if (['auto', 'reduced', 'standard'].indexOf(mode) < 0) mode = 'auto';
+      window.__readPanelMotionMode = function () {
+        try {
+          var bridge = window.AllInNative;
+          if (bridge && typeof bridge.getPanelMotionMode === 'function') return bridge.getPanelMotionMode();
+        } catch (e) { }
+        return '';
+      };
+      var mode = window.__readPanelMotionMode();
+      if (mode !== 'reduced' && mode !== 'standard') {
+        try { mode = localStorage.getItem(MOTION_KEY); } catch (e) { }
+        if (mode !== 'reduced' && mode !== 'standard') mode = 'auto';
+      }
       var reduced = resolveMotion(mode);
       document.documentElement.setAttribute('data-motion', reduced ? 'reduced' : 'standard');
       document.documentElement.setAttribute('data-motion-mode', mode);
@@ -1825,9 +1834,7 @@
       }
       if (nativeReducedMQ) {
         var onSysChange = function () {
-          var cur = 'auto';
-          try { cur = window.__motionStorageFailed ? window.__motionMode : (localStorage.getItem(MOTION_KEY) || 'auto'); } catch (e) { cur = window.__motionMode; }
-          if (cur !== 'auto') {
+          if (window.__motionMode !== 'auto') {
             if (typeof window.__onSystemMotionChanged === 'function') window.__onSystemMotionChanged();
             return;
           }
@@ -11449,10 +11456,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     const MOTION_KEY = 'allin_motion_mode';
 
     function motionModeNow() {
-      let saved;
-      try { saved = window.__motionStorageFailed ? window.__motionMode : localStorage.getItem(MOTION_KEY); }
-      catch (e) { saved = window.__motionMode; }
-      return (saved === 'reduced' || saved === 'standard') ? saved : 'auto';
+      return window.__motionMode || 'auto';
     }
 
     function isReducedMotionEffective() {
@@ -11477,17 +11481,38 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       }
     }
 
-    function setReducedMotionEnabled(enabled) {
-      const mode = enabled ? 'reduced' : 'standard';
-      try {
-        localStorage.setItem(MOTION_KEY, mode);
-        window.__motionStorageFailed = false;
-      } catch (e) { window.__motionStorageFailed = true; }
+    function applyPanelMotionMode(mode) {
       window.__motionMode = mode;
-      document.documentElement.setAttribute('data-motion', enabled ? 'reduced' : 'standard');
+      document.documentElement.setAttribute('data-motion', mode === 'reduced' ? 'reduced' : 'standard');
       document.documentElement.setAttribute('data-motion-mode', mode);
       if (typeof window.__notifyMotionChange === 'function') window.__notifyMotionChange();
       refreshMotionUI();
+    }
+
+    window.__restorePanelMotionMode = function () {
+      const nativeMode = window.__readPanelMotionMode();
+      const mode = motionModeNow();
+      if (nativeMode === 'reduced' || nativeMode === 'standard') {
+        if (nativeMode !== mode) applyPanelMotionMode(nativeMode);
+      } else if (mode !== 'auto') {
+        try { window.AllInNative.savePanelMotionMode(mode, true); } catch (e) { }
+      }
+    };
+
+    function setReducedMotionEnabled(enabled) {
+      const mode = enabled ? 'reduced' : 'standard';
+      if (window.AllInNative && typeof window.AllInNative.savePanelMotionMode === 'function') {
+        let saved = false;
+        try { saved = window.AllInNative.savePanelMotionMode(mode, false); } catch (e) { }
+        if (!saved) {
+          refreshMotionUI();
+          showToast('弱动效设置保存失败，请重试');
+          return;
+        }
+      } else {
+        try { localStorage.setItem(MOTION_KEY, mode); } catch (e) { }
+      }
+      applyPanelMotionMode(mode);
     }
 
     window.__onSystemMotionChanged = refreshMotionUI;
