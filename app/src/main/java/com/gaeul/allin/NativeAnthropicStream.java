@@ -218,7 +218,7 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         byte[] prefix = null;
         if ("error".equals(type)) {
             this.failureReason = "upstream_explicit_error";
-            finished = true; stopReason = false; complete(false);
+            finished = true; stopReason = false;
         } else if ("ping".equals(type)) {
             // Ping may occur at any point.
         } else if ("message_start".equals(type)) {
@@ -309,6 +309,7 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
             }
         }
         if (listener != null) try { listener.onEvent(obj); } catch (RuntimeException ignored) { }
+        if ("error".equals(type)) complete(false);
         byte[] result = changed ? rewrite(lines, obj) : raw;
         if (prefix != null) { byte[] combined = new byte[prefix.length + result.length]; System.arraycopy(prefix, 0, combined, 0, prefix.length); System.arraycopy(result, 0, combined, prefix.length, result.length); result = combined; }
         return result;

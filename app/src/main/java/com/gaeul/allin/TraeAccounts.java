@@ -44,20 +44,34 @@ public final class TraeAccounts {
             JSONObject expected=copy(original); String fingerprint=identity(expected);
             if(!expected.optBoolean("enabled",true)) throw new IllegalStateException("account_disabled");
             String state=expected.optString("refreshState");
-            synchronized(this) { if(retired) throw new IllegalStateException("retired"); if(fingerprint.equals(quarantine.get(id))) throw new IllegalStateException("outcome_unknown"); }
-            if("pending".equals(state) || "outcome_unknown".equals(state)) throw new IllegalStateException("outcome_unknown");
+            synchronized(this) {
+                if(retired) throw new IllegalStateException("retired");
+                if("pending".equals(state) || "outcome_unknown".equals(state)) {
+                    if(!force && usablePendingAccess(expected)) return expected;
+                    throw new IllegalStateException("outcome_unknown");
+                }
+                if(fingerprint.equals(quarantine.get(id))) throw new IllegalStateException("outcome_unknown");
+            }
+            long now = System.currentTimeMillis();
+            long expires=expected.optLong("expires",0);
             if("requires_relogin".equals(state)) throw new IllegalStateException(state);
             if(!state.isEmpty()) throw new IllegalStateException("outcome_unknown");
             if(expected.optString("token").isEmpty()) throw new IllegalStateException("requires_relogin");
-            long expires=expected.optLong("expires",0);
-            boolean fresh = expires <= 0 || expires - System.currentTimeMillis() > 300000L;
+            if (expected.optBoolean("refreshEndRefused", false)) {
+                if (!force && expires > now && !retired) return expected;
+                throw new IllegalStateException("requires_relogin");
+            }
+            boolean accessFresh = expires > 0 && expires - now > 300000L;
+            boolean fresh = expires <= 0 || accessFresh;
+            boolean refreshEndOnly = !force && accessFresh && TraeAuth.refreshEndDue(expected, now);
             if(force && failedToken != null && !failedToken.isEmpty()
                     && !expected.optString("token").equals(failedToken) && fresh) {
                 if(retired) throw new IllegalStateException("retired");
                 return expected;
             }
-            if(!force && expires>0 && expires-System.currentTimeMillis()>300000L) { if(retired) throw new IllegalStateException("retired"); return expected; }
+            if(!force && accessFresh && !refreshEndOnly) { if(retired) throw new IllegalStateException("retired"); return expected; }
             JSONObject pending=copy(expected); pending.put("refreshState","pending");
+            if(refreshEndOnly) pending.put("refreshPendingAccess",true);
             // The durable intent must be committed before any refresh bytes can be sent.
             store.replace(id,expected,pending);
             // Retired here means the exchange never started: nothing was sent, so put the record back.
@@ -73,28 +87,38 @@ public final class TraeAccounts {
                         || ((TraeAuth.Failure)e).code.equals("invalid_device")
                         || ((TraeAuth.Failure)e).code.equals("device_proof_failed")
                         || ((TraeAuth.Failure)e).code.equals("enterprise_unsupported"));
-                boolean transientHttp=e instanceof TraeAuth.Failure && ((TraeAuth.Failure)e).code.equals("transient_http");
                 boolean relogin=e instanceof TraeAuth.Failure && ((TraeAuth.Failure)e).code.equals("requires_relogin");
-                boolean rollbackable=unsent || transientHttp;
-                if(!rollbackable) synchronized(this) { quarantine.put(id,fingerprint); }
-                // A failure that never left this device or was a transient 408/429/5xx refusal is undone even while retiring:
-                // leaving "pending" stranded on disk would permanently lock a still-valid account.
+                if(!unsent) synchronized(this) { quarantine.put(id,fingerprint); }
+                // A gateway error after dispatch cannot prove the rotating ticket was left intact.
                 boolean rolledBack=false;
-                if(rollbackable || relogin) {
-                    JSONObject marked=copy(expected);
-                    if(relogin) marked.put("refreshState","requires_relogin");
+                JSONObject marked=expected;
+                if(unsent || relogin) {
+                    marked=copy(expected);
+                    if(relogin) {
+                        if(refreshEndOnly) marked.put("refreshEndRefused", true);
+                        else marked.put("refreshState","requires_relogin");
+                    }
                     try { store.replace(id,pending,marked); rolledBack=true; if(relogin) synchronized(this) { quarantine.remove(id); } }
                     catch(Exception saveFailure) { synchronized(this) { quarantine.put(id,fingerprint); } e.addSuppressed(saveFailure); }
                 }
-                if(!force && rollbackable && rolledBack && expected.optLong("expires",0L)>System.currentTimeMillis()) {
+                if(!force && (unsent || (relogin && refreshEndOnly)) && rolledBack && expires>System.currentTimeMillis()) {
                     if(retired) throw new IllegalStateException("retired");
-                    return expected;
+                    return marked;
+                }
+                if(refreshEndOnly && !rolledBack) {
+                    try {
+                        JSONObject fenced=store.current(id);
+                        if(AccountGenerations.sameExceptLabel(pending,fenced) && usablePendingAccess(fenced))
+                            return fenced;
+                    } catch(Exception readFailure) { e.addSuppressed(readFailure); }
                 }
                 throw e;
             }
             try {
                 if(retired) throw new IllegalStateException("retired");
                 next.remove("refreshState");
+                next.remove("refreshPendingAccess");
+                next.remove("refreshEndRefused");
                 store.replace(id,pending,copy(next));
                 synchronized(this) { quarantine.remove(id); }
                 JSONObject published=store.current(id);if(published==null)throw new IllegalStateException("account_changed");return copy(published);
@@ -103,6 +127,11 @@ public final class TraeAccounts {
                 throw e;
             }
         }
+    }
+    private boolean usablePendingAccess(JSONObject account) {
+        return !retired && account.optBoolean("refreshPendingAccess",false)
+                && account.optLong("expires",0)>System.currentTimeMillis()
+                && !account.optString("token").isEmpty();
     }
     /** Nothing left this device: undo the local pending mark, and fail closed if it cannot be undone. */
     private void undoLocal(String id, Store store, JSONObject pending, JSONObject expected, String fingerprint) {

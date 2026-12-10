@@ -26,6 +26,7 @@ import java.lang.reflect.Method;
 public class MainActivity extends Activity {
     private static final String PREFS_NAME = "magpie_prefs";
     private static final String PREF_GATEWAY_ENABLED = "gateway_enabled";
+    private static final String PREF_PANEL_MOTION_MODE = "panel_motion_mode";
     private static final int GATEWAY_PORT = 3425;
 
     private WebView webView;
@@ -311,6 +312,8 @@ public class MainActivity extends Activity {
                 if (view != webView || bridgeDestroyed || isFinishing() || isDestroyed()) return;
                 currentPageUrl = url == null ? "" : url;
                 notifySystemTheme(view);
+                if (bridgeAllowed()) view.evaluateJavascript(
+                        "window.__restorePanelMotionMode&&window.__restorePanelMotionMode();", null);
                 updateWebStatusBarInset();
                 pushGatewayStateToWeb();
                 postPanelRefresh(view, () -> {
@@ -429,6 +432,15 @@ public class MainActivity extends Activity {
 
         setContentView(webView);
         webView.requestApplyInsets();
+    }
+
+    private static boolean isPanelMotionMode(String mode) {
+        return "reduced".equals(mode) || "standard".equals(mode);
+    }
+
+    private String panelMotionMode() {
+        String mode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_PANEL_MOTION_MODE, "");
+        return isPanelMotionMode(mode) ? mode : "";
     }
 
     /** 系统当前是否深色模式 */
@@ -601,6 +613,22 @@ public class MainActivity extends Activity {
             if(!bridgeAllowed())return false;
             runOnUiThread(()->{if(!bridgeAllowed())return;if(!AppUpdateManager.openBrowser(MainActivity.this))evalJs(webView,"window.onAppUpdateOpenError&&window.onAppUpdateOpenError()");});
             return true;
+        }
+
+        @android.webkit.JavascriptInterface
+        public String getPanelMotionMode() {
+            return bridgeAllowed() ? panelMotionMode() : "";
+        }
+
+        @android.webkit.JavascriptInterface
+        public boolean savePanelMotionMode(String mode, boolean migrate) {
+            if (!isPanelMotionMode(mode)) return false;
+            synchronized (MainActivity.this) {
+                if (!bridgeAllowed()) return false;
+                if (migrate && !panelMotionMode().isEmpty()) return true;
+                return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                        .putString(PREF_PANEL_MOTION_MODE, mode).commit();
+            }
         }
 
         @android.webkit.JavascriptInterface

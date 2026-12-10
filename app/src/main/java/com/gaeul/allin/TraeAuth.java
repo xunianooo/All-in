@@ -40,6 +40,40 @@ public final class TraeAuth {
         for(String pattern:new String[]{"yyyy-MM-dd'T'HH:mm:ss.SSSZ","yyyy-MM-dd'T'HH:mm:ssZ"}) { SimpleDateFormat f=new SimpleDateFormat(pattern,Locale.US); f.setLenient(false); ParsePosition pos=new ParsePosition(0); Date d=f.parse(x,pos); if(d!=null && pos.getIndex()==x.length())return d.getTime(); } return 0;
     }
     static long tokenExpiry(JSONObject data,String token) { long n=expiry(data.opt("TokenExpireAt")); if(n==0)n=expiry(data.opt("tokenExpireAt")); if(n!=0)return n; try{return expiry(tokenClaims(token).opt("exp"));}catch(Exception ignored){return 0;} }
+    private static final long REFRESH_LEAD_MS = TimeUnit.DAYS.toMillis(1);
+
+    private static long refreshEnd(JSONObject result, String fallback, long now) {
+        Object value = result.opt("RefreshExpireAt");
+        if (value == null || value == JSONObject.NULL) value = result.opt("refreshExpireAt");
+        if (value == null || value == JSONObject.NULL) value = fallback;
+        long expires = expiry(value);
+        return expires > now ? expires : 0L;
+    }
+
+    private static void recordRefreshWindow(JSONObject next, JSONObject previous, long namedEnd, long now) {
+        boolean sameTicket = previous != null && next.optString("refresh").equals(previous.optString("refresh"));
+        long oldEnd = sameTicket ? previous.optLong("refreshExpiresAt", 0) : 0;
+        long end = namedEnd > 0 ? namedEnd : oldEnd;
+        if (end <= 0) {
+            next.remove("refreshExpiresAt");
+            next.remove("refreshLead");
+            next.remove("refreshEndSettled");
+            return;
+        }
+        long lead = sameTicket && end == oldEnd ? previous.optLong("refreshLead", 0) : 0;
+        if (lead <= 0) lead = Math.min(REFRESH_LEAD_MS, Math.max(1L, (end - now) / 2L));
+        next.put("refreshExpiresAt", end).put("refreshLead", lead)
+                .put("refreshEndSettled", sameTicket && oldEnd > 0 && end <= oldEnd
+                        && (previous.optBoolean("refreshEndSettled", false) || refreshEndDue(previous, now)));
+    }
+
+    static boolean refreshEndDue(JSONObject account, long now) {
+        long end = account.optLong("refreshExpiresAt", 0);
+        long lead = account.optLong("refreshLead", REFRESH_LEAD_MS);
+        if (lead <= 0 || lead > REFRESH_LEAD_MS) lead = REFRESH_LEAD_MS;
+        return end > 0 && !account.optBoolean("refreshEndSettled", false) && end - now <= lead;
+    }
+
     private static JSONObject tokenClaims(String token) throws Exception {
         String b=token.split("\\.",3)[1].replace('-','+').replace('_','/');
         while(b.length()%4!=0)b+="=";
@@ -174,7 +208,10 @@ public final class TraeAuth {
         for(int i=0;i<2;i++) { JSONObject b=new JSONObject(); b.put("ClientID",clients[i]); b.put("ClientSecret",""); b.put("RefreshToken",refresh); b.put("DeviceInfo",deviceInfo(account,platforms[i],versions[i])); try { b.put("DeviceProof",TraeDevice.proofOf(PATH,clients[i],refresh,account.optString("devicePrivateKey"))); } catch(Exception invalid) { throw new Failure("device_proof_failed"); } b.put("IDEVersion",versions[i]);
             Map<String,String> h=new LinkedHashMap<>(); h.put("Content-Type","application/json"); if(!account.optString("token","").isEmpty())h.put("Authorization","Cloud-IDE-JWT "+account.optString("token"));
             Response r; try { r=http(authHost+PATH,"POST",b,h,network,ctx); } catch(Failure failure) { if(failure.code.equals("response_too_large"))throw new Failure("outcome_unknown","RESPONSE_TOO_LARGE"); throw failure; } JSONObject result=r.json==null?null:r.json.optJSONObject("Result"); if(result==null && r.json!=null)result=r.json.optJSONObject("result"); String token=result==null?"":text(result,"Token","token");
-            if(r.status>=200 && r.status<300 && !token.isEmpty() && (businessCode(r.json).isEmpty() || "0".equals(businessCode(r.json)))) { JSONObject out=copy(account); out.put("token",token); String next=text(result,"RefreshToken","refreshToken"); out.put("refresh",next.isEmpty()?refresh:next); long expiry=tokenExpiry(result,token); if(expiry>0)out.put("expires",expiry); out.put("bound",true); out.put("authMode","device"); out.remove("browserSessionVerified"); return out; }
+            if(r.status>=200 && r.status<300 && !token.isEmpty() && (businessCode(r.json).isEmpty() || "0".equals(businessCode(r.json)))) { JSONObject out=copy(account); out.put("token",token); String next=text(result,"RefreshToken","refreshToken"); out.put("refresh",next.isEmpty()?refresh:next); long expiry=tokenExpiry(result,token); if(expiry>0)out.put("expires",expiry); out.put("bound",true); out.put("authMode","device"); out.remove("browserSessionVerified");
+                long now = System.currentTimeMillis();
+                recordRefreshWindow(out, account, refreshEnd(result, null, now), now);
+                return out; }
             // Only a concrete 4xx response or an explicit nonzero business code permits trying the other client.
             if(!token.isEmpty())throw new Failure("outcome_unknown","CONFLICTING_TOKEN_RESPONSE");
             String code=businessCode(r.json); boolean reject=(r.status==400||r.status==401||r.status==403||r.status>=200&&r.status<300) && !code.isEmpty() && !code.equals("0");
@@ -245,6 +282,8 @@ public final class TraeAuth {
             long expiry=tokenExpiry(result,token);if(expiry>0)out.put("expires",expiry);
             out.put("clientId",client);
             out.put("bound",false);out.put("authMode","browser");out.put("browserSessionVerified",true);
+            long now = System.currentTimeMillis();
+            recordRefreshWindow(out, account, refreshEnd(result, null, now), now);
             return out;
         }
         // A successful-looking but incomplete/contradictory exchange may already have spent
@@ -357,6 +396,8 @@ public final class TraeAuth {
             try { JSONObject jwt=new JSONObject(q.get("userJwt")),info=new JSONObject(q.get("userInfo")); String hostValue=q.containsKey("host")?q.get("host"):info.optString("Host",""); String auth=q.containsKey("authHost")?q.get("authHost"):q.containsKey("auth_host")?q.get("auth_host"):text(info,"AuthHost","authHost");
                 if(!consumerCallbackHost(hostValue,false) || !consumerCallbackHost(auth,true))throw new Failure("enterprise_unsupported");
                 JSONObject a=copy(device);a.put("authHost",consumerAuthHost(auth));String client=text(jwt,"ClientID","clientId");if(client.isEmpty())client=q.get("clientId");a.put("clientId",sessionClientId(client));a.put("token",text(jwt,"Token","token"));a.put("refresh",text(jwt,"RefreshToken","refreshToken"));a.put("uid",text(info,"UserID","userId"));a.put("name",text(info,"ScreenName","screenName"));long exp=tokenExpiry(jwt,a.optString("token"));a.put("expires",exp);a.put("bound",false); if(!safeCredential(a,"token")||!safeCredential(a,"refresh"))throw new Failure("missing_credentials");
+                long now = System.currentTimeMillis();
+                recordRefreshWindow(a, null, refreshEnd(jwt, q.get("refreshExpireAt"), now), now);
                 try {
                     RequestContext binding;
                     synchronized(this) {

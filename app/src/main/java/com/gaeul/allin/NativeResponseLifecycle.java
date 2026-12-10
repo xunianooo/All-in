@@ -3,11 +3,19 @@ package com.gaeul.allin;
 import fi.iki.elonen.AllInTrackedResponse;
 import java.io.*;
 import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
+import java.util.function.IntConsumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import com.gaeul.allin.json.JSONObject;
+import com.gaeul.allin.json.JSONTokener;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One native request's terminal accounting and response-body ownership; never buffers a whole stream. */
 final class NativeResponseLifecycle {
+    private static final Pattern SSE_DATA_TYPE = Pattern.compile(
+            "^\\{\\s*(?:\"sequence_number\"\\s*:\\s*\\d+\\s*,\\s*)?\"type\"\\s*:\\s*\"([a-z_.]+)\"");
     final UsageLedger.Row row;
     final long startedAt;
     final RequestContext context;
@@ -81,14 +89,28 @@ final class NativeResponseLifecycle {
         // ByteArrayInputStream has an exact remaining length, unlike a network InputStream.
         long length=source instanceof ByteArrayInputStream?((ByteArrayInputStream)source).available():-1;
         handedOff=true;
-        return new Body(source,connection,status,length);
+        return new Body(source,connection,status,length,null);
     }
+
+    InputStream wrapSse(InputStream source, HttpURLConnection connection, IntConsumer overloadObserved) {
+        handedOff = true;
+        return new Body(source, connection, 200, -1, overloadObserved);
+    }
+
     private final class Body extends FilterInputStream implements AllInTrackedResponse.WriteCompletion {
         final HttpURLConnection connection;final long expectedLength;
         final AtomicBoolean released=new AtomicBoolean(),closed=new AtomicBoolean();
         volatile boolean writeStarted,writeFinished,eof,failed;
         volatile int status;volatile String error="";long count;
-        Body(InputStream source,HttpURLConnection connection,int status,long length){super(source);this.connection=connection;this.status=status;expectedLength=length;}
+        final IntConsumer overloadObserved;
+        final byte[] sseFrame;
+        int sseLength;
+        boolean sseOverflow, sseLineStarted, ssePreviousCr, unresolvedOversize;
+        Body(InputStream source,HttpURLConnection connection,int status,long length,IntConsumer overloadObserved){
+            super(source);this.connection=connection;this.status=status;expectedLength=length;
+            this.overloadObserved=overloadObserved;
+            sseFrame=overloadObserved==null?null:new byte[8192];
+        }
         boolean completeRead(){return eof || (expectedLength>=0 && count>=expectedLength);}
         void release(){
             if(!released.compareAndSet(false,true))return;
@@ -99,9 +121,88 @@ final class NativeResponseLifecycle {
         void fail(int code,String message){if(!failed){failed=true;status=code;error=message;}}
         void finish(Boolean delivered){complete(status,status>=400 && error.isEmpty()?"Native upstream request rejected":error,delivered);}
         void beforeRead()throws IOException{if(closed.get())throw new IOException("Native response closed");if(context!=null)context.check();}
+        /** Observe terminal events using a bounded prefix while forwarding the original bytes. */
+        void tap(int value) {
+            if (sseFrame == null || failed || value < 0) return;
+            if (value == '\n' && ssePreviousCr) { ssePreviousCr = false; return; }
+            ssePreviousCr = value == '\r';
+            if (ssePreviousCr || value == '\n') {
+                if (!sseLineStarted) {
+                    if (sseLength > 0) inspectSseFrame();
+                    sseLength = 0;
+                    sseOverflow = false;
+                    return;
+                }
+                value = '\n';
+                sseLineStarted = false;
+            } else sseLineStarted = true;
+            if (sseLength < sseFrame.length) sseFrame[sseLength++] = (byte)value;
+            else sseOverflow = true;
+        }
+        void inspectSseFrame() {
+            // Most frames are deltas. Decode UTF-8/JSON only if an error marker is present.
+            boolean marker = false;
+            for (int i = 0; i + 4 < sseLength; i++) {
+                if (sseFrame[i]=='e' && sseFrame[i+1]=='r' && sseFrame[i+2]=='r'
+                        && sseFrame[i+3]=='o' && sseFrame[i+4]=='r') { marker=true; break; }
+            }
+            if (!marker && !sseOverflow && !unresolvedOversize) return;
+            String eventType = "";
+            StringBuilder data = new StringBuilder();
+            for (String line : new String(sseFrame,0,sseLength,StandardCharsets.UTF_8).split("\n")) {
+                if (line.startsWith("event:")) eventType = line.substring(6).trim();
+                if (!line.startsWith("data:")) continue;
+                if (data.length() > 0) data.append('\n');
+                data.append(line.substring(5).trim());
+            }
+            if (sseOverflow || unresolvedOversize) {
+                if (eventType.isEmpty() || "message".equals(eventType)) {
+                    Matcher type = SSE_DATA_TYPE.matcher(data);
+                    if (type.find()) eventType = type.group(1);
+                }
+                if ("response.completed".equals(eventType) || "response.incomplete".equals(eventType))
+                    unresolvedOversize = false;
+                if (sseOverflow) {
+                    if ("response.failed".equals(eventType) || "error".equals(eventType))
+                        oversizedSseFailure();
+                    else if (!eventType.startsWith("response."))
+                        unresolvedOversize = true;
+                    return;
+                }
+            }
+            if (!marker || data.length() == 0) return;
+            try {
+                JSONTokener json = new JSONTokener(data.toString());
+                Object parsed = json.nextValue();
+                if (!(parsed instanceof JSONObject) || json.nextClean() != 0) return;
+                JSONObject detail=StreamFailureStatus.detail((JSONObject)parsed);
+                if (detail == null) return;
+                int result=StreamFailureStatus.rateLimited(detail)?429:CodexOverloadCooldown.streamOverloadStatus(detail);
+                if (result == 0) return;
+                if (row != null) {
+                    row.failurePhase="read_response_body"; row.transportKind="http_rejection";
+                    row.failureReason="upstream_explicit_error";
+                    row.upstreamErrorCode=result==429?"rate_limit_error":"server_is_overloaded";
+                    row.sseTerminal=Boolean.FALSE;
+                }
+                fail(result, result==429?"Native upstream rate limited":"Codex upstream overloaded");
+                if (result == 503 || result == 529) overloadObserved.accept(result);
+            } catch (Exception ignored) { /* diagnostics do not interfere with native wire delivery */ }
+        }
+        void oversizedSseFailure() {
+            if (row != null) {
+                row.failurePhase="read_response_body";
+                row.transportKind="upstream_sse";
+                row.failureReason="oversized_sse_terminal";
+                row.sseTerminal=Boolean.FALSE;
+            }
+            fail(502, "Native SSE result could not be verified within the diagnostic limit");
+        }
         int observed(int n){
-            if(n<0){eof=true;release();if(!writeStarted)finish(null);}
-            else count+=n;
+            if(n<0){
+                if(!failed && (unresolvedOversize || sseOverflow)) oversizedSseFailure();
+                eof=true;release();if(!writeStarted)finish(null);
+            } else count+=n;
             return n;
         }
         IOException readFailed(IOException failure){
@@ -110,11 +211,15 @@ final class NativeResponseLifecycle {
             release();if(!writeStarted)finish(null);return failure;
         }
         @Override public int read()throws IOException{
-            try{beforeRead();int n=in.read();observed(n<0?-1:1);return n;}catch(IOException e){throw readFailed(e);}
+            try{beforeRead();int n=in.read();tap(n);observed(n<0?-1:1);return n;}catch(IOException e){throw readFailed(e);}
         }
         @Override public int read(byte[] b,int off,int len)throws IOException{
             if(b==null)throw new NullPointerException();if(off<0||len<0||off>b.length-len)throw new IndexOutOfBoundsException();if(len==0)return 0;
-            try{beforeRead();return observed(in.read(b,off,len));}catch(IOException e){throw readFailed(e);}
+            try{
+                beforeRead();int n=in.read(b,off,len);
+                if(sseFrame!=null)for(int i=0;i<n && !failed;i++)tap(b[off+i]&255);
+                return observed(n);
+            }catch(IOException e){throw readFailed(e);}
         }
         @Override public void onWriteStart(){writeStarted=true;}
         @Override public void onWriteComplete(boolean success){

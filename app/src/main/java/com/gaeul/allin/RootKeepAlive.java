@@ -214,7 +214,11 @@ public final class RootKeepAlive {
         sb.append("IDLE_TICKS=0\n");
         sb.append("\n");
         sb.append("now_sec() { date +%s 2>/dev/null || echo 0; }\n");
-        sb.append("now_ms() { S=$(now_sec); case \"$S\" in ''|*[!0-9]*) S=0 ;; esac; echo $((S * 1000)); }\n");
+        // Android mksh arithmetic is 32-bit. Keep epoch milliseconds as decimal text.
+        sb.append("now_ms() {\n");
+        sb.append("  S=$(now_sec)\n");
+        sb.append("  case \"$S\" in ''|0*|*[!0-9]*) printf '0\\n' ;; *) printf '%s000\\n' \"$S\" ;; esac\n");
+        sb.append("}\n");
         sb.append("\n");
         sb.append("write_state() {\n");
         sb.append("  NOW_MS=$(now_ms)\n");
