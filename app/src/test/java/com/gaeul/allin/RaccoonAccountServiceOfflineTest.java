@@ -38,6 +38,18 @@ public final class RaccoonAccountServiceOfflineTest {
         m=new Mock().add("{\"data\":{\"items\":["+old+"]}}").add("{}").add("{\"data\":{\"items\":["+old+","+fresh+","+fresh+"]}}");
         JSONObject r=new RaccoonAccountService(m).checkIn(1794096000000L);
         ok(r.optString("outcome").equals("claimed") && r.optLong("credit")==20 && m.calls==3);
+        m = new Mock().add("{\"data\":{\"items\":[" + old + "]}}")
+                .add("{\"data\":{\"daily_point_claim\":{\"enabled\":true,\"status\":\"claimable\",\"captcha_token\":\"do-not-display\"}}}");
+        r = new RaccoonAccountService(m).checkIn(1794096000000L);
+        ok("captcha".equals(r.optString("outcome")) && !r.optBoolean("verified") && !r.optBoolean("claimPossible")
+                && "official_daily_claim_required".equals(r.optString("reasonCode")) && !r.has("credit")
+                && r.optString("message").contains("官方客户端") && !r.toString().contains("do-not-display")
+                && m.calls == 2 && m.last.equals("GET /api/web/office/v3/setting_info"));
+        m = new Mock().add("{\"data\":{\"items\":[" + old + "]}}")
+                .add("{\"data\":{\"daily_point_claim\":{\"enabled\":true,\"status\":\"claimed\"}}}")
+                .add("{\"data\":{\"items\":[" + old + "]}}");
+        r = new RaccoonAccountService(m).checkIn(1794096000000L);
+        ok("unknown".equals(r.optString("outcome")) && !r.optBoolean("verified") && !r.has("credit") && m.calls == 3);
         m=new Mock().fail(false).fail(false).add("{}");
         ok(new RaccoonAccountService(m).checkIn(1794096000000L).optString("outcome").equals("failed") && !m.desktop && m.calls==2);
         m=new Mock().fail(true).add("{}");

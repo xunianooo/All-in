@@ -19523,7 +19523,7 @@ public class GatewayServer extends NanoHTTPD {
         return visibleCooldown(attempt, target, guard, true);
     }
     private Response visibleCooldown(Attempt attempt,RouteTarget target,ContextGuard.Result guard,boolean persistRateCooldown) {
-        if(attempt==null||attempt.ok||attempt.response==null||attempt.executionUnknown||attempt.zcodeModelQuota||!CooldownFeedback.limited(attempt.status,attempt.body))return attempt==null?null:attempt.response;
+        if(attempt==null||attempt.ok||attempt.response==null||attempt.executionUnknown||attempt.zcodeModelQuota||attempt.doubaoQuotaExhausted||!CooldownFeedback.limited(attempt.status,attempt.body))return attempt==null?null:attempt.response;
         // Trae names quota and rate answers with the same HTTP 429. Only 4011 is a
         // confirmed rate rejection; keep its existing per-instance adapter cooldown.
         if(target!=null&&"trae-cn".equals(target.providerId)&&!containsAny(attempt.body,"code 4011"))return attempt.response;
@@ -21032,7 +21032,7 @@ public class GatewayServer extends NanoHTTPD {
                         && !(transportErr instanceof java.io.InterruptedIOException)
                         && (request == null || (!request.isCancelled() && request.mayContinueAfterRejection()))
                         && target.account != null && "oauth".equals(target.account.optString("type"))
-                        && WorkBuddyAllowance.probeEdgeInvalidToken(target.providerId, target.account, this::openBillingConnection);
+                        && WorkBuddyAllowance.probeEdgeInvalidToken(target.providerId, target.account, this::openBillingConnection, request);
                 if (canProbeEdge401) {
                     // Billing establishes the credential state for future calls. It is not a
                     // response to this inference, whose execution is still unknown.
@@ -21130,6 +21130,26 @@ public class GatewayServer extends NanoHTTPD {
             }
             if (okStatus) { compat.response(statusCode, null); break; }
             WorkBuddyError error = readWorkBuddyError(conn, target, out);
+            if (statusCode == 550 && error.empty) {
+                out.stopFallback = true;
+                out.executionUnknown = true;
+                if (!workBuddySignInRenewed && target.account != null
+                        && "oauth".equals(target.account.optString("type"))
+                        && (request == null || request.mayContinueAfterRejection())) {
+                    // Release the failed inference socket before checking credentials for future requests.
+                    if (request != null) request.detach(conn);
+                    conn.disconnect();
+                    conn = null;
+                    if (outboundTicket != null) { outboundTicket.close(); outboundTicket = null; }
+                    if (WorkBuddyAllowance.probeEdgeInvalidToken(target.providerId, target.account, this::openBillingConnection, request)
+                            && !target.account.optString("refresh", "").isEmpty()
+                            && (request == null || request.mayContinueAfterRejection())) {
+                        try { ensureStoredToken(target.providerId, target.account, target.apiKey); }
+                        catch (Exception ignored) { }
+                    }
+                }
+                error.safe = "{\"error\":{\"message\":\"WorkBuddy returned HTTP 550 without a response body; execution outcome unknown\"}}";
+            }
             if (statusCode == 401 && !workBuddySignInRenewed
                     && target.account != null && "oauth".equals(target.account.optString("type"))
                     && !target.account.optString("refresh", "").isEmpty()
@@ -24395,6 +24415,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean streamStarted = false;
 
         try {
+            DoubaoWorkProtocol.Prepared prepared = DoubaoWorkProtocol.prepareRequest(payload, target.upstreamModel);
             long left = DoubaoWorkAuth.challengeLeft(accountKey);
             if (left > 0) {
                 DoubaoWorkAuth.callWithCookieObserver(
@@ -24409,7 +24430,6 @@ public class GatewayServer extends NanoHTTPD {
                         false, true, 710022004L);
             }
 
-            DoubaoWorkProtocol.Prepared prepared = DoubaoWorkProtocol.prepareRequest(payload, target.upstreamModel);
             Map<String, DoubaoWorkModels.Entry> catalog = doubaoWorkCatalogFor(target);
             DoubaoWorkModels.Selected selected = DoubaoWorkModels.selectModel(catalog, target.upstreamModel, prepared.reasoningEffort);
 
@@ -24489,11 +24509,12 @@ public class GatewayServer extends NanoHTTPD {
                         request.detach(heldConn);
                         try { heldConn.disconnect(); } catch (Throwable ignored) { }
                         turn.finish(cid, completedCleanly && !captchaHit, assistant);
-                    }, -1, localConversationId, null).withAccount(account);
+                    }, -1, localConversationId, turn.reuse == null ? null : turn.reuse.conversationId).withAccount(account);
             live.prime();
             streamStarted = true;
 
             if (clientWantsStream) {
+                live.streamQuotaErrors();
                 RequestDiagnostics.handoff(ledgerRow);
                 Response response = wantsAnthropicOut()
                         ? streamForwardAnthropicResponse(live, requestedModel, maskSession, guardResult, null)
@@ -24564,7 +24585,8 @@ public class GatewayServer extends NanoHTTPD {
                 out.stopFallback = (out.sent && (!f.signInExpired || streamStarted)) || f.status == 400;
                 out.localRejection = !out.sent && (f.status == 400 || f.captchaRequired);
                 out.transportKind = "http_rejection";
-                recordCallReply(U_ROW.get(), f.status, f.status == 429 ? "60" : null, null);
+                out.doubaoQuotaExhausted = DoubaoWorkStream.QUOTA_EXHAUSTED.equals(f.code);
+                recordCallReply(U_ROW.get(), f.status, f.status == 429 && !out.doubaoQuotaExhausted ? "60" : null, null);
                 recordRowFailureMeta(U_ROW.get(), out.sent ? "await_response_headers" : "request_preparation", out.transportKind);
                 out.response = errorResponseWithDetail(f.status,
                         new JSONObject().put("message", safeMsg).put("type", f.code).put("code", f.code));
@@ -24724,6 +24746,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean zcodePatUnavailable;
         boolean safeZcodeRejection;
         boolean zcodeModelQuota;
+        boolean doubaoQuotaExhausted;
         boolean affinitySemanticComplete;
         boolean ok;
         boolean sent;
@@ -27718,18 +27741,24 @@ public class GatewayServer extends NanoHTTPD {
 
     private static final class WorkBuddyError {
         String raw, safe, body;
-        boolean complete;
+        boolean complete, empty;
     }
     private WorkBuddyError readWorkBuddyError(HttpURLConnection conn, RouteTarget target, Attempt out) {
         WorkBuddyError result = new WorkBuddyError();
         result.safe = "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}";
         out.retryAfter = conn.getHeaderField("Retry-After");
+        String transferEncoding = conn.getHeaderField("Transfer-Encoding");
+        long expected = transferEncoding == null || transferEncoding.trim().isEmpty()
+                ? conn.getContentLengthLong() : -1;
+        if (expected == 0) {
+            result.empty = true;
+            return result;
+        }
         String encoding = conn.getHeaderField("Content-Encoding");
         String type = conn.getContentType();
         if ((encoding != null && !encoding.trim().isEmpty() && !"identity".equalsIgnoreCase(encoding.trim()))
                 || (type != null && type.toLowerCase(java.util.Locale.ROOT).contains("text/event-stream"))) return result;
         try {
-            long expected = conn.getContentLengthLong();
             if (expected >= 65536) return result;
             InputStream stream = conn.getErrorStream();
             if (stream == null) return result;
@@ -27743,6 +27772,10 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
             if (expected >= 0 && expected != bytes.size()) return result;
+            if (bytes.size() == 0) {
+                result.empty = true;
+                return result;
+            }
             String body = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                     .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)

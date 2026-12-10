@@ -35,6 +35,30 @@ public final class CheckinStatusRegressionTest {
             check("no_today_record".equals(row.getString("reasonCode")),"display reason survives persistence and snapshot");
             check(noGrants.get()==0,"readable reconciliation sends no new claim");
         }
+        CheckinCenterRegressionTest.Host manual = new CheckinCenterRegressionTest.Host(
+                CheckinCenterRegressionTest.config("raccoon", CheckinCenterRegressionTest.account("e")));
+        AtomicInteger manualCalls = new AtomicInteger(), manualReads = new AtomicInteger();
+        CheckinCenter.Transport official = new CheckinCenter.Transport() {
+            public JSONObject checkin(String provider, JSONObject account) throws Exception {
+                manualCalls.incrementAndGet();
+                return new JSONObject().put("outcome", "captcha").put("claimPossible", false)
+                        .put("reasonCode", "official_daily_claim_required").put("message", "请在官方客户端完成领取");
+            }
+            public JSONObject status(String provider, JSONObject account) throws Exception {
+                if (manualReads.incrementAndGet() == 1) return new JSONObject(noRecord.toString());
+                return new JSONObject().put("outcome", "done").put("verified", true).put("credit", 20);
+            }
+        };
+        try (CheckinCenter c = new CheckinCenter(manual, official)) {
+            check("captcha".equals(c.runOne("raccoon", "e", false).optString("outcome")), "official manual claim required");
+            JSONObject waiting = c.reconcile("raccoon", "e").getJSONObject("result");
+            check("captcha".equals(waiting.optString("outcome")) && !waiting.has("credit")
+                    && waiting.optString("message").contains("官方客户端"), "read without a bill retains manual instructions");
+            check("captcha".equals(c.runOne("raccoon", "e", false).optString("outcome"))
+                    && manualCalls.get() == 1, "manual reminder cannot trigger a duplicate call");
+            JSONObject confirmed = c.reconcile("raccoon", "e");
+            check(confirmed.getInt("completed") == 1 && manualReads.get() == 2, "confirmed bill closes the manual state");
+        }
         CheckinEvidence.clear();
         System.out.println("CheckinStatusRegressionTest PASS: "+checks+" checks");
     }

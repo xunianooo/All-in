@@ -6,6 +6,8 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Converts Doubao Work patch-based SSE stream into OpenAI chat.completion.chunk SSE. */
 public final class DoubaoWorkStream extends InputStream {
@@ -22,6 +24,17 @@ public final class DoubaoWorkStream extends InputStream {
 
     private static final int FRAME_LIMIT = 4 * 1024 * 1024;
     private static final int TOTAL_LIMIT = 16 * 1024 * 1024;
+    static final String QUOTA_EXHAUSTED = "quota_exhausted";
+    private static final int QUOTA_PREFIX_LIMIT = 200;
+    private static final Pattern NOTICE_SPACES = Pattern.compile("[\\s\\u00a0\\u3000]+|\\\\[nrt]");
+    // The web route reports a short, whole free-allowance notice with a recovery time.
+    private static final Pattern QUOTA_NOTICE = Pattern.compile(
+            "\\s*((?:近\\s*7\\s*天\\s*)?免费额度已(?:经)?(?:使用完|用完|耗尽)"
+                    + "[，,。\\s]*(?:预计|将于)\\s*"
+                    + "(?:([0-9]{1,2})\\s*月\\s*([0-9]{1,2})\\s*日\\s*|([0-9]{1,2})-([0-9]{1,2})\\s+)"
+                    + "([0-9]{1,2}):([0-9]{2})\\s*(?:恢复|重置))[。！!\\s]*");
+    // The notice omits the year, so February 29 remains a possible date.
+    private static final int[] DAYS_PER_MONTH = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
 
     private static final class BlockState {
         String blockId;
@@ -62,6 +75,7 @@ public final class DoubaoWorkStream extends InputStream {
 
     private final Map<String, BlockState> blocks = new HashMap<>();
     private final ArrayDeque<DeltaPiece> pieceQueue = new ArrayDeque<>();
+    private StringBuilder quotaPrefix = new StringBuilder();
     private String lastChunkMessageId;
     private JSONObject lastChunkBlock;
 
@@ -80,6 +94,7 @@ public final class DoubaoWorkStream extends InputStream {
     private boolean upstreamFinished;
     private boolean producedAny;
     private boolean done;
+    private boolean emitQuotaErrorEvent;
     private final AtomicBoolean closed = new AtomicBoolean();
     private int totalRead;
     private int held = -1;
@@ -211,13 +226,15 @@ public final class DoubaoWorkStream extends InputStream {
             if ("SSE_ACK".equals(eventName)) {
                 JSONObject meta = obj.optJSONObject("ack_client_meta");
                 String cid = meta == null ? "" : meta.optString("conversation_id", "").trim();
-                if (localConversationId != null && (meta == null
-                        || !localConversationId.equals(meta.optString("local_conversation_id"))
-                        || !cid.matches("[1-9][0-9]{0,39}")
-                        || (expectedConversationId != null && !expectedConversationId.equals(cid)))) {
+                String ackLocal = meta == null ? "" : meta.optString("local_conversation_id", "");
+                boolean validId = cid.matches("[1-9][0-9]{0,39}");
+                boolean owned = expectedConversationId == null
+                        ? localConversationId == null || localConversationId.equals(ackLocal)
+                        : expectedConversationId.equals(cid) && !ackLocal.trim().isEmpty();
+                if ((localConversationId != null || expectedConversationId != null) && (!validId || !owned)) {
                     throw new DoubaoWorkAuth.Failure(502, "conversation_ownership_error", "豆包会话确认与请求不匹配");
                 }
-                if (cid.matches("[1-9][0-9]{0,39}")) {
+                if (validId) {
                     if (!conversationId.isEmpty() && !conversationId.equals(cid)) {
                         throw new DoubaoWorkAuth.Failure(502, "invalid_stream", "豆包会话确认发生变化");
                     }
@@ -228,7 +245,11 @@ public final class DoubaoWorkStream extends InputStream {
             if ("SSE_REPLY_END".equals(eventName) && obj.optInt("end_type", 0) == 3) {
                 upstreamFinished = true;
                 if (!producedAny) throw new DoubaoWorkAuth.Failure(502, "empty_stream", "豆包事件流没有回复正文");
-                return false;
+                if (quotaNotice()) {
+                    throw new DoubaoWorkAuth.Failure(429, QUOTA_EXHAUSTED, "豆包工作免费额度已用完，请等待官方额度恢复");
+                }
+                flushQuotaPrefix();
+                return !pieceQueue.isEmpty();
             }
             if ("FULL_MSG_NOTIFY".equals(eventName)) {
                 JSONObject msg = obj.optJSONObject("message");
@@ -364,8 +385,49 @@ public final class DoubaoWorkStream extends InputStream {
                 pid = parent.parentId;
             }
             producedAny = true;
-            pieceQueue.addLast(reasoning ? new DeltaPiece(null, delta) : new DeltaPiece(delta, null));
+            queueText(delta, reasoning);
         }
+    }
+
+    private void queueText(String delta, boolean reasoning) {
+        if (reasoning) {
+            // Preserve output order if reasoning follows a tentative text prefix.
+            if (quotaPrefix != null && quotaPrefix.length() > 0) flushQuotaPrefix();
+            pieceQueue.addLast(new DeltaPiece(null, delta));
+            return;
+        }
+        if (quotaPrefix != null && delta.length() <= QUOTA_PREFIX_LIMIT - quotaPrefix.length()) {
+            quotaPrefix.append(delta);
+            Matcher match = QUOTA_NOTICE.matcher(quotaPrefix);
+            if (match.matches() || (match.hitEnd() && quotaPrefix.length() < QUOTA_PREFIX_LIMIT)) return;
+            flushQuotaPrefix();
+            return;
+        }
+        flushQuotaPrefix();
+        pieceQueue.addLast(new DeltaPiece(delta, null));
+    }
+
+    private boolean quotaNotice() {
+        if (quotaPrefix == null) return false;
+        Matcher notice = QUOTA_NOTICE.matcher(quotaPrefix);
+        if (!notice.matches()) return false;
+        int date = notice.group(2) == null ? 4 : 2;
+        int month = Integer.parseInt(notice.group(date));
+        int day = Integer.parseInt(notice.group(date + 1));
+        int hour = Integer.parseInt(notice.group(6));
+        int minute = Integer.parseInt(notice.group(7));
+        if (month < 1 || month > DAYS_PER_MONTH.length || day < 1 || day > DAYS_PER_MONTH[month - 1]
+                || hour > 23 || minute > 59) return false;
+
+        // An answer can legitimately quote a notice the caller included in the prompt.
+        String sentence = NOTICE_SPACES.matcher(notice.group(1)).replaceAll("");
+        return !NOTICE_SPACES.matcher(prepared.prompt).replaceAll("").contains(sentence);
+    }
+
+    private void flushQuotaPrefix() {
+        if (quotaPrefix == null) return;
+        if (quotaPrefix.length() > 0) pieceQueue.addLast(new DeltaPiece(quotaPrefix.toString(), null));
+        quotaPrefix = null;
     }
 
     private void emitChunk(ByteArrayOutputStream out, JSONObject delta, String finishReason, JSONObject usage) throws IOException {
@@ -503,6 +565,10 @@ public final class DoubaoWorkStream extends InputStream {
         fill();
     }
 
+    void streamQuotaErrors() {
+        emitQuotaErrorEvent = true;
+    }
+
     public String conversationId() { return conversationId; }
     public boolean captchaTriggered() { return captchaTriggered; }
     public JSONObject finalUsage() { return finalUsage; }
@@ -518,12 +584,21 @@ public final class DoubaoWorkStream extends InputStream {
         if (off < 0 || len < 0 || off > b.length - len) throw new IndexOutOfBoundsException();
         if (len == 0) return 0;
         if (closed.get()) throw new IOException("流已关闭");
-        fill();
+        try {
+            fill();
+        } catch (DoubaoWorkAuth.Failure failure) {
+            if (!emitQuotaErrorEvent || !QUOTA_EXHAUSTED.equals(failure.code)) throw failure;
+            JSONObject error = new JSONObject().put("type", "rate_limit_error")
+                    .put("code", QUOTA_EXHAUSTED).put("message", failure.getMessage());
+            pending = ("data: " + new JSONObject().put("error", error) + "\n\n").getBytes(StandardCharsets.UTF_8);
+            offset = 0;
+            done = true;
+        }
         if (offset == pending.length) return -1;
         int n = Math.min(len, pending.length - offset);
         System.arraycopy(pending, offset, b, off, n);
         offset += n;
-        if (done && offset == pending.length) drained = true;
+        if (done && finalAssistant != null && offset == pending.length) drained = true;
         return n;
     }
 

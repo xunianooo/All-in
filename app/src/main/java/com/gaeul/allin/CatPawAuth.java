@@ -668,11 +668,6 @@ public final class CatPawAuth {
         return message;
     }
 
-    private static String cut(String s) {
-        if (s == null) return "";
-        return s.length() > 300 ? s.substring(0, 300) : s;
-    }
-
     // ===================== HTTP 底座 =====================
 
     private static JSONObject getJson(String url, Map<String,String> headers,int timeoutMs)throws Exception {
@@ -695,56 +690,6 @@ public final class CatPawAuth {
             String body=readAll(conn.getInputStream(), timeoutMs);
             return new JSONObject(body.isEmpty()?"{}":body);
         } finally { conn.disconnect(); }
-    }
-
-    private static String post(String url, String body, Map<String, String> headers,
-                               int timeoutMs, String accept) throws Exception {
-        HttpURLConnection conn = NetworkPolicy.openHttp(url);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(timeoutMs);
-        if (accept != null) conn.setRequestProperty("Accept", accept);
-        Iterator<Map.Entry<String, String>> it = headers.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, String> e = it.next();
-            conn.setRequestProperty(e.getKey(), e.getValue());
-        }
-        OutputStream os = conn.getOutputStream();
-        os.write(body.getBytes("UTF-8"));
-        os.flush();
-        os.close();
-        int code = conn.getResponseCode();
-        InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
-        String text = readAll(is, timeoutMs);
-        if (code < 200 || code >= 400) throw new Exception("HTTP " + code + " " + cut(text));
-        return text;
-    }
-
-    private static byte[] streamPost(String url, String body, Map<String, String> headers,
-                                     int timeoutMs) throws Exception {
-        HttpURLConnection conn = NetworkPolicy.openHttp(url);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(timeoutMs);
-        Iterator<Map.Entry<String, String>> it = headers.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, String> e = it.next();
-            conn.setRequestProperty(e.getKey(), e.getValue());
-        }
-        OutputStream os = conn.getOutputStream();
-        os.write(body.getBytes("UTF-8"));
-        os.flush();
-        os.close();
-        int code = conn.getResponseCode();
-        if (code < 200 || code >= 400) {
-            String text = readAll(conn.getErrorStream(), timeoutMs);
-            throw new Exception("妙手 turn 失败：HTTP " + code + " " + cut(text));
-        }
-        InputStream is = conn.getInputStream();
-        if (is == null) throw new Exception("妙手 turn 返回了空流");
-        return readAll(is, timeoutMs).getBytes("UTF-8");
     }
 
     /** Ordinary/required-validation buffers only; CatPawStream remains incremental without a total cap. */

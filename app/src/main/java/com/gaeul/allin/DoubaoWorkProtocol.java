@@ -100,6 +100,8 @@ public final class DoubaoWorkProtocol {
 
     public static Prepared prepareRequest(JSONObject input, String resolvedModel) throws DoubaoWorkAuth.Failure {
         if (input == null) throw new DoubaoWorkAuth.Failure(400, "invalid_request", "请求体不是对象");
+        Object toolChoice = input.isNull("tool_choice") ? "auto" : input.opt("tool_choice");
+        JSONArray tools = validateForcedTools(input.optJSONArray("tools"), toolChoice);
         String model = (resolvedModel != null && !resolvedModel.trim().isEmpty())
                 ? resolvedModel.trim() : input.optString("model", "").trim();
         if (model.isEmpty()) throw new DoubaoWorkAuth.Failure(400, "invalid_request", "请求缺少 model");
@@ -120,8 +122,6 @@ public final class DoubaoWorkProtocol {
             hasImageHistory |= !imgs.isEmpty();
         }
 
-        JSONArray tools = input.optJSONArray("tools");
-        Object toolChoice = input.has("tool_choice") && !input.isNull("tool_choice") ? input.opt("tool_choice") : "auto";
         boolean toolsEnabled = tools != null && tools.length() > 0 && !"none".equals(toolChoice);
         boolean parallel = !input.has("parallel_tool_calls") || input.optBoolean("parallel_tool_calls", true);
 
@@ -575,6 +575,40 @@ public final class DoubaoWorkProtocol {
                     .put("content", finalText.isEmpty() ? JSONObject.NULL : finalText);
         }
         return finishToolReply(extracted, prepared);
+    }
+
+    private static JSONArray validateForcedTools(JSONArray tools, Object choice) throws DoubaoWorkAuth.Failure {
+        if (!(choice instanceof JSONObject) && !"required".equals(choice)) return tools;
+        boolean named = choice instanceof JSONObject;
+        JSONObject selection = named ? (JSONObject) choice : null;
+        String wanted = named ? functionToolName(selection) : "";
+        if (named && wanted.isEmpty()) {
+            throw new DoubaoWorkAuth.Failure(400, "invalid_request", "tool_choice 必须指定有效的 function.name");
+        }
+        JSONArray valid = new JSONArray();
+        boolean declared = false;
+        for (int i = 0; tools != null && i < tools.length(); i++) {
+            JSONObject tool = tools.optJSONObject(i);
+            String name = functionToolName(tool);
+            if (name.isEmpty()) continue;
+            valid.put(tool);
+            if (name.equals(wanted)) declared = true;
+        }
+        if (valid.length() == 0 || (named && !declared)) {
+            throw new DoubaoWorkAuth.Failure(400, "invalid_request", named
+                    ? "tool_choice 指定的工具必须在 tools 中有效声明"
+                    : "tool_choice=required 时 tools 中必须声明至少一个有效函数工具");
+        }
+        return valid;
+    }
+
+    private static String functionToolName(JSONObject tool) {
+        if (tool == null || !"function".equals(tool.opt("type"))) return "";
+        JSONObject function = tool.optJSONObject("function");
+        Object name = function == null ? null : function.opt("name");
+        if (!(name instanceof String)) return "";
+        String text = (String) name;
+        return text.equals(text.trim()) ? text : "";
     }
 
     private static boolean requiresTool(Prepared prepared) {

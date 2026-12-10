@@ -445,6 +445,28 @@ public final class DoubaoWorkProtocolOfflineTest {
             }
         }
         check(capturedCid[0].isEmpty(), "mismatched ACK is never published for remote cleanup");
+        try (DoubaoWorkStream stream = new DoubaoWorkStream(
+                new ByteArrayInputStream(scopedSse.getBytes(StandardCharsets.UTF_8)), p, p.model,
+                null, null, (cid, complete, captcha, assistant) -> capturedCid[0] = complete ? cid : "",
+                -1, "local_next", "778899")) {
+            check(stream.aggregate().toString().contains("你好，豆包"), "reuse accepts the initial local ID");
+        }
+        check("778899".equals(capturedCid[0]), "only the reused remote ID is published");
+        for (String invalidAck : new String[]{scopedSse.replace("778899", "778888"),
+                scopedSse.replace("local_this", "")}) {
+            try (DoubaoWorkStream stream = new DoubaoWorkStream(
+                    new ByteArrayInputStream(invalidAck.getBytes(StandardCharsets.UTF_8)), p, p.model,
+                    null, null, (cid, complete, captcha, assistant) -> capturedCid[0] = cid,
+                    -1, "local_this", "778899")) {
+                try {
+                    stream.prime();
+                    throw new AssertionError("reuse ACK without a valid owned ID pair must fail");
+                } catch (DoubaoWorkAuth.Failure failure) {
+                    check("conversation_ownership_error".equals(failure.code), "wrong reuse ACK rejected");
+                }
+            }
+            check(capturedCid[0].isEmpty(), "wrong reuse ACK cannot publish a remote cleanup ID");
+        }
     }
 
     private static void testCleanupQueueBound() throws Exception {
