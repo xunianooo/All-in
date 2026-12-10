@@ -362,6 +362,11 @@ final class CheckinCenter implements AutoCloseable {
             boolean uncertain=previous!=null&&java.util.Arrays.asList("unknown","running").contains(previous.optString("outcome"))&&!Boolean.FALSE.equals(previous.opt("claimPossible"));
             if(uncertain&&!verified)answer.put("retryBlocked",true).put("claimPossible",true);
             if(confirmed(previous)&&!verified)answer=copy(previous).put("message","今日已签到；当前状态查询暂不可用，保留已确认结果");
+            if ("raccoon".equals(provider) && previous != null && "captcha".equals(previous.optString("outcome"))
+                    && "unknown".equals(outcome) && !verified) {
+                answer.put("outcome", "captcha").put("reasonCode", previous.optString("reasonCode"))
+                        .put("message", previous.optString("message"));
+            }
             if(previous!=null){if(previous.has("actionAt"))answer.put("actionAt",previous.opt("actionAt")).put("actionAutomatic",previous.optBoolean("actionAutomatic",previous.optBoolean("automatic",false)));else if(previous.has("automatic"))answer.put("actionAt",previous.optLong("at")).put("actionAutomatic",previous.optBoolean("automatic"));}
             if(verified)answer.put("confirmedAt",clock.now());
             answer.put("day",day(clock.now())).put("at",clock.now()).put("fingerprint",fp).put("nextAt",verified&&"not_checked".equals(outcome)?clock.now():nextDay(clock.now()));

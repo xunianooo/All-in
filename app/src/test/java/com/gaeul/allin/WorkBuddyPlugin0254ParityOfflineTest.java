@@ -456,6 +456,95 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         }
     }
 
+    private static void verifyEmpty550Probe(Path root) throws Exception {
+        long now = System.currentTimeMillis();
+        for (String variant : new String[]{"confirmed", "healthy", "not_invalid_token", "nonempty", "unknown_body",
+                "empty_sse", "empty_encoded", "conflicting_framing", "realm_not_error", "description_not_error",
+                "duplicate_error", "unquoted_error"}) {
+            boolean expectedProbe = !variant.equals("nonempty") && !variant.equals("unknown_body")
+                    && !variant.equals("conflicting_framing");
+            boolean expectedRefresh = java.util.Arrays.asList("confirmed", "empty_sse", "empty_encoded", "unquoted_error").contains(variant);
+            JSONObject account = oauthAccount("edge550", "original-access", "edge550-refresh-" + variant, now + 3600000L, now + 86400000L);
+            JSONObject alternate = oauthAccount("edge-other", "other-access", "edge-other-refresh", now + 3600000L, now + 86400000L);
+            JSONArray accounts = new JSONArray().put(account);
+            if (!expectedRefresh) accounts.put(alternate);
+            JSONObject cfg = VendorPolicyGatewayHttpTest.config(wbProvider("workbuddy", accounts));
+            AtomicInteger chats = new AtomicInteger(), probes = new AtomicInteger(), refreshes = new AtomicInteger();
+            GatewayServer gw = MultiAccountGatewayOfflineTest.gateway(cfg, root.resolve("edge-550-" + variant + ".json"));
+            gw.setTokenRefreshForTests((snapshot, force) -> {
+                refreshes.incrementAndGet();
+                check("edge550".equals(snapshot.optString("id")), "refresh stays on the rejected account");
+                return WorkBuddyAuth.merge(snapshot, new JSONObject().put("accessToken", "recovered-access")
+                        .put("refreshToken", "rotated-refresh").put("expiresIn", 3600));
+            });
+            gw.setVendorConnectionsForTests(url -> new HttpURLConnection(new URL(url)) {
+                final boolean billing = url.getPath().contains("/billing/meter/get-user-resource-summary");
+                int chatNumber;
+                @Override public void connect() { }
+                @Override public void disconnect() { }
+                @Override public boolean usingProxy() { return false; }
+                @Override public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+                @Override public int getResponseCode() {
+                    if (billing) {
+                        probes.incrementAndGet();
+                        check("Bearer original-access".equals(getRequestProperty("Authorization")), "probe uses the rejected account");
+                        return variant.equals("healthy") ? 200 : 401;
+                    }
+                    chatNumber = chats.incrementAndGet();
+                    if (chatNumber == 1) return 550;
+                    check(expectedRefresh && "Bearer recovered-access".equals(getRequestProperty("Authorization")),
+                            "only the next independent request uses rotated credentials");
+                    return 200;
+                }
+                @Override public String getHeaderField(String name) {
+                    if (!billing && "Transfer-Encoding".equalsIgnoreCase(name) && variant.equals("conflicting_framing")) return "chunked";
+                    if (!billing && "Content-Encoding".equalsIgnoreCase(name) && variant.equals("empty_encoded")) return "gzip";
+                    if (!billing || !"WWW-Authenticate".equalsIgnoreCase(name)) return null;
+                    switch (variant) {
+                        case "realm_not_error": return "Bearer realm=\"invalid_token_docs\", error=\"insufficient_scope\"";
+                        case "description_not_error": return "Bearer error_description=\"text, error=invalid_token\", error=\"insufficient_scope\"";
+                        case "duplicate_error": return "Bearer error=\"invalid_token\", error=\"insufficient_scope\"";
+                        case "unquoted_error": return "Bearer realm=\"copilot\", error=invalid_token";
+                        default: return expectedRefresh ? "Bearer realm=\"copilot\", error=\"invalid_token\"" : null;
+                    }
+                }
+                @Override public long getContentLengthLong() {
+                    return variant.equals("conflicting_framing") || (expectedProbe && !variant.equals("healthy")) ? 0 : -1;
+                }
+                @Override public InputStream getErrorStream() {
+                    if (variant.equals("healthy")) return new ByteArrayInputStream(new byte[0]);
+                    if (variant.equals("nonempty")) return new ByteArrayInputStream(
+                            "{\"error\":{\"message\":\"edge supplied a body\"}}".getBytes(StandardCharsets.UTF_8));
+                    return null;
+                }
+                @Override public String getContentType() {
+                    return chatNumber > 1 || variant.equals("empty_sse") || variant.equals("conflicting_framing")
+                            ? "text/event-stream" : "application/json";
+                }
+                @Override public InputStream getInputStream() {
+                    return new ByteArrayInputStream(DeepSeekHarnessGatewayHttpTest.sse().getBytes(StandardCharsets.UTF_8));
+                }
+            });
+            try {
+                String input = VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString();
+                try (fi.iki.elonen.NanoHTTPD.Response response = gw.serve(RoutingSetupOfflineTest.request(
+                        "127.0.0.1", "/v1/chat/completions", "POST", input, "fixture-auth"))) {
+                    check(response.getStatus().getRequestStatus() == 550, variant + ": original failure stays 550");
+                }
+                check(chats.get() == 1 && probes.get() == (expectedProbe ? 1 : 0)
+                        && refreshes.get() == (expectedRefresh ? 1 : 0), variant + ": bounded probe, no inference replay" + " chats=" + chats.get() + " probes=" + probes.get() + " refreshes=" + refreshes.get());
+                if (expectedRefresh) {
+                    try (fi.iki.elonen.NanoHTTPD.Response response = gw.serve(RoutingSetupOfflineTest.request(
+                            "127.0.0.1", "/v1/chat/completions", "POST", input, "fixture-auth"))) {
+                        check(response.getStatus().getRequestStatus() == 200, "separate inference uses refreshed account");
+                    }
+                }
+            } finally {
+                gw.stop();
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ 6: 空 tool_calls 剥离 + 思考分片合并
 
     private static String readAll(InputStream in) throws IOException {
@@ -903,6 +992,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
             verifyAheadRenewalFallbackAndBackoff(root);
             verifyTokenMaintenanceForWorkBuddy(root);
             verifyEdgeResetProbe(root);
+            verifyEmpty550Probe(root);
             verifyStreamTidyAndCoalescing();
             verifyExtErrorAndRequestId(root);
             verifyDefenseAuditFixes(root);

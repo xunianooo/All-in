@@ -241,7 +241,15 @@ public final class RaccoonAccountService {
         try{before=readBills();}catch(IOException error){return CheckinEvidence.failure(error);}
         JSONObject known=billResult(before,nowMillis);
         if(known.optBoolean("verified")||!before.complete)return known;
-        CheckinEvidence.claim();get("GET","/api/web/office/v3/setting_info",true);CheckinEvidence.confirm();
+        CheckinEvidence.claim();
+        JSONObject settings = get("GET", "/api/web/office/v3/setting_info", true);
+        JSONObject dailyClaim = settings.optJSONObject("daily_point_claim");
+        if (dailyClaim != null && Boolean.TRUE.equals(dailyClaim.opt("enabled"))
+                && "claimable".equals(dailyClaim.optString("status"))) {
+            return known.put("outcome", "captcha").put("reasonCode", "official_daily_claim_required")
+                    .put("message", "请在今天 24:00 前到小浣熊官方客户端或网页版的「资源用量 → 积分明细」领取每日积分并完成验证，到账后可在这里查询状态。");
+        }
+        CheckinEvidence.confirm();
         Bills after;try{after=readBills();}catch(IOException error){return CheckinEvidence.failure(error);}
         long added=after.today(nowMillis,before.items.keySet());JSONObject result=billResult(after,nowMillis).put("claimPossible",true);
         if(added>0)return result.put("outcome","claimed").put("verified",true).put("credit",added).put("message","官方新增账单已确认签到奖励到账");

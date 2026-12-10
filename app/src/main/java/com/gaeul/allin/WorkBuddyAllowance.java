@@ -6,6 +6,8 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Read-only account meter. Fixed origins; no chat, check-in, key guessing or redirects. */
 final class WorkBuddyAllowance {
@@ -14,12 +16,17 @@ final class WorkBuddyAllowance {
     static final String ACCOUNTS="/v2/plugin/accounts";
     /** WorkBuddy APISIX 边缘对超过 2 MiB 且 token 失效的请求会直接 TCP reset（对齐 0.2.54 EDGE_READS）。 */
     static final int EDGE_READS_BYTES = 2 * 1024 * 1024;
+    private static final String AUTH_TOKEN = "[!#$%&'*+.^_\\x60|~0-9A-Za-z-]+";
+    private static final Pattern BEARER_CHALLENGE = Pattern.compile("(?i)\\s*Bearer[ \\t]+");
+    private static final Pattern AUTH_PARAM = Pattern.compile(
+            "\\s*(" + AUTH_TOKEN + ")\\s*=\\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\"|(" + AUTH_TOKEN + "))\\s*(?:,|$)");
 
     /**
      * 对齐 opencode-workbuddy-auth 0.2.54 {@code unanswered()}：大请求遭遇连接重置时，
      * 探测只读额度接口确认是否为 401 {@code invalid_token}；任何非 401 或网络异常均返回 false。
      */
-    static boolean probeEdgeInvalidToken(String provider, JSONObject a, WorkBuddyLogin.ConnectionFactory factory) {
+    static boolean probeEdgeInvalidToken(String provider, JSONObject a, WorkBuddyLogin.ConnectionFactory factory,
+                                         RequestContext request) {
         if (a == null || !eligible(a) || factory == null) return false;
         String key = a.optString("access", a.optString("token", ""));
         if (key.isEmpty()) return false;
@@ -31,8 +38,10 @@ final class WorkBuddyAllowance {
             c = factory.open(url);
             c.setInstanceFollowRedirects(false);
             c.setRequestMethod("POST");
-            c.setConnectTimeout(10000);
-            c.setReadTimeout(15000);
+            if (request != null) request.attach(c);
+            int remaining = request == null ? 15000 : (int) Math.max(1, Math.min(15000, request.remainingMillis()));
+            c.setConnectTimeout(Math.min(10000, remaining));
+            c.setReadTimeout(remaining);
             for (Map.Entry<String, String> h : headers.entrySet()) c.setRequestProperty(h.getKey(), h.getValue());
             c.setRequestProperty("Content-Type", "application/json");
             c.setDoOutput(true);
@@ -40,14 +49,31 @@ final class WorkBuddyAllowance {
             try (OutputStream out = c.getOutputStream()) { out.write(new byte[]{'{', '}'}); }
             int status = c.getResponseCode();
             if (status != 401) return false;
-            String challenge = c.getHeaderField("WWW-Authenticate");
-            return challenge != null && challenge.toLowerCase(java.util.Locale.ROOT).contains("invalid_token");
+            return bearerInvalidToken(c.getHeaderField("WWW-Authenticate"));
         } catch (Exception ignored) {
             return false;
         } finally {
-            if (c != null) c.disconnect();
+            if (c != null) {
+                if (request != null) request.detach(c);
+                c.disconnect();
+            }
         }
     }
+    private static boolean bearerInvalidToken(String challenge) {
+        if (challenge == null || challenge.length() > 4096) return false;
+        Matcher scheme = BEARER_CHALLENGE.matcher(challenge);
+        if (!scheme.lookingAt()) return false;
+        Matcher param = AUTH_PARAM.matcher(challenge);
+        String error = null;
+        for (int start = scheme.end(); start < challenge.length(); start = param.end()) {
+            if (!param.region(start, challenge.length()).lookingAt()) return false;
+            if (!"error".equalsIgnoreCase(param.group(1))) continue;
+            if (error != null) return false;
+            error = param.group(2) == null ? param.group(3) : param.group(2);
+        }
+        return "invalid_token".equalsIgnoreCase(error);
+    }
+
     static final class Failure extends IOException {
         final String kind; final boolean invalidToken;
         final FailureLayers.Kind failureKind;

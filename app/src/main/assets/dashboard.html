@@ -6771,7 +6771,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         <div id="config-persistence-notice" role="status" aria-live="polite" hidden></div>
         <div id="management-quarantine-notice" hidden>
           <p role="status">检测到推理口令曾与管理凭据重合。局域网管理已暂停。请设置新的推理口令，然后在手机 App 中确认轮换管理凭据。</p>
-          <button type="button" class="btn" id="management-quarantine-rotate" onclick="window.AllInNative?.confirmManagementCredentialRotation?.()" hidden>轮换管理凭据</button>
+          <button type="button" class="btn" id="management-quarantine-rotate" onclick="if (window.AllInNative &amp;&amp; typeof window.AllInNative.confirmManagementCredentialRotation === 'function') window.AllInNative.confirmManagementCredentialRotation()" hidden>轮换管理凭据</button>
         </div>
         <div class="cred-seg" id="cred-net-seg" role="tablist" aria-label="服务地址模式" data-idx="0">
           <div class="cred-seg-slider" aria-hidden="true"></div>
@@ -15378,7 +15378,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         btn.onclick=()=>ready?checkinClaimQoder(a.accountId,a.campaignId):checkinConfirm(a.provider,a.accountId);
         row.appendChild(btn);
       } else if(!unsupported) {
-        const needsQuery=['unknown','failed','auth_required','available'].includes(a.outcome)||(['claimed','done','refreshed'].includes(a.outcome)&&a.verified!==true);
+        const needsQuery=['unknown','failed','auth_required','available'].includes(a.outcome)||(['claimed','done','refreshed'].includes(a.outcome)&&a.verified!==true)||(a.provider==='raccoon'&&a.outcome==='captcha');
         const btn=checkinText('button',needsQuery?(a.outcome==='available'?'查询额度':'查询状态'):a.provider==='loomy'?'刷新额度':a.provider==='zcode'?'领取':['claimed','done','refreshed'].includes(a.outcome)?'已签到':'签到','btn btn-outline');btn.type='button';
         const settled=['claimed','done','refreshed','running','captcha','ineligible'].includes(a.outcome),waiting=['failed','inactive'].includes(a.outcome)&&Number.isFinite(a.nextAt)&&a.nextAt>Date.now();
         btn.disabled=checkinActionBusy||!!(checkinData&&checkinData.running)||(!needsQuery&&(settled||waiting));btn.onclick=function(){if(needsQuery){checkinConfirm(a.provider,a.accountId);return;}if(a.provider==='zcode'&&!confirm('这是 ZCode 赠送套餐领取，不是普通积分签到；需要验证码时请在官方客户端完成。确认领取？'))return;checkinRun(a.provider,a.accountId);};row.appendChild(btn);

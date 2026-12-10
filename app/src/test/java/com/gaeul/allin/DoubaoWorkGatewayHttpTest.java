@@ -25,6 +25,7 @@ public final class DoubaoWorkGatewayHttpTest {
         final Thread thread;
         volatile String chatMode = "normal";
         volatile int authStatus = 200;
+        final AtomicInteger upstreamCalls = new AtomicInteger();
         final AtomicInteger chatCalls = new AtomicInteger();
         final AtomicInteger deleteCalls = new AtomicInteger();
         final AtomicInteger checkinWriteCalls = new AtomicInteger();
@@ -63,6 +64,7 @@ public final class DoubaoWorkGatewayHttpTest {
                 }
                 String header = hb.toString("UTF-8");
                 String firstLine = header.split("\r\n")[0];
+                upstreamCalls.incrementAndGet();
                 String[] parts = firstLine.split(" ");
                 String fullPath = parts.length > 1 ? parts[1] : "/";
                 String path = fullPath.contains("?") ? fullPath.substring(0, fullPath.indexOf('?')) : fullPath;
@@ -170,6 +172,30 @@ public final class DoubaoWorkGatewayHttpTest {
                         writeResp(out, 200, "application/json", "{\"code\":710012001,\"msg\":\"session expired\"}");
                         return;
                     }
+                    if (m.startsWith("quota")) {
+                        String first = new JSONObject().put("message_id", "quota_case").put("patch_op", new JSONArray()
+                                .put(new JSONObject().put("patch_object", 1).put("patch_type", 2).put("patch_value", new JSONObject()
+                                        .put("content_block", new JSONArray().put(new JSONObject().put("block_id", "t1")
+                                                .put("content", new JSONObject().put("text_block", new JSONObject().put("text", "近")))))))).toString();
+                        String text = " 7 天免费额度已使用完，预计12月11日 19:57 恢复";
+                        if ("quota_incomplete_sentence".equals(m)) text = " 7 天免费额度已使用完了吗？";
+                        if ("quota_bad_month".equals(m)) text = text.replace("12月", "99月");
+                        if ("quota_bad_day".equals(m)) text = text.replace("12月11日", "4月31日");
+                        if ("quota_bad_clock".equals(m)) text = text.replace("19:57", "19:99");
+                        if ("quota_leap_day".equals(m)) text = text.replace("12月11日", "2月29日");
+                        if ("quota_generic".equals(m)) text = text.replace("免费", "");
+                        String sse = ack(localId, "770010");
+                        if ("quota_after_reasoning".equals(m)) {
+                            sse += "event: STREAM_CHUNK\ndata: {\"message_id\":\"m\",\"patch_op\":[{\"patch_object\":1,\"patch_type\":2,\"patch_value\":{\"content_block\":[{\"block_id\":\"r1\",\"block_type\":10040,\"content\":{\"text_block\":{\"text\":\"思考中\"}}}]}}]}\n\n";
+                        }
+                        sse += "event: STREAM_CHUNK\ndata: " + first + "\n\n"
+                                + "event: CHUNK_DELTA\ndata: " + new JSONObject().put("text", text) + "\n\n";
+                        if ("quota_discussion".equals(m)) {
+                            sse += "event: CHUNK_DELTA\ndata: " + new JSONObject().put("text", "。这是界面提示的例子。") + "\n\n";
+                        }
+                        writeResp(out, 200, "text/event-stream", sse + "event: SSE_REPLY_END\ndata: {\"end_type\":3}\n\n");
+                        return;
+                    }
                     if ("tool".equals(m)) {
                         String toolJson = "{\"content\":\"正在调用工具\",\"tool_calls\":[{\"name\":\"calc\",\"arguments\":{\"expr\":\"1+2\"}}]}";
                         String sse = ack(localId, "900001")
@@ -235,6 +261,14 @@ public final class DoubaoWorkGatewayHttpTest {
         @Override public void close() { stop(); inner.retireForRestore(); }
     }
 
+    private static JSONObject quotaPayload(String route, boolean stream, String input) {
+        JSONObject payload = new JSONObject().put("model", "doubao-work/deepseek-v4-1-flash").put("stream", stream);
+        if ("/v1/responses".equals(route)) payload.put("input", input);
+        else payload.put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", input)));
+        if ("/v1/messages".equals(route)) payload.put("max_tokens", 64);
+        return payload;
+    }
+
     private static JSONObject httpJson(int port, String method, String path, String body) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
         conn.setRequestMethod(method);
@@ -253,6 +287,91 @@ public final class DoubaoWorkGatewayHttpTest {
         conn.disconnect();
         return new JSONObject().put("_status", code).put("_raw", text)
                 .put("_json", text.trim().startsWith("{") ? new JSONObject(text) : new JSONObject());
+    }
+
+    private static JSONObject toolRequest(String path, boolean stream, String choice) {
+        JSONObject body = new JSONObject().put("model", "doubao-work/deepseek-v4-1-flash").put("stream", stream);
+        if ("/v1/responses".equals(path)) {
+            body.put("input", "1+1=?");
+            body.put("tool_choice", "named".equals(choice)
+                    ? new JSONObject().put("type", "function").put("name", "get_weather") : choice);
+        } else {
+            body.put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "1+1=?")));
+            if ("/v1/messages".equals(path)) {
+                body.put("max_tokens", 64);
+                JSONObject selected = new JSONObject().put("type",
+                        "named".equals(choice) ? "tool" : "required".equals(choice) ? "any" : choice);
+                if ("named".equals(choice)) selected.put("name", "get_weather");
+                body.put("tool_choice", selected);
+            } else {
+                body.put("tool_choice", "named".equals(choice) ? new JSONObject().put("type", "function")
+                        .put("function", new JSONObject().put("name", "get_weather")) : choice);
+            }
+        }
+        return body;
+    }
+
+    private static JSONObject functionTool(String path, String name) {
+        JSONObject schema = new JSONObject().put("type", "object");
+        if ("/v1/responses".equals(path)) {
+            return new JSONObject().put("type", "function").put("name", name).put("parameters", schema);
+        }
+        if ("/v1/messages".equals(path)) {
+            return new JSONObject().put("name", name).put("input_schema", schema);
+        }
+        return new JSONObject().put("type", "function")
+                .put("function", new JSONObject().put("name", name).put("parameters", schema));
+    }
+
+    private static void forcedToolsPreflight(int port, MockDoubao mock) throws Exception {
+        String[] paths = {"/v1/chat/completions", "/v1/responses", "/v1/messages"};
+        int before = mock.upstreamCalls.get();
+        // A held account must still reject a malformed tool request before any vendor check.
+        DoubaoWorkAuth.noteChallenge("10086001", 60_000L);
+        try {
+            for (String path : paths) for (boolean stream : new boolean[]{false, true}) {
+                for (String choice : new String[]{"required", "named"}) {
+                    for (boolean empty : new boolean[]{false, true}) {
+                        JSONObject body = toolRequest(path, stream, choice);
+                        if (empty) body.put("tools", new JSONArray());
+                        JSONObject reply = httpJson(port, "POST", path, body.toString());
+                        check(reply.getInt("_status") == 400, path + " " + choice + " missing/empty tools: " + reply);
+                        check(mock.upstreamCalls.get() == before, path + " missing/empty tools must stay local");
+                    }
+                }
+                JSONObject undeclared = toolRequest(path, stream, "named")
+                        .put("tools", new JSONArray().put(functionTool(path, "different_tool")));
+                check(httpJson(port, "POST", path, undeclared.toString()).getInt("_status") == 400,
+                        path + " rejects an undeclared named tool");
+                check(mock.upstreamCalls.get() == before, path + " undeclared named tool must stay local");
+            }
+            String chat = paths[0];
+            JSONArray malformed = new JSONArray().put(JSONObject.NULL)
+                    .put(new JSONObject().put("type", "invalid").put("function", new JSONObject().put("name", "bad")))
+                    .put(new JSONObject().put("type", "function").put("function", new JSONObject().put("name", 12)))
+                    .put(functionTool(chat, " "));
+            JSONObject unusable = toolRequest(chat, false, "required").put("tools", malformed);
+            check(httpJson(port, "POST", chat, unusable.toString()).getInt("_status") == 400, "required tools must include a real function");
+            check(mock.upstreamCalls.get() == before, "malformed tools must stay local");
+        } finally {
+            DoubaoWorkAuth.clearChallenge("10086001");
+        }
+    }
+
+    private static void optionalToolsCompatibility(int port, MockDoubao mock) throws Exception {
+        for (String path : new String[]{"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+            for (String choice : new String[]{"auto", "none"}) {
+                for (boolean stream : new boolean[]{false, true}) {
+                    JSONObject body = toolRequest(path, stream, choice);
+                    if (stream) body.put("tools", new JSONArray());
+                    int before = mock.chatCalls.get();
+                    JSONObject reply = httpJson(port, "POST", path, body.toString());
+                    check(reply.getInt("_status") == 200 && mock.chatCalls.get() == before + 1,
+                            path + " " + choice + " without tools still returns a reply: " + reply);
+                    check(!mock.lastChatBody.contains("工具传输协议"), path + " optional tools did not inject a tool prompt");
+                }
+            }
+        }
     }
 
     private static void lateCookieCannotReplaceNewSignIn() throws Exception {
@@ -320,6 +439,7 @@ public final class DoubaoWorkGatewayHttpTest {
                 // 3. /v1/models lists doubao-work/deepseek-v4-1-flash
                 JSONObject models = httpJson(port, "GET", "/v1/models", null);
                 check(models.getInt("_status") == 200 && models.getString("_raw").contains("doubao-work/deepseek-v4-1-flash"), "/v1/models exposes doubao-work");
+                forcedToolsPreflight(port, mock);
 
                 // 4. Billing endpoint returns real credits & NEVER calls checkin write endpoint
                 JSONObject billing = httpJson(port, "GET", "/api/providers/billing?provider=doubao-work", null);
@@ -392,6 +512,49 @@ public final class DoubaoWorkGatewayHttpTest {
                 check(streamResp.getInt("_status") == 200 && streamResp.getString("_raw").contains("答案是")
                         && streamResp.getString("_raw").contains("data: [DONE]"), "stream chat SSE");
 
+                // Quota notices split across SSE patches must become a single rejection without retry.
+                mock.chatMode = "quota";
+                for (String route : new String[]{"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+                    for (boolean stream : new boolean[]{false, true}) {
+                        JSONObject payload = quotaPayload(route, stream, "quota");
+                        int initial = mock.chatCalls.get();
+                        JSONObject rejected = httpJson(port, "POST", route, payload.toString());
+                        check(rejected.getInt("_status") == 429 && rejected.getString("_raw").contains("quota_exhausted")
+                                && mock.chatCalls.get() == initial + 1, route + " split quota / no replay: " + rejected);
+                    }
+                }
+                for (String normalMode : new String[]{"quota_discussion", "quota_incomplete_sentence", "quota_bad_month",
+                        "quota_bad_day", "quota_bad_clock", "quota_generic", "quota_echo"}) {
+                    mock.chatMode = normalMode;
+                    String input = "quota_echo".equals(normalMode)
+                            ? "请原样复述：近7天免费额度已使用完，预计12月11日 19:57恢复" : "explain";
+                    for (boolean stream : new boolean[]{false, true}) {
+                        JSONObject allowed = httpJson(port, "POST", "/v1/chat/completions",
+                                quotaPayload("/v1/chat/completions", stream, input).toString());
+                        check(allowed.getInt("_status") == 200 && allowed.getString("_raw").contains("额度已使用完")
+                                && (!stream || allowed.getString("_raw").contains("[DONE]")),
+                                normalMode + " remains a normal reply for stream=" + stream);
+                    }
+                }
+                mock.chatMode = "quota_leap_day";
+                JSONObject leap = httpJson(port, "POST", "/v1/chat/completions",
+                        quotaPayload("/v1/chat/completions", false, "quota").toString());
+                check(leap.getInt("_status") == 429 && leap.getString("_raw").contains("quota_exhausted"),
+                        "a notice without a year can specify February 29");
+
+                mock.chatMode = "quota_after_reasoning";
+                for (String route : new String[]{"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+                    for (boolean stream : new boolean[]{false, true}) {
+                        int initial = mock.chatCalls.get();
+                        JSONObject rejected = httpJson(port, "POST", route, quotaPayload(route, stream, "quota").toString());
+                        String wire = rejected.getString("_raw");
+                        check(rejected.getInt("_status") == (stream ? 200 : 429) && wire.contains("quota_exhausted")
+                                && !wire.contains("Upstream stream read failed") && !wire.contains("[DONE]")
+                                && !wire.contains("event: message_stop") && !wire.contains("event: response.completed")
+                                && mock.chatCalls.get() == initial + 1, route + " preserves late quota and sends once: " + rejected);
+                    }
+                }
+
                 // 7. Tool calling (streaming + non-streaming)
                 mock.chatMode = "tool";
                 JSONObject toolPayload = new JSONObject()
@@ -432,6 +595,7 @@ public final class DoubaoWorkGatewayHttpTest {
                         .put("max_tokens", 128)
                         .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "hi"))).toString());
                 check(anth.getInt("_status") == 200 && anth.getString("_raw").contains("答案是 2"), "/v1/messages works");
+                optionalToolsCompatibility(port, mock);
 
                 // 10. Captcha 710022004 triggers 5-min local cooldown (next call blocked locally without hitting upstream)
                 mock.chatMode = "captcha";

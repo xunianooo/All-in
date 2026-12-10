@@ -44,6 +44,9 @@ ${back}
  check(rows.every((r,i)=>r.querySelector('.provider-logo')?.dataset.providerLogoId===state.accounts[i].provider),'each row uses its actual supplier icon');
  check(!nodes('checkin-accounts').textContent.includes('结果未确认'),'opaque unknown badge no longer appears');
  check(rows[2].querySelector('.checkin-status').textContent==='等待官方确认','unconfirmed claim stays honest');
+ const manualRaccoon=checkinRow({provider:'raccoon',name:'小浣熊',supported:true,outcome:'captcha',message:'请在官方客户端完成领取'},false);
+ check(manualRaccoon.querySelector('.checkin-result').textContent.includes('官方客户端')
+  &&manualRaccoon.querySelector('button').textContent==='查询状态'&&!manualRaccoon.querySelector('button').disabled,'Raccoon manual claim remains visible and can be reconciled');
  const cases=[
   {provider:'raccoon',phase:'status',outcome:'unknown',message:'已读取最近账单，但未找到今日签到正证；这不等于领取失败，请在官方客户端核对',badge:'暂未查到今日记录',phrase:'今天的签到奖励记录'},
   {provider:'loomy',phase:'status',outcome:'unknown',message:'已成功读取积分余额，但供应商没有独立的今日签到标记；余额不能当作签到成功证明',badge:'需到官方确认',phrase:'暂不提供今日签到状态'},
