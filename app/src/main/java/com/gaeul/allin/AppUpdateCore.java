@@ -4,11 +4,15 @@ import com.gaeul.allin.json.*;
 import java.io.*;
 import java.math.BigInteger;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Public release metadata only. Does not read, write or export gateway/account configuration. */
 final class AppUpdateCore {
     static final String API="https://api.github.com/repos/xunianooo/All-in/releases/latest";
     static final String DOWNLOAD="https://github.com/xunianooo/All-in/releases/latest";
+    static final Pattern VERSION_NAME =
+            Pattern.compile("v?([0-9]{1,16}\\.[0-9]{1,16}\\.[0-9]{1,16})(?:-test(?:-hotfix)?)?");
     static final long INTERVAL=9*60*60*1000L, ERROR_BACKOFF=15*60*1000L, MAX_BACKOFF=24*60*60*1000L;
     interface Store {JSONObject read()throws Exception;void write(JSONObject state)throws Exception;}
     interface Clock {long now();}
@@ -29,7 +33,10 @@ final class AppUpdateCore {
         try{JSONTokener t=new JSONTokener(text);Object v=t.nextValue();if(!(v instanceof JSONObject)||t.nextClean()!=0)throw new IOException("invalid metadata");return (JSONObject)v;}catch(Exception e){throw new IOException("invalid metadata");}
     }
     static String normalized(String name)throws IOException {
-        if(name==null||!name.matches("v?[0-9]{1,16}\\.[0-9]{1,16}\\.[0-9]{1,16}(?:-test)?"))throw new IOException("invalid release version");return name.replaceFirst("^v","").replaceFirst("-test$","");
+        if (name == null) throw new IOException("invalid release version");
+        Matcher version = VERSION_NAME.matcher(name);
+        if (!version.matches()) throw new IOException("invalid release version");
+        return version.group(1);
     }
     static int compareVersions(String a,String b)throws IOException {
         String[] x=normalized(a).split("\\."),y=normalized(b).split("\\.");for(int i=0;i<3;i++){int c=new BigInteger(x[i]).compareTo(new BigInteger(y[i]));if(c!=0)return c;}return 0;

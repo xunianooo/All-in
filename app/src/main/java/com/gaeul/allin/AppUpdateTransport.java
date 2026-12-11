@@ -13,7 +13,13 @@ final class AppUpdateTransport implements AppUpdateCore.Transport {
     static boolean allowed(String target,boolean redirected){
         try{URI u=new URI(target);if(!"https".equals(u.getScheme())||u.getRawUserInfo()!=null||u.getRawFragment()!=null||(u.getPort()!=-1&&u.getPort()!=443))return false;String h=u.getHost(),p=u.getRawPath();if(h==null||p==null)return false;
             if("api.github.com".equals(h))return AppUpdateCore.API.equals(target);
-            if("github.com".equals(h))return u.getRawQuery()==null&&p.matches("/xunianooo/All-in/releases/download/v?[0-9.]+(?:-test)?/update\\.json");
+            if ("github.com".equals(h)) {
+                String prefix = "/xunianooo/All-in/releases/download/";
+                String suffix = "/update.json";
+                if (u.getRawQuery() != null || !p.startsWith(prefix) || !p.endsWith(suffix)) return false;
+                String tag = p.substring(prefix.length(), p.length() - suffix.length());
+                return AppUpdateCore.VERSION_NAME.matcher(tag).matches();
+            }
             return redirected&&("release-assets.githubusercontent.com".equals(h)||"objects.githubusercontent.com".equals(h))&&p.startsWith("/");
         }catch(Exception e){return false;}
     }
