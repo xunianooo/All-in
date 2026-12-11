@@ -15,8 +15,8 @@ android {
         applicationId 'com.gaeul.allin'
         minSdk 24
         targetSdk 34
-        versionCode 274
-        versionName '1.3.4-test'
+        versionCode 277
+        versionName '1.3.4-test-hotfix'
         testInstrumentationRunner 'com.gaeul.allin.RepairInstrumentation'
     }
 

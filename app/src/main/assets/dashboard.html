@@ -10277,6 +10277,8 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       const errHtml = rk.lastError
         ? '<div class="rk-err">' + escapeHtml(String(rk.lastError)) + '</div>'
         : '';
+      const needsStop = !wdAlive && (rk.watchdogEnabled === true || rk.watchdogCleanupPending === true
+        || Number(rwd.watchdogPid) > 0);
       const wdAction = wdAlive ? 'watchdog_stop' : 'watchdog_start';
       const wdBtnClass = wdAlive ? 'is-danger' : 'is-primary';
       const wdBtnLabel = wdAlive ? '停止守护' : (rk.watchdogEnabled === true ? '重启守护' : '启动守护');
@@ -10294,7 +10296,10 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         + '<div class="rk-tier-desc">' + escapeHtml(wdDesc) + '</div></div>'
         + '<button type="button" class="rk-tier-btn ' + wdBtnClass + '" data-rk-action="' + wdAction + '"' + dis
         + ' onclick="runRootKeepAliveAction(\'' + wdAction + '\',this)">'
-        + wdBtnLabel + '</button></div>'
+        + wdBtnLabel + '</button>'
+        + (needsStop ? '<button type="button" class="rk-tier-btn is-danger" data-rk-action="watchdog_stop"' + dis
+          + ' onclick="runRootKeepAliveAction(\'watchdog_stop\',this)">停止守护</button>' : '')
+        + '</div>'
         + '<div class="rk-tier"><div class="rk-tier-body"><div class="rk-tier-name">档位 C · 开机自启模块</div>'
         + '<div class="rk-tier-desc">' + escapeHtml(modDesc) + '</div></div>'
         + '<button type="button" class="rk-tier-btn ' + (modInstalled ? 'is-danger' : '') + '" data-rk-action="' + (modInstalled ? 'module_remove' : 'module_install') + '"' + dis

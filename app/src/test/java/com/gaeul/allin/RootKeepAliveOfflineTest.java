@@ -92,6 +92,39 @@ public final class RootKeepAliveOfflineTest {
                 && script.contains("$((UP_S - STABLE_AT)) -ge 30"), "restart backoff is monotonic, bounded and resets after stable process");
         check(!script.contains("/sys/power/wake_lock"), "watchdog holds zero kernel wakelocks");
 
+        String launch = RootKeepAlive.buildWatchdogLaunchScript("/data/user/0/com.gaeul.allin/files", script);
+        String stop = RootKeepAlive.buildWatchdogStopScript("/data/user/0/com.gaeul.allin/files", 10181);
+        check(script.contains("flock -n 9") && script.indexOf("flock -n 9") < script.indexOf("echo \"$SELF_PID\" > \"$PID_FILE\""),
+                "acquire single-instance lock before publishing PID or heartbeat");
+        check(script.contains("proc_uid_is \"$1\" \"$APP_UID\"")
+                && script.contains("read -r -d '' -n 256 app_name")
+                && script.contains("find_pkg_pid \"$STABLE_PID\"")
+                && !script.contains("$(tr "), "verify exact app argv and UID without spawning tr");
+        check(launch.contains("stop_watchdogs || exit 16") && stop.contains("stop_watchdogs || exit 16")
+                && stop.contains("stop_watchdog_session \"$pid\"") && stop.contains("stop_tree \"$pid\"")
+                && !stop.contains("$(tr "), "both start and stop reclaim scoped watchdog groups or legacy trees");
+        check(stop.contains("[ \"$4\" = \"$sid\" ] && [ \"$3\" != \"$sid\" ]")
+                && stop.contains("session_has_live_process \"$sid\" || return 0"),
+                "stop includes different process groups in the verified watchdog session and confirms quiescence");
+        check(stop.contains("[ \"$script_arg\" = \"$WATCHDOG_PATH\" ]")
+                && stop.contains("proc_uid_is \"$1\" 0")
+                && !stop.contains("watchdog.lock"),
+                "scope cleanup to exact root watchdogs and preserve the lock inode");
+
+        String upgradeIdle = RootKeepAlive.buildWatchdogUpgradeScript("/data/user/0/com.gaeul.allin/files", script, false);
+        String upgradeActive = RootKeepAlive.buildWatchdogUpgradeScript("/data/user/0/com.gaeul.allin/files", script, true);
+        check(upgradeIdle.contains("stop_watchdogs || exit 16") && upgradeIdle.contains("DEPLOYED=1")
+                && !upgradeIdle.contains("setsid /system/bin/sh"),
+                "an upgrade can replace and clean up a legacy watchdog without launching it");
+        check(upgradeActive.contains("root_keepalive.desired") && upgradeActive.contains("setsid /system/bin/sh"),
+                "enabled upgrade rechecks desired state before launching");
+        check(RootKeepAlive.shouldResumeWatchdog(true, true, "1")
+                && !RootKeepAlive.shouldResumeWatchdog(true, true, "")
+                && !RootKeepAlive.shouldResumeWatchdog(true, true, "0")
+                && !RootKeepAlive.shouldResumeWatchdog(true, false, "1")
+                && !RootKeepAlive.shouldResumeWatchdog(false, true, "1"),
+                "never resume an upgrade without both settings and a positive desired marker");
+
         // 5. 档位 C：开机自启模块契约
         String prop = RootKeepAlive.buildBootModuleProp();
         String bootSvc = RootKeepAlive.buildBootModuleServiceScript("com.gaeul.allin", "/data/user/0/com.gaeul.allin/files");
