@@ -49,7 +49,7 @@ final class NativeAnthropicStream extends InputStream implements fi.iki.elonen.A
         final GatewayServer.StreamUnmask unmask;
         Block(String type, PrivacyMasker.Session session) {
             this.type = type;
-            this.unmask = new GatewayServer.StreamUnmask(session);
+            this.unmask = new GatewayServer.StreamUnmask(session, "tool_use".equals(type));
         }
     }
     NativeAnthropicStream(InputStream upstream, PrivacyMasker.Session session, Listener listener, Runnable closeAction) {

@@ -50,6 +50,22 @@ public final class NativeAnthropicStreamOfflineTest {
         check(read(stream(openWindow,null)).contains("event: error"),"context window reason with open block");
         PrivacyMasker.Session s = new PrivacyMasker.Session(); s.placeholderToReal.put("{{MASK_X}}", "restored");
         String masked = START + block(0,"{\"type\":\"text\",\"text\":\"\"}") + delta(0,"{\"type\":\"text_delta\",\"text\":\"{{MASK_\",\"extra\":1}") + delta(0,"{\"type\":\"text_delta\",\"text\":\"X}}\"}") + stop(0) + END;
+        PrivacyMasker.Session toolMask = new PrivacyMasker.Session();
+        String toolValue = "quoted\" with slash\\ and newline\n";
+        toolMask.placeholderToReal.put("{{MASK_TOOL_VALUE}}", toolValue);
+        String toolJson = START + block(0, "{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"f\",\"input\":{}}")
+                + delta(0, new JSONObject().put("type", "input_json_delta").put("partial_json", "{\"arg\":\"{{MASK_").toString())
+                + delta(0, new JSONObject().put("type", "input_json_delta").put("partial_json", "TOOL_VALUE}}\"}").toString())
+                + stop(0) + END;
+        StringBuilder argument = new StringBuilder();
+        for (String line : read(stream(toolJson, toolMask)).split("\n")) {
+            if (line.startsWith("data: ")) {
+                JSONObject frame = new JSONObject(line.substring(6));
+                JSONObject piece = frame.optJSONObject("delta");
+                if (piece != null && piece.has("partial_json")) argument.append(piece.getString("partial_json"));
+            }
+        }
+        check(toolValue.equals(new JSONObject(argument.toString()).getString("arg")), "split masked tool parameter decodes");
         String restored = read(stream(masked,s)); check(restored.contains("restored") && restored.contains("\"extra\":1") && !restored.contains("event: error"), "split placeholder");
         String isolated = START + block(0,"{\"type\":\"text\",\"text\":\"\"}") + delta(0,"{\"type\":\"text_delta\",\"text\":\"{{MASK_\"}") + block(1,"{\"type\":\"text\",\"text\":\"\"}") + delta(1,"{\"type\":\"text_delta\",\"text\":\"X}}\"}") + stop(0) + stop(1) + END;
         check(!read(stream(isolated,s)).contains("restored"), "block isolation");

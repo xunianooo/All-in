@@ -626,6 +626,20 @@ public final class QoderGatewayHttpTest {
      * receives, and the exact number of refresh tokens spent.
      */
     private static void refusalPriorityOverHttp() throws Exception {
+        for (JSONObject failure : new JSONObject[]{
+                new JSONObject().put("code", 145),
+                new JSONObject().put("code", 146),
+                new JSONObject().put("message", "Daily allowance exhausted"),
+                new JSONObject().put("message", "Billing daily count exceeded"),
+                new JSONObject().put("message", "User quota exhausted")
+        }) {
+            Case quota = new Case(q(403, failure), null, renewing(), 0L);
+            try {
+                check(quota.send().status == 429, "explicit quota denial must report 429");
+                check(quota.chat.calls.get() == 1 && quota.renewal.calls.get() == 0,
+                        "quota denial does not renew or replay");
+            } finally { quota.close(); }
+        }
         String queueState = new JSONObject().put("isQueued", true).put("retryAfterSeconds", 5).toString();
         // A queue state is read before every code, so each of these is the queue: one call, no
         // refresh, and the client is told when to come back rather than being rested or re-signed-in.
@@ -1022,6 +1036,8 @@ public final class QoderGatewayHttpTest {
         check(!QoderFailurePolicy.lapsedFailure(403, 0), "a classified 403 is never emitted, so never renews");
         check(!QoderFailurePolicy.lapsedFailure(401, 10605), "the queue code never renews");
         check(!QoderFailurePolicy.lapsedFailure(401, 110), "a quota code never renews");
+        check(!QoderFailurePolicy.lapsedFailure(401, 145) && !QoderFailurePolicy.lapsedFailure(401, 146),
+                "billing confirmation codes never renew");
         check(!QoderFailurePolicy.lapsedFailure(401, 100400), "a request's refusal never renews");
         check(!QoderFailurePolicy.lapsedFailure(502, 0), "a server fault never renews");
         check(!QoderFailurePolicy.lapsedFailure(503, 10605), "the queue answer is never renewing");

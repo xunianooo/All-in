@@ -98,6 +98,55 @@ public final class ResponsesGatewayOfflineTest {
         String split="event: response.output_text.delta\ndata: "+new JSONObject().put("type","response.output_text.delta").put("item_id","a").put("output_index",0).put("content_index",0).put("delta",first)+"\n\nevent: response.output_text.delta\ndata: "+new JSONObject().put("type","response.output_text.delta").put("item_id","a").put("output_index",0).put("content_index",0).put("delta",second)+"\n\nevent: response.output_text.done\ndata: "+new JSONObject().put("type","response.output_text.done").put("item_id","a").put("output_index",0).put("content_index",0).put("text",placeholder)+"\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
         try(Mock mock=new Mock(split,true)) { GatewayServer g=gateway(mock.server.getLocalPort(),"responses");config(g).put("privacy",new JSONObject().put("enabled",true));NanoHTTPD.Response r=g.serve(session(simple.replace("hello",plain).replace("\"input\":","\"stream\":true,\"input\":"),"secret"));String body=read(r.getData());check(body.contains(plain) && !body.contains(placeholder) && body.contains("response.completed"),"split placeholder SSE "+body); }
     }
+
+    static void responsesToolArgumentPrivacy() throws Exception {
+        String original = "quoted\" slash\\ newline\n";
+        JSONArray patterns = new JSONArray().put(java.util.regex.Pattern.quote(original));
+        JSONObject privacy = new JSONObject().put("enabled", true).put("customPatterns", patterns);
+        String placeholder = PrivacyMasker.maskText(original, new PrivacyMasker.Session(),
+                PrivacyMasker.Config.fromJson(privacy));
+        int midpoint = placeholder.length()/2;
+        String full = "{\"arg\":\"" + placeholder + "\"}";
+        JSONObject first = new JSONObject().put("type", "response.function_call_arguments.delta")
+                .put("item_id", "tool").put("delta", "{\"arg\":\"" + placeholder.substring(0, midpoint));
+        JSONObject second = new JSONObject().put("type", "response.function_call_arguments.delta")
+                .put("item_id", "tool").put("delta", placeholder.substring(midpoint) + "\"}");
+        JSONObject done = new JSONObject().put("type", "response.function_call_arguments.done").put("arguments", full);
+        JSONObject tool = new JSONObject().put("type", "function_call").put("id", "tool").put("arguments", full);
+        JSONObject complete = new JSONObject().put("type", "response.completed").put("response",
+                new JSONObject().put("status", "completed").put("output", new JSONArray().put(tool)));
+        String fixture = "data: " + first + "\n\ndata: " + second + "\n\ndata: " + done + "\n\ndata: " + complete + "\n\n";
+        try (Mock mock = new Mock(fixture, true)) {
+            GatewayServer gateway = gateway(mock.server.getLocalPort(), "responses");
+            config(gateway).put("privacy", privacy);
+            try {
+                String request = new JSONObject().put("model", "mock/m").put("input", original).put("stream", true).toString();
+                String output = read(gateway.serve(session(request, "secret")).getData());
+                StringBuilder args = new StringBuilder();
+                int completed = 0;
+                for (String line : output.split("\n")) {
+                    if (!line.startsWith("data: ")) continue;
+                    JSONObject frame = new JSONObject(line.substring(6));
+                    switch (frame.getString("type")) {
+                        case "response.function_call_arguments.delta":
+                            args.append(frame.getString("delta"));
+                            break;
+                        case "response.function_call_arguments.done":
+                            check(original.equals(new JSONObject(frame.getString("arguments")).getString("arg")), "tool done argument decodes");
+                            completed++;
+                            break;
+                        case "response.completed":
+                            String arguments = frame.getJSONObject("response").getJSONArray("output").getJSONObject(0).getString("arguments");
+                            check(original.equals(new JSONObject(arguments).getString("arg")), "completed tool item argument decodes");
+                            completed++;
+                            break;
+                    }
+                }
+                check(completed == 2 && original.equals(new JSONObject(args.toString()).getString("arg")), "split native Responses tool argument decodes");
+            } finally { gateway.stop(); }
+        }
+    }
+
     static final class CopilotMock implements AutoCloseable {
         ServerSocket server=new ServerSocket(0); Thread worker; volatile Throwable error; volatile JSONObject request; volatile String first, second, secondHeaders;
         CopilotMock(String response) throws Exception {
@@ -278,6 +327,7 @@ public final class ResponsesGatewayOfflineTest {
         String converted=read(ResponsesBridge.responsesStreamToChat(new ByteArrayInputStream(codex.getBytes(StandardCharsets.UTF_8)),"m"));check(converted.contains("tool_calls")&&converted.contains("call3")&&converted.contains("total_tokens\":7")&&converted.contains("[DONE]"),"Codex stream "+converted);
         JSONObject back=ResponsesBridge.chatToResponses(ResponsesBridge.toChat(new JSONObject("{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,eA==\"}]},{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c\",\"output\":\"ok\"}],\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{}}]}")),"m");check(back.toString().contains("input_image")&&back.toString().contains("function_call_output")&&back.getJSONArray("tools").getJSONObject(0).optString("name").equals("f"),"Codex request "+back);
         nativeCases(); crossProtocolCases();
+        responsesToolArgumentPrivacy();
         System.out.println("ResponsesGatewayOfflineTest OK");
     }
 }

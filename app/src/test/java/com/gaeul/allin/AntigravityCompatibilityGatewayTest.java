@@ -84,10 +84,35 @@ public final class AntigravityCompatibilityGatewayTest {
             } finally { g.stop(); }
         }
     }
+    static void loginCatalogOutsideLock(Path dir) throws Exception {
+        Path loginDir = Files.createDirectory(dir.resolve("login-catalog"));
+        GatewayServer gateway = server(loginDir, new Wire(""));
+        try {
+            java.lang.reflect.Method add = GatewayServer.class.getDeclaredMethod("addAntigravityAccount",
+                    JSONObject.class, String.class, AntigravityAuth.ModelsPost.class);
+            add.setAccessible(true);
+            JSONObject login = new JSONObject().put("email", "catalog@example.invalid")
+                    .put("access", "fixture-access").put("project", "fixture-project");
+            AntigravityAuth.ModelsPost post = (url, access, payload) -> {
+                check(!Thread.holdsLock(gateway), "model catalog network call does not hold the gateway lock");
+                check(new String(Files.readAllBytes(loginDir.resolve("config.json")), StandardCharsets.UTF_8)
+                        .contains("catalog@example.invalid"), "login is persisted before catalog discovery");
+                return new JSONObject().put("models", new JSONObject()
+                        .put("gemini-fixture", new JSONObject().put("displayName", "Fixture")));
+            };
+            check(!((String) add.invoke(gateway, login, "Test catalog", post)).isEmpty(), "login returns an account id");
+            check(new String(Files.readAllBytes(loginDir.resolve("config.json")), StandardCharsets.UTF_8)
+                    .contains("gemini-fixture"), "catalog metadata survives persistence");
+        } finally {
+            gateway.stop();
+        }
+    }
+
     public static void main(String[] args)throws Exception {
         Path dir=Files.createTempDirectory("antigravity56-gateway-");
         try {
             toolResultFailure(dir);
+            loginCatalogOutsideLock(dir);
             for(String mode:new String[]{"scope","region","permission"}) {
                 String msg=mode.equals("region")?"Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.":mode.equals("scope")?"Request had insufficient authentication scopes.":"Permission denied for this operation.";
                 String reason=mode.equals("scope")?"ACCESS_TOKEN_SCOPE_INSUFFICIENT":"SYNTHETIC_PERMISSION";

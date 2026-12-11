@@ -43,6 +43,10 @@ public final class ZCodeGiftPolicyHttpTest {
                     byte[] data=text.getBytes("UTF-8"); String extra="";
                     if (m.equals("busygzip") || m.equals("busytruncated")) { ByteArrayOutputStream b=new ByteArrayOutputStream(); GZIPOutputStream z=new GZIPOutputStream(b); z.write("{\"code\":3008}".getBytes("UTF-8")); z.close(); data=b.toByteArray(); if(m.equals("busytruncated")) data=java.util.Arrays.copyOf(data,data.length-4); extra="Content-Encoding: gzip\r\n"; }
                     if (m.equals("gzip")) { ByteArrayOutputStream b=new ByteArrayOutputStream(); GZIPOutputStream z=new GZIPOutputStream(b); z.write("{\"code\":3012}".getBytes("UTF-8")); z.close(); data=b.toByteArray(); extra="Content-Encoding: gzip\r\n"; }
+                    if (m.equals("empty403") || m.equals("empty429")) {
+                        status = Integer.parseInt(m.substring("empty".length()));
+                        data = new byte[0];
+                    }
                     if (m.equals("redirect")) extra+="Location: /follow\r\n";
                     if (m.equals("rate")) extra+="Retry-After: 47\r\n";
                     if (m.equals("slow")) { data="ab".getBytes("UTF-8"); extra+="Content-Type: text/event-stream\r\n"; }
@@ -73,6 +77,13 @@ public final class ZCodeGiftPolicyHttpTest {
             mode[0]="gzip"; check(ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,false).refused,"gzip");
             ZCodeGift.resetCooldownForTests(); mode[0]="huge"; check(!ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,false).refused,"truncated");
             mode[0]="redirect"; int before=calls.get(); check(ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,false).status==302 && calls.get()==before+1,"redirect");
+            for (int status : new int[]{403, 429}) {
+                mode[0] = "empty" + status;
+                int beforeEmpty = calls.get();
+                ZCodeGift.Stream empty = ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,true);
+                check(empty.status == status && empty.sent && !empty.refused && calls.get() == beforeEmpty + 1,
+                        "empty error retains its HTTP status without replay");
+            }
             mode[0]="rate"; int beforeRate=calls.get();
             ZCodeGift.Stream rate=ZCodeGift.openStream("token","device","zai","m",request,"sess",3000,false);
             check("42901".equals(rate.businessCode) && "upstream".equals(rate.source) && rate.observed,"safe numeric code and upstream source");

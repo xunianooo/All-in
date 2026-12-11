@@ -22872,10 +22872,16 @@ public class GatewayServer extends NanoHTTPD {
      */
     static final class StreamUnmask {
         private final PrivacyMasker.Session session;
+        private final boolean jsonStringContent;
         private final StringBuilder pending = new StringBuilder();
 
         StreamUnmask(PrivacyMasker.Session session) {
+            this(session, false);
+        }
+
+        StreamUnmask(PrivacyMasker.Session session, boolean jsonStringContent) {
             this.session = session;
+            this.jsonStringContent = jsonStringContent;
         }
 
         String feed(String chunk) {
@@ -22895,7 +22901,7 @@ public class GatewayServer extends NanoHTTPD {
             int readyLength = pending.length() - hold;
             String ready = pending.substring(0, readyLength);
             pending.delete(0, readyLength);
-            return PrivacyMasker.unmaskText(ready, session);
+            return jsonStringContent ? PrivacyMasker.unmaskJsonStringContent(ready, session) : PrivacyMasker.unmaskText(ready, session);
         }
 
         String flush() {
@@ -22952,7 +22958,7 @@ public class GatewayServer extends NanoHTTPD {
                     if (fn == null || !(fn.opt("arguments") instanceof String)) continue;
                     String key = ci + ":" + call.optInt("index", j);
                     StreamUnmask u = tools.get(key);
-                    if (u == null) { u = new StreamUnmask(session); tools.put(key, u); }
+                    if (u == null) { u = new StreamUnmask(session, true); tools.put(key, u); }
                     fn.put("arguments", u.feed(fn.optString("arguments")));
                 }
                 if (choice.has("finish_reason") && !choice.isNull("finish_reason")) {
@@ -23490,12 +23496,13 @@ public class GatewayServer extends NanoHTTPD {
                     int guardOutputCap=guardCfg!=null && guardCfg.enabled?guardCfg.maxOutputTokens:0;
                     anth = ZCodeAnthropic.toAnthropic(anthropicInput, autoThinking, reasoningProvider,
                             reasoningCapabilities,catalogDefault,guardOutputCap);
-                } catch (ImageContent.InvalidImage invalidImage) {
+                } catch (ImageContent.InvalidImage | ZCodeAnthropic.UndeclaredToolChoice invalid) {
                     out.ok = false;
                     out.sent = false;
                     out.localRejection = true;
                     out.status = 400;
-                    out.body = "Invalid or unsupported image content";
+                    out.body = invalid instanceof ImageContent.InvalidImage
+                            ? "Invalid or unsupported image content" : invalid.getMessage();
                     out.response = errorResponse(400, out.body);
                     return out;
                 }
@@ -27076,12 +27083,33 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     static Object unmaskJson(Object value, PrivacyMasker.Session mask) throws Exception {
-        if(value instanceof String) return PrivacyMasker.unmaskText((String)value,mask);
-        if(value instanceof JSONObject) {
-            JSONObject object=(JSONObject)value; java.util.Iterator<String> keys=object.keys();
-            while(keys.hasNext()) { String key=keys.next(); object.put(key,unmaskJson(object.opt(key),mask)); }
-        } else if(value instanceof JSONArray) {
-            JSONArray array=(JSONArray)value; for(int i=0;i<array.length();i++) array.put(i,unmaskJson(array.opt(i),mask));
+        return unmaskJson(value, mask, false, false);
+    }
+
+    private static Object unmaskJson(Object value, PrivacyMasker.Session mask,
+                                     boolean responsesStream, boolean deltaAlreadyRestored) throws Exception {
+        if (value instanceof String) return PrivacyMasker.unmaskText((String)value, mask);
+        if (value instanceof JSONObject) {
+            JSONObject object = (JSONObject)value;
+            String type = object.optString("type");
+            boolean serializedArguments = responsesStream
+                    && ("function_call".equals(type) || "response.function_call_arguments.done".equals(type));
+            Iterator<String> keys = object.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                if (deltaAlreadyRestored && "delta".equals(key)) continue;
+                Object child = object.opt(key);
+                if (serializedArguments && "arguments".equals(key) && child instanceof String) {
+                    object.put(key, PrivacyMasker.unmaskJsonStringContent((String)child, mask));
+                } else {
+                    object.put(key, unmaskJson(child, mask, responsesStream, false));
+                }
+            }
+        } else if (value instanceof JSONArray) {
+            JSONArray array = (JSONArray)value;
+            for (int i = 0; i < array.length(); i++) {
+                array.put(i, unmaskJson(array.opt(i), mask, responsesStream, false));
+            }
         }
         return value;
     }
@@ -27339,7 +27367,6 @@ public class GatewayServer extends NanoHTTPD {
             String failure(String message) throws Exception {
                 JSONObject r=lastResponse==null?new JSONObject().put("object","response").put("output",new JSONArray()):new JSONObject(lastResponse.toString());
                 r.put("status","failed").put("error",new JSONObject().put("code","upstream_stream_error").put("message",message));
-                unmaskJson(r,mask);
                 JSONObject failed=new JSONObject().put("type","response.failed").put("response",r);
                 if(lastSequence>=0) failed.put("sequence_number",lastSequence+1);
                 return "event: response.failed\ndata: "+failed.toString()+"\n\n";
@@ -27392,7 +27419,7 @@ public class GatewayServer extends NanoHTTPD {
                             recordRowSseEvent(row, type);
                             JSONObject response=event.optJSONObject("response");
                             if(response!=null && clientModel!=null && response.has("model")) response.put("model",clientModel);
-                            if(response!=null) { lastResponse=response; JSONObject usage=response.optJSONObject("usage"); if(row!=null && usage!=null)synchronized(this){if(!closed)absorbUsage(row,usage);} }
+                            if(response!=null) { JSONObject usage=response.optJSONObject("usage"); if(row!=null && usage!=null)synchronized(this){if(!closed)absorbUsage(row,usage);} }
                             if("error".equals(type)) {
                                 if (StreamFailureStatus.rateLimited(StreamFailureStatus.detail(event))) terminalErrorStatus=429;
                                 recordRowSseTerminal(row, false);
@@ -27418,13 +27445,19 @@ public class GatewayServer extends NanoHTTPD {
                                     row.bridgeStatus = "native";
                                 }
                             }
-                            if(event.opt("delta") instanceof String) {
+                            boolean hasStringDelta = event.opt("delta") instanceof String;
+                            if(hasStringDelta) {
                                 String key=type+":"+event.optString("item_id","")+":"+event.optInt("output_index",0)+":"+event.optInt("content_index",event.optInt("summary_index",0));
-                                StreamUnmask unmask=deltas.get(key); if(unmask==null) { unmask=new StreamUnmask(mask); deltas.put(key,unmask); }
+                                StreamUnmask unmask=deltas.get(key); if(unmask==null) {
+                                    unmask=new StreamUnmask(mask, "response.function_call_arguments.delta".equals(type));
+                                    deltas.put(key,unmask);
+                                }
                                 deltaTemplates.put(key,new JSONObject(event.toString()));
                                 String delta=unmask.feed(event.getString("delta")); event.put("delta",delta);
                             }
-                            unmaskJson(event,mask);
+                            unmaskJson(event, mask, true,
+                                    hasStringDelta && "response.function_call_arguments.delta".equals(type));
+                            if (response != null) lastResponse = response;
                             StreamLoopGuard.Trip loopTrip = (!"error".equals(type) && !terminal) ? loopGuard.feedSseJson(event) : null;
                             if (loopTrip != null) {
                                 ended=true; terminal=false;
@@ -29598,8 +29631,31 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
-    /** 把 Antigravity 账号写进供应商池（同邮箱覆盖，不重复堆） */
-    private synchronized String addAntigravityAccount(JSONObject info, String accName) {
+    /** Persist the one-shot login before pulling the model catalog. */
+    private String addAntigravityAccount(JSONObject info, String accName) {
+        return addAntigravityAccount(info, accName, null);
+    }
+
+    private String addAntigravityAccount(JSONObject info, String accName, AntigravityAuth.ModelsPost modelsPost) {
+        JSONObject saved = saveAntigravityLogin(info, accName);
+        JSONObject enriched = new JSONObject(saved.toString());
+        JSONArray models = null;
+        try {
+            String access = storedAccess(enriched);
+            String project = AntigravityAuth.ensureProject(enriched, access);
+            models = AntigravityAuth.fetchModels(enriched, access, project, modelsPost);
+        } catch (Exception ignored) {
+            // A catalog failure does not undo a successfully saved login.
+        }
+        try {
+            saveAntigravityLoginCatalog(saved, enriched, models);
+        } catch (Exception failure) {
+            logException("addAntigravityCatalog", failure);
+        }
+        return saved.optString("id");
+    }
+
+    private synchronized JSONObject saveAntigravityLogin(JSONObject info, String accName) {
         try {
             // Preserve the existing one-shot-login recovery contract: a failed disk location
             // must not discard the newly exchanged credential held by the login flow.
@@ -29695,34 +29751,6 @@ public class GatewayServer extends NanoHTTPD {
                 if (!exists) keys.put(tok);
             }
 
-            // 顺手拉一次模型清单（失败不影响入池）
-            try {
-                String access = storedAccess(targetAcc);
-                String project = AntigravityAuth.ensureProject(targetAcc, access);
-                JSONArray models = AntigravityAuth.fetchModels(targetAcc, access, project);
-                JSONArray ids = new JSONArray();
-                JSONObject meta = ap.optJSONObject("modelMeta");
-                if (meta == null) meta = new JSONObject();
-                for (int i = 0; i < models.length(); i++) {
-                    JSONObject mo = models.optJSONObject(i);
-                    if (mo == null) continue;
-                    String id = mo.optString("id", "");
-                    if (id.isEmpty()) continue;
-                    ids.put(id);
-                    JSONObject m = new JSONObject();
-                    m.put("name", mo.optString("name", id));
-                    if (mo.has("context")) m.put("context", mo.optInt("context", 0));
-                    if (mo.has("output")) m.put("output", mo.optInt("output", 0));
-                    if (mo.has("remaining")) m.put("remaining", mo.optDouble("remaining", -1));
-                    meta.put(id, m);
-                }
-                if (ids.length() > 0) {
-                    ap.put("models", ids);
-                    ap.put("modelMeta", meta);
-                }
-            } catch (Throwable ignored) {
-            }
-
             // The one-shot login has already been spent by now: a save that did not land must be
             // reported, never returned as an account id the caller can celebrate.
             if (!saveConfig(staged)) throw new IOException("配置保存失败，Antigravity 账号未加入账号池");
@@ -29735,12 +29763,51 @@ public class GatewayServer extends NanoHTTPD {
             if (accId != null && !accId.trim().isEmpty()) {
                 accountRestStore().clear("antigravity", accId.trim());
             }
-            return accId;
+            return new JSONObject(targetAcc.toString());
         } catch (Exception e) {
             logException("addAntigravityAccount",e);
             throw new RuntimeException("写入 Antigravity 账号失败: " + e.getMessage(), e);
         }
     }
+
+    private synchronized void saveAntigravityLoginCatalog(JSONObject saved, JSONObject enriched,
+                                                           JSONArray models) throws Exception {
+        JSONObject staged = new JSONObject(configJson.toString());
+        JSONObject provider = findProviderById(staged.optJSONArray("providers"), "antigravity");
+        if (provider == null) return;
+        JSONObject current = findAccountById(provider.optJSONArray("accounts"), saved.optString("id"));
+        // A concurrent account edit, refresh, or removal takes precedence over the network result.
+        if (current == null || !jsonEquivalent(saved, current)) return;
+        boolean changed = false;
+        for (String key : new String[]{"project", "tier", "paidTier", "plan"}) {
+            if (!enriched.optString(key).equals(saved.optString(key))) {
+                current.put(key, enriched.opt(key));
+                changed = true;
+            }
+        }
+        JSONArray ids = new JSONArray();
+        JSONObject meta = provider.optJSONObject("modelMeta");
+        if (meta == null) meta = new JSONObject();
+        for (int i = 0; models != null && i < models.length(); i++) {
+            JSONObject model = models.optJSONObject(i);
+            if (model == null) continue;
+            String id = model.optString("id");
+            if (id.isEmpty()) continue;
+            ids.put(id);
+            JSONObject entry = new JSONObject().put("name", model.optString("name", id));
+            if (model.has("context")) entry.put("context", model.optInt("context"));
+            if (model.has("output")) entry.put("output", model.optInt("output"));
+            if (model.has("remaining")) entry.put("remaining", model.optDouble("remaining", -1));
+            meta.put(id, entry);
+        }
+        if (ids.length() > 0) {
+            provider.put("models", ids);
+            provider.put("modelMeta", meta);
+            changed = true;
+        }
+        if (changed) saveConfig(staged);
+    }
+
 
     static final String LOOPBACK_CALLBACK_HOST = "127.0.0.1";
     static final int CODEX_LOOPBACK_CALLBACK_PORT = 1455;
