@@ -41,6 +41,9 @@ public final class RootKeepAlive {
     private static final String GATEWAY_DESIRED_FILE = "root_gateway.desired";
     private static final String PID_FILE = "root_watchdog.pid";
     private static final String STATE_FILE = "root_watchdog_state.json";
+    private static final String WATCHDOG_SCHEMA_PREF = "watchdogSchema";
+    private static final int WATCHDOG_SCHEMA = 3;
+    private static final long WATCHDOG_UPGRADE_TIMEOUT_MS = 6500L;
     static final String ROOT_SCRIPT_DIR = "/data/adb/allin-keepalive";
     static final String ROOT_PID_FILE = ROOT_SCRIPT_DIR + "/" + PID_FILE;
     static final String BOOT_MODULE_DIR = "/data/adb/modules/allin-keepalive";
@@ -167,6 +170,116 @@ public final class RootKeepAlive {
      * 4) 进程被杀后带 15s 冷却用 am start-foreground-service 秒拉活；
      * 5) 零内核 WakeLock + 纯内置 read 巡检 + 原子状态文件（chown 为 App UID，无需 HTTP 密钥）。
      */
+    private static final String PROC_UID_SCRIPT =
+                "proc_uid_is() {\n"
+                + "  while read -r key real effective rest; do\n"
+                + "    [ \"$key\" = Uid: ] || continue\n"
+                + "    [ \"$real\" = \"$2\" ] && [ \"$effective\" = \"$2\" ]\n"
+                + "    return\n"
+                + "  done 2>/dev/null < \"/proc/$1/status\"\n"
+                + "  return 1\n"
+                + "}\n";
+
+    // mksh's bounded read can consume buffered bytes past NUL. Only bound the last field.
+    private static final String WATCHDOG_IDENTITY_SCRIPT = PROC_UID_SCRIPT
+                + "is_watchdog() {\n"
+                + "  case \"$1\" in ''|0|1|*[!0-9]*) return 1 ;; esac\n"
+                + "  proc_uid_is \"$1\" 0 || return 1\n"
+                + "  {\n"
+                + "    IFS= read -r -d '' executable &&\n"
+                + "    IFS= read -r -d '' -n 256 script_arg\n"
+                + "  } 2>/dev/null < \"/proc/$1/cmdline\" || return 1\n"
+                + "  case \"$executable\" in /system/bin/sh|sh) ;; *) return 1 ;; esac\n"
+                + "  [ \"$script_arg\" = \"$WATCHDOG_PATH\" ] ||\n"
+                + "    { [ -n \"$LEGACY_PATH\" ] && [ \"$script_arg\" = \"$LEGACY_PATH\" ]; }\n"
+                + "}\n";
+
+    private static final String STOP_WATCHDOGS_SCRIPT =
+                "stop_tree() {\n"
+                + "  typeset parent=\"$1\" candidate key ppid rest failed=0\n"
+                + "  # Keep the parent frozen while its children are identified and stopped.\n"
+                + "  kill -STOP \"$parent\" 2>/dev/null || { [ ! -d \"/proc/$parent\" ]; return; }\n"
+                + "  for candidate in /proc/[0-9]*; do\n"
+                + "    [ \"${candidate#/proc/}\" != \"$parent\" ] || continue\n"
+                + "    while read -r key ppid rest; do\n"
+                + "      [ \"$key\" = PPid: ] || continue\n"
+                + "      if [ \"$ppid\" = \"$parent\" ]; then stop_tree \"${candidate#/proc/}\" || failed=1; fi\n"
+                + "      break\n"
+                + "    done 2>/dev/null < \"$candidate/status\"\n"
+                + "  done\n"
+                + "  kill -KILL \"$parent\" 2>/dev/null || [ ! -d \"/proc/$parent\" ] || return 1\n"
+                + "  [ \"$failed\" = 0 ]\n"
+                + "}\n"
+                + "session_has_live_process() {\n"
+                + "  typeset sid=\"$1\" entry stat\n"
+                + "  for entry in /proc/[0-9]*/stat; do\n"
+                + "    IFS= read -r stat 2>/dev/null < \"$entry\" || continue\n"
+                + "    set -- ${stat##*) }\n"
+                + "    [ \"$4\" = \"$sid\" ] && [ \"$1\" != Z ] && return 0\n"
+                + "  done\n"
+                + "  return 1\n"
+                + "}\n"
+                + "stop_watchdog_session() {\n"
+                + "  typeset sid=\"$1\" entry stat remaining attempt=0\n"
+                + "  # Freeze the leader group before sweeping other groups (e.g. legacy timeout).\n"
+                + "  kill -STOP -- \"-$sid\" 2>/dev/null || { ! is_watchdog \"$sid\"; return; }\n"
+                + "  while [ \"$attempt\" -lt 10 ]; do\n"
+                + "    remaining=0\n"
+                + "    for entry in /proc/[0-9]*; do\n"
+                + "      IFS= read -r stat 2>/dev/null < \"$entry/stat\" || continue\n"
+                + "      set -- ${stat##*) }\n"
+                + "      [ \"$4\" = \"$sid\" ] && [ \"$3\" != \"$sid\" ] && [ \"$1\" != Z ] || continue\n"
+                + "      remaining=1\n"
+                + "      kill -KILL \"${entry#/proc/}\" 2>/dev/null || true\n"
+                + "    done\n"
+                + "    [ \"$remaining\" = 0 ] && break\n"
+                + "    attempt=$((attempt + 1))\n"
+                + "    sleep 0.2\n"
+                + "  done\n"
+                + "  kill -KILL -- \"-$sid\" 2>/dev/null || ! is_watchdog \"$sid\" || return 1\n"
+                + "  attempt=0\n"
+                + "  while [ \"$attempt\" -lt 10 ]; do\n"
+                + "    session_has_live_process \"$sid\" || return 0\n"
+                + "    attempt=$((attempt + 1))\n"
+                + "    sleep 0.2\n"
+                + "  done\n"
+                + "  return 1\n"
+                + "}\n"
+                + "stop_watchdogs() {\n"
+                + "  typeset candidate pid stat remaining attempt\n"
+                + "  for candidate in /proc/[0-9]*; do\n"
+                + "    pid=${candidate#/proc/}\n"
+                + "    is_watchdog \"$pid\" || continue\n"
+                + "    IFS= read -r stat 2>/dev/null < \"$candidate/stat\" || continue\n"
+                + "    set -- ${stat##*) }\n"
+                + "    is_watchdog \"$pid\" || continue\n"
+                + "    # setsid launches give the watchdog a dedicated session.\n"
+                + "    if [ \"$3\" = \"$pid\" ] && [ \"$4\" = \"$pid\" ]; then\n"
+                + "      stop_watchdog_session \"$pid\" || return 1\n"
+                + "    else\n"
+                + "      # Older nohup launches can share a group with unrelated processes.\n"
+                + "      stop_tree \"$pid\" || return 1\n"
+                + "    fi\n"
+                + "  done\n"
+                + "  attempt=0\n"
+                + "  while [ \"$attempt\" -lt 10 ]; do\n"
+                + "    remaining=0\n"
+                + "    for candidate in /proc/[0-9]*; do\n"
+                + "      if is_watchdog \"${candidate#/proc/}\"; then remaining=1; break; fi\n"
+                + "    done\n"
+                + "    [ \"$remaining\" = 0 ] && return 0\n"
+                + "    attempt=$((attempt + 1))\n"
+                + "    sleep 0.2\n"
+                + "  done\n"
+                + "  return 1\n"
+                + "}\n";
+
+    private static String watchdogProcessScript(String legacyPath) {
+        return "WATCHDOG_PATH='" + ROOT_SCRIPT_DIR + "/" + SCRIPT_NAME + "'\n"
+                + "LEGACY_PATH='" + legacyPath + "'\n"
+                + WATCHDOG_IDENTITY_SCRIPT;
+    }
+
     static String buildWatchdogScript(String pkg, int appUid, String filesDirPath) {
         String p = validatePackageName(pkg);
         int uid = validateUid(appUid);
@@ -187,19 +300,22 @@ public final class RootKeepAlive {
         sb.append("  [ -w \"$cg\" ] && echo \"$SELF_PID\" > \"$cg\" 2>/dev/null\n");
         sb.append("done\n");
         sb.append("\n");
-        sb.append("# 2. Single-instance guard: stop older watchdog if present\n");
-        sb.append("if [ -f \"$PID_FILE\" ] && [ ! -L \"$PID_FILE\" ]; then\n");
-        sb.append("  OLD_PID=$(cat \"$PID_FILE\" 2>/dev/null)\n");
-        sb.append("  case \"$OLD_PID\" in ''|*[!0-9]*) OLD_PID='' ;; esac\n");
-        sb.append("  if [ -n \"$OLD_PID\" ] && [ \"$OLD_PID\" != \"$SELF_PID\" ] && [ -d \"/proc/$OLD_PID\" ]; then\n");
-        sb.append("    OLD_CMD=$(tr '\\0' ' ' < \"/proc/$OLD_PID/cmdline\" 2>/dev/null)\n");
-        sb.append("    case \"$OLD_CMD\" in *root_keepalive_watchdog.sh*) kill \"$OLD_PID\" 2>/dev/null ;; esac\n");
-        sb.append("  fi\n");
+        sb.append("# Keep the lock on one persistent inode across start, stop and upgrades.\n");
+        sb.append("[ \"$(cat \"$DESIRED_FILE\" 2>/dev/null)\" = '1' ] || exit 0\n");
+        sb.append("LOCK_FILE=\"${PID_FILE%/*}/watchdog.lock\"\n");
+        sb.append("[ ! -L \"$LOCK_FILE\" ] || exit 1\n");
+        sb.append("umask 077\n");
+        sb.append("exec 9>> \"$LOCK_FILE\" || exit 1\n");
+        sb.append("if command -v flock >/dev/null 2>&1; then\n");
+        sb.append("  flock -n 9 9>&9 || exit 0\n");
+        sb.append("elif command -v busybox >/dev/null 2>&1; then\n");
+        sb.append("  busybox flock -n 9 9>&9 || exit 0\n");
+        sb.append("else\n");
+        sb.append("  exit 1\n");
         sb.append("fi\n");
-        sb.append("[ ! -L \"$PID_FILE\" ] || rm -f \"$PID_FILE\" 2>/dev/null || true\n");
-        sb.append("echo \"$SELF_PID\" > \"$PID_FILE\" 2>/dev/null\n");
-        sb.append("chown 0:0 \"$PID_FILE\" 2>/dev/null || true\n");
-        sb.append("chmod 0600 \"$PID_FILE\" 2>/dev/null || true\n");
+        sb.append("[ \"$(cat \"$DESIRED_FILE\" 2>/dev/null)\" = '1' ] || exit 0\n");
+        sb.append("[ ! -L \"$PID_FILE\" ] || exit 1\n");
+        sb.append("echo \"$SELF_PID\" > \"$PID_FILE\" || exit 1\n");
         sb.append("\n");
         sb.append("UNFREEZE_COUNT=0\n");
         sb.append("REVIVE_COUNT=0\n");
@@ -237,21 +353,18 @@ public final class RootKeepAlive {
         sb.append("  fi\n");
         sb.append("}\n");
         sb.append("\n");
+        sb.append(PROC_UID_SCRIPT);
+        sb.append("is_app_pid() {\n");
+        sb.append("  proc_uid_is \"$1\" \"$APP_UID\" || return 1\n");
+        sb.append("  IFS= read -r -d '' -n 256 app_name 2>/dev/null < \"/proc/$1/cmdline\" &&\n");
+        sb.append("    [ \"$app_name\" = \"$PKG\" ]\n");
+        sb.append("}\n");
         sb.append("find_pkg_pid() {\n");
+        sb.append("  if [ -n \"$1\" ] && is_app_pid \"$1\"; then printf '%s\\n' \"$1\"; return; fi\n");
+        sb.append("  # The steady-state path reads only the last verified PID. Probe only on change.\n");
         sb.append("  for d in /proc/[0-9]*; do\n");
-        sb.append("    [ -r \"$d/cmdline\" ] || continue\n");
-        sb.append("    CMD=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null)\n");
-        sb.append("    case \"$CMD\" in\n");
-        sb.append("      \"$PKG\"|\"$PKG \"*)\n");
-        sb.append("        if [ -r \"$d/status\" ]; then\n");
-        sb.append("          PUID=''\n");
-        sb.append("          while read -r SK SV SREST; do\n");
-        sb.append("            if [ \"$SK\" = 'Uid:' ]; then PUID=\"$SV\"; break; fi\n");
-        sb.append("          done < \"$d/status\"\n");
-        sb.append("          [ -n \"$PUID\" ] && [ \"$PUID\" != \"$APP_UID\" ] && continue\n");
-        sb.append("        fi\n");
-        sb.append("        echo \"${d#/proc/}\"; return 0 ;;\n");
-        sb.append("    esac\n");
+        sb.append("    pid=${d#/proc/}\n");
+        sb.append("    if is_app_pid \"$pid\"; then printf '%s\\n' \"$pid\"; return; fi\n");
         sb.append("  done\n");
         sb.append("  return 1\n");
         sb.append("}\n");
@@ -320,7 +433,7 @@ public final class RootKeepAlive {
         sb.append("    write_state ''\n");
         sb.append("    exit 0\n");
         sb.append("  fi\n");
-        sb.append("  CUR_PID=$(find_pkg_pid)\n");
+        sb.append("  CUR_PID=$(find_pkg_pid \"$STABLE_PID\")\n");
         sb.append("  NOW_S=$(now_sec)\n");
         sb.append("  read -r UPTIME UNUSED < /proc/uptime\n");
         sb.append("  UP_S=${UPTIME%%.*}\n");
@@ -502,6 +615,70 @@ public final class RootKeepAlive {
         return app.getFilesDir();
     }
 
+    static boolean needsWatchdogUpgrade(Context c) {
+        SharedPreferences p = prefs(c);
+        File dir = filesDir(c);
+        return p.getBoolean("rootGranted", false) && p.getInt(WATCHDOG_SCHEMA_PREF, 0) < WATCHDOG_SCHEMA
+                && (p.getBoolean("watchdogEnabled", false) || p.getBoolean("bootModuleInstalled", false)
+                || "1".equals(readSmallText(new File(dir, DESIRED_FILE), 8).trim()) || new File(dir, STATE_FILE).isFile()
+                || new File(dir, SCRIPT_NAME).isFile());
+    }
+
+    static void upgradeWatchdogAsync(Context c, Runnable finished) {
+        Context app = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+        try {
+            DESIRED_EXECUTOR.execute(() -> {
+                try {
+                    if (!SU_LOCK.tryLock()) return;
+                    try {
+                        if (!needsWatchdogUpgrade(app)) return;
+                        SharedPreferences p = prefs(app);
+                        if (finished == null && p.getBoolean("watchdogCleanupPending", false)) return;
+                        File dir = filesDir(app);
+                        String path = validateFilesDirPath(dir.getAbsolutePath());
+                        String pkg = app.getPackageName();
+                        String script = buildWatchdogScript(pkg, Process.myUid(), path);
+                        boolean gatewayEnabled = GatewayService.isGatewayEnabled(app);
+                        boolean enabled = p.getBoolean("watchdogEnabled", false);
+                        String desired = readSmallText(new File(dir, DESIRED_FILE), 8).trim();
+                        boolean resume = shouldResumeWatchdog(enabled, gatewayEnabled, desired);
+                        if (enabled && gatewayEnabled && !resume) {
+                            // A missing/disabled legacy marker must not be recreated as enabled by startup.
+                            p.edit().putBoolean("watchdogEnabled", false).commit();
+                        }
+                        boolean desiredSaved = true;
+                        if (!resume) {
+                            try { writeDesiredFile(dir, false); }
+                            catch (IOException e) { desiredSaved = false; }
+                        }
+                        ExecResult result = shellRunner.runRoot(buildWatchdogUpgradeScript(path, script, resume),
+                                WATCHDOG_UPGRADE_TIMEOUT_MS);
+                        boolean started = parseLiveWatchdogPid(result.stdout) > 0;
+                        boolean ready = desiredSaved && result.ok() && (started || result.stdout.contains("DEPLOYED=1"));
+                        SharedPreferences.Editor editor = p.edit().putBoolean("watchdogCleanupPending", !ready);
+                        if (ready) {
+                            editor.putInt(WATCHDOG_SCHEMA_PREF, WATCHDOG_SCHEMA).putString("lastError", "");
+                            if (!started) markWatchdogStoppedState(dir, pkg);
+                        } else {
+                            editor.putString("lastError", "升级后未能确认旧 Root 守护已清理。请检查 Root 授权，再停止或重启守护。");
+                        }
+                        editor.commit();
+                    } finally {
+                        SU_LOCK.unlock();
+                    }
+                } finally {
+                    if (finished != null) finished.run();
+                }
+            });
+        } catch (RuntimeException e) {
+            if (finished != null) finished.run();
+        }
+    }
+
+    static boolean shouldResumeWatchdog(boolean watchdogEnabled, boolean gatewayEnabled, String desired) {
+        return watchdogEnabled && gatewayEnabled && "1".equals(desired);
+    }
+
     static void syncDesiredState(Context c, boolean gatewayEnabled) {
         if (c == null) return;
         final Context app = c.getApplicationContext() != null ? c.getApplicationContext() : c;
@@ -620,6 +797,7 @@ public final class RootKeepAlive {
             out.put("lastError", p.getString("lastError", ""));
             out.put("whitelistAppliedAt", p.getLong("whitelistAppliedAt", 0L));
             out.put("watchdogEnabled", p.getBoolean("watchdogEnabled", false));
+            out.put("watchdogCleanupPending", p.getBoolean("watchdogCleanupPending", false));
             out.put("bootModuleInstalled", p.getBoolean("bootModuleInstalled", false));
             out.put("watchdog", wd);
             out.put("watchdogAlive", wd.optBoolean("alive", false));
@@ -669,17 +847,14 @@ public final class RootKeepAlive {
         if (c == null) return res;
         String pkg = validatePackageName(c.getPackageName());
         validateFilesDirPath(filesDir(c).getAbsolutePath());
-        String cmd = "echo \"UID=$(id -u 2>/dev/null)\"\n"
+        String cmd = watchdogProcessScript("") + "echo \"UID=$(id -u 2>/dev/null)\"\n"
                 + "echo \"SUVER=$(su -v 2>/dev/null || su -V 2>/dev/null || echo generic)\"\n"
                 + "if [ -f '" + BOOT_MODULE_DIR + "/service.sh' ]; then echo 'MOD=1'; else echo 'MOD=0'; fi\n"
                 + "WPID_OUT=0\n"
                 + "if [ -f '" + ROOT_PID_FILE + "' ] && [ ! -L '" + ROOT_PID_FILE + "' ]; then\n"
                 + "  WP=$(cat '" + ROOT_PID_FILE + "' 2>/dev/null)\n"
                 + "  case \"$WP\" in ''|*[!0-9]*) WP='' ;; esac\n"
-                + "  if [ -n \"$WP\" ] && [ -d \"/proc/$WP\" ]; then\n"
-                + "    WCMD=$(tr '\\0' ' ' < \"/proc/$WP/cmdline\" 2>/dev/null)\n"
-                + "    case \"$WCMD\" in *root_keepalive_watchdog.sh*) WPID_OUT=\"$WP\" ;; esac\n"
-                + "  fi\n"
+                + "  if is_watchdog \"$WP\"; then WPID_OUT=\"$WP\"; fi\n"
                 + "fi\n"
                 + "echo \"WPID=$WPID_OUT\"\n";
         ExecResult r = shellRunner.runRoot(cmd, SU_INTERACTIVE_TIMEOUT_MS);
@@ -828,34 +1003,14 @@ public final class RootKeepAlive {
             } catch (Throwable ignored) { }
             return res;
         }
-        String rootScriptPath = ROOT_SCRIPT_DIR + "/" + SCRIPT_NAME;
-        String launch = "(mkdir -p '" + ROOT_SCRIPT_DIR + "' && chown 0:0 '" + ROOT_SCRIPT_DIR + "' && chmod 0700 '" + ROOT_SCRIPT_DIR + "') || exit 11\n"
-                + "rm -f '" + rootScriptPath + ".tmp' 2>/dev/null || true\n"
-                + "cat <<'ALLIN_EOF_WD' > '" + rootScriptPath + ".tmp' || exit 12\n"
-                + script
-                + "ALLIN_EOF_WD\n"
-                + "(chown 0:0 '" + rootScriptPath + ".tmp' && chmod 0700 '" + rootScriptPath + ".tmp' && mv -f '" + rootScriptPath + ".tmp' '" + rootScriptPath + "') || exit 13\n"
-                + "rm -f '" + dirPath + "/" + SCRIPT_NAME + "' '" + dirPath + "/" + SCRIPT_NAME + ".tmp' '" + dirPath + "/" + PID_FILE + "' 2>/dev/null || true\n"
-                + "if command -v setsid >/dev/null 2>&1; then\n"
-                + "  (setsid /system/bin/sh '" + rootScriptPath + "' </dev/null >/dev/null 2>&1 &)\n"
-                + "else\n"
-                + "  (nohup /system/bin/sh '" + rootScriptPath + "' </dev/null >/dev/null 2>&1 &)\n"
-                + "fi\n"
-                + "sleep 1\n"
-                + "if [ -f '" + ROOT_PID_FILE + "' ] && [ ! -L '" + ROOT_PID_FILE + "' ]; then\n"
-                + "  WP=$(cat '" + ROOT_PID_FILE + "' 2>/dev/null)\n"
-                + "  case \"$WP\" in ''|*[!0-9]*) WP='' ;; esac\n"
-                + "  if [ -n \"$WP\" ] && [ -d \"/proc/$WP\" ]; then\n"
-                + "    WCMD=$(tr '\\0' ' ' < \"/proc/$WP/cmdline\" 2>/dev/null)\n"
-                + "    case \"$WCMD\" in *root_keepalive_watchdog.sh*) echo \"WPID=$WP\" ;; esac\n"
-                + "  fi\n"
-                + "fi\n";
+        String launch = buildWatchdogLaunchScript(dirPath, script);
         ExecResult r = shellRunner.runRoot(launch, timeoutMs);
         boolean hasLivePid = parseLiveWatchdogPid(r.stdout) > 0;
         boolean ok = r.ok() && hasLivePid;
         if (ok) {
             prefs(c).edit().putBoolean("probed", true).putBoolean("rootGranted", true)
-                    .putBoolean("suFound", true).putString("lastError", "").commit();
+                    .putBoolean("suFound", true).putString("lastError", "")
+                    .putInt(WATCHDOG_SCHEMA_PREF, WATCHDOG_SCHEMA).putBoolean("watchdogCleanupPending", false).commit();
         } else {
             String err = r.ok() && !hasLivePid
                     ? "Root 守护启动后未检测到存活进程（请确认设备支持 setsid/nohup 且网关已开启）"
@@ -870,6 +1025,49 @@ public final class RootKeepAlive {
         } catch (Throwable ignored) { }
         return res;
     }
+
+    static String buildWatchdogLaunchScript(String dirPath, String script) {
+        return buildWatchdogDeployScript(dirPath, script) + WATCHDOG_LAUNCH_SCRIPT;
+    }
+
+    static String buildWatchdogUpgradeScript(String dirPath, String script, boolean resume) {
+        String deploy = buildWatchdogDeployScript(dirPath, script);
+        if (!resume) return deploy + "rm -f '" + ROOT_PID_FILE + "' || exit 16\n"
+                + "echo 'DEPLOYED=1'\n";
+        // Recheck on the device after cleanup in case the gateway was just switched off.
+        return deploy
+                + "if [ \"$(cat '" + dirPath + "/" + DESIRED_FILE + "' 2>/dev/null)\" != 1 ]; then\n"
+                + "  echo 'DEPLOYED=1'; exit 0\n"
+                + "fi\n" + WATCHDOG_LAUNCH_SCRIPT;
+    }
+
+    private static String buildWatchdogDeployScript(String dirPath, String script) {
+        String rootScriptPath = ROOT_SCRIPT_DIR + "/" + SCRIPT_NAME;
+        return watchdogProcessScript(dirPath + "/" + SCRIPT_NAME) + STOP_WATCHDOGS_SCRIPT
+                + "(mkdir -p '" + ROOT_SCRIPT_DIR + "' && chown 0:0 '" + ROOT_SCRIPT_DIR + "' && chmod 0700 '" + ROOT_SCRIPT_DIR + "') || exit 11\n"
+                + "rm -f '" + rootScriptPath + ".tmp' 2>/dev/null || exit 12\n"
+                + "cat <<'ALLIN_EOF_WD' > '" + rootScriptPath + ".tmp' || exit 12\n"
+                + script
+                + "ALLIN_EOF_WD\n"
+                + "(chown 0:0 '" + rootScriptPath + ".tmp' && chmod 0700 '" + rootScriptPath + ".tmp' && mv -f '" + rootScriptPath + ".tmp' '" + rootScriptPath + "') || exit 13\n"
+                + "stop_watchdogs || exit 16\n"
+                + "rm -f '" + dirPath + "/" + SCRIPT_NAME + "' '" + dirPath + "/" + SCRIPT_NAME + ".tmp' '" + dirPath + "/" + PID_FILE + "' 2>/dev/null || true\n";
+    }
+
+    private static final String WATCHDOG_LAUNCH_SCRIPT =
+                "if command -v setsid >/dev/null 2>&1; then\n"
+                + "  (setsid /system/bin/sh \"$WATCHDOG_PATH\" </dev/null >/dev/null 2>&1 &)\n"
+                + "else\n"
+                + "  (nohup /system/bin/sh \"$WATCHDOG_PATH\" </dev/null >/dev/null 2>&1 &)\n"
+                + "fi\n"
+                + "I=0; while [ \"$I\" -lt 15 ]; do\n"
+                + "  if [ -f '" + ROOT_PID_FILE + "' ] && [ ! -L '" + ROOT_PID_FILE + "' ]; then\n"
+                + "    read -r WP < '" + ROOT_PID_FILE + "'\n"
+                + "    if is_watchdog \"$WP\"; then echo \"WPID=$WP\"; exit 0; fi\n"
+                + "  fi\n"
+                + "  sleep 0.2; I=$((I + 1))\n"
+                + "done\n"
+                + "exit 17\n";
 
     static int parseLiveWatchdogPid(String stdout) {
         if (stdout == null || stdout.isEmpty()) return 0;
@@ -900,38 +1098,40 @@ public final class RootKeepAlive {
         String dirPath = validateFilesDirPath(dir.getAbsolutePath());
         String pkg = validatePackageName(c.getPackageName());
         int uid = validateUid(Process.myUid());
+        boolean desiredSaved = false;
         synchronized (DESIRED_LOCK) {
             GATEWAY_DESIRED_SEQ.incrementAndGet();
             prefs(c).edit().putBoolean("watchdogEnabled", false).commit();
-            try { writeDesiredFile(dir, false); } catch (Throwable ignored) { }
+            try {
+                writeDesiredFile(dir, false);
+                desiredSaved = true;
+            } catch (IOException ignored) { }
         }
-        String stopCmd = "for PF in '" + ROOT_PID_FILE + "' '" + dirPath + "/" + PID_FILE + "'; do\n"
-                + "  if [ -f \"$PF\" ] && [ ! -L \"$PF\" ]; then\n"
-                + "    WP=$(cat \"$PF\" 2>/dev/null)\n"
-                + "    case \"$WP\" in ''|*[!0-9]*) WP='' ;; esac\n"
-                + "    if [ -n \"$WP\" ] && [ -d \"/proc/$WP\" ]; then\n"
-                + "      CMD=$(tr '\\0' ' ' < \"/proc/$WP/cmdline\" 2>/dev/null)\n"
-                + "      case \"$CMD\" in *root_keepalive_watchdog.sh*) kill \"$WP\" 2>/dev/null || true\n"
-                + "        I=0; while [ -d \"/proc/$WP\" ] && [ \"$I\" -lt 10 ]; do sleep 0.2 2>/dev/null || sleep 1; I=$((I+1)); done\n"
-                + "        if [ -d \"/proc/$WP\" ]; then kill -9 \"$WP\" 2>/dev/null || true; fi ;; esac\n"
-                + "    fi\n"
-                + "  fi\n"
-                + "  rm -f \"$PF\" 2>/dev/null || true\n"
-                + "done\n"
+        String stopCmd = buildWatchdogStopScript(dirPath, uid);
+        ExecResult r = shellRunner.runRoot(stopCmd, SU_CLEANUP_TIMEOUT_MS);
+        boolean rootConfirmed = r.ok() && r.stdout.contains("STOPPED=1");
+        boolean stopped = desiredSaved && rootConfirmed;
+        if (rootConfirmed) markWatchdogStoppedState(dir, pkg);
+        String error = !desiredSaved ? "未能保存 Root 守护停用状态"
+                : !rootConfirmed ? "Root 守护已设为停用，但未能确认进程已清理。请检查 Root 授权后重试。" : "";
+        prefs(c).edit().putString("lastError", error).putBoolean("watchdogCleanupPending", !stopped).commit();
+        try {
+            res.put("ok", stopped);
+            res.put("rootConfirmed", rootConfirmed);
+            if (!stopped) res.put("error", error);
+            res.put("status", passiveStatus(c));
+        } catch (Throwable ignored) { }
+        return res;
+    }
+
+    static String buildWatchdogStopScript(String dirPath, int uid) {
+        return watchdogProcessScript(dirPath + "/" + SCRIPT_NAME) + STOP_WATCHDOGS_SCRIPT
+                + "stop_watchdogs || exit 16\n"
+                + "rm -f '" + ROOT_PID_FILE + "' '" + dirPath + "/" + PID_FILE + "' 2>/dev/null || true\n"
                 + "rm -f '" + dirPath + "/" + STATE_FILE + ".tmp.'* '" + dirPath + "/" + SCRIPT_NAME + "' 2>/dev/null || true\n"
                 + "if [ -L '" + dirPath + "/" + STATE_FILE + "' ]; then rm -f '" + dirPath + "/" + STATE_FILE + "' 2>/dev/null || true;\n"
                 + "elif [ -f '" + dirPath + "/" + STATE_FILE + "' ]; then chown -h " + uid + ":" + uid + " '" + dirPath + "/" + STATE_FILE + "' 2>/dev/null || chown " + uid + ":" + uid + " '" + dirPath + "/" + STATE_FILE + "' 2>/dev/null || true; fi\n"
                 + "echo 'STOPPED=1'\n";
-        ExecResult r = shellRunner.runRoot(stopCmd, SU_CLEANUP_TIMEOUT_MS);
-        // 立即将状态文件原子标记为 stopped_by_user，避免 kill 后 UI 滞留显示「守护在线」
-        markWatchdogStoppedState(dir, pkg);
-        // 即使无 Root，本地 desired=0 已落盘，守护如在运行下一周期也会自动退出
-        try {
-            res.put("ok", true);
-            res.put("rootConfirmed", r.ok());
-            res.put("status", passiveStatus(c));
-        } catch (Throwable ignored) { }
-        return res;
     }
 
     public static JSONObject installBootModule(Context c) {

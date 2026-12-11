@@ -80,6 +80,7 @@ public class MainActivity extends Activity {
         applySystemBarsInternal(isSystemDark());
         GatewayPort.init(this);
         AppUpdateManager.schedule(this);
+        if (RootKeepAlive.needsWatchdogUpgrade(this)) RootKeepAlive.upgradeWatchdogAsync(this, null);
 
         // 按用户上次的开关选择决定是否自动启动网关（默认开启）
         if (isGatewayEnabledPref()) {

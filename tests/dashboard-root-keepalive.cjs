@@ -63,6 +63,9 @@ ${rkScript}
   mount.innerHTML = rootKeepAliveHtml({ probed: true, rootGranted: true, watchdogEnabled: true, watchdog: { available: true, alive: false } }, {});
   const restartBtn = mount.querySelector('[data-rk-action="watchdog_start"]');
   check(restartBtn && restartBtn.textContent.includes('重启守护'), 'stale enabled watchdog offers restart action matching copy');
+  check(mount.querySelector('[data-rk-action="watchdog_stop"]'), 'stale watchdog can be stopped directly');
+  mount.innerHTML = rootKeepAliveHtml({ watchdogCleanupPending: true, watchdog: { alive: false } }, {});
+  check(mount.querySelector('[data-rk-action="watchdog_stop"]'), 'unconfirmed cleanup offers a stop retry');
 
   // 2) 未获 Root 态：展示 KernelSU/APatch 提示并转义 XSS
   mount.innerHTML = rootKeepAliveHtml({ probed: true, rootGranted: false, lastError: '拒绝<img src=x>' }, {});

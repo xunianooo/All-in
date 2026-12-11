@@ -41,6 +41,10 @@ public class BootReceiver extends BroadcastReceiver {
             KeepAliveScheduler.rescheduleOnSystemChange(context);
             return;
         }
+        if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(action) && RootKeepAlive.needsWatchdogUpgrade(context)) {
+            PendingResult pending = goAsync();
+            RootKeepAlive.upgradeWatchdogAsync(context, pending::finish);
+        }
         AppUpdateManager.schedule(context);
         if (!GatewayService.isGatewayEnabled(context)) { KeepAliveScheduler.cancel(context); return; }
         KeepAliveScheduler.schedule(context);
