@@ -19,7 +19,9 @@ public final class AppUpdateCoreOfflineTest {
     static void versions()throws Exception {
         for(String[] v:new String[][]{{"1.2.9","1.2.10"},{"v1.2.41-test","1.2.44-test"},{"1.9.99","1.10.0"},{"1.2.44-test","1.2.44"}})check(AppUpdateCore.compareVersions(v[0],v[1])<=0,"numeric version ordering");
         check(AppUpdateCore.compareVersions("1.2.1000000000000","1.2.999999999999")>0,"large numbers do not overflow");
-        for(String s:new String[]{"", "latest", "1.2", "1.2.3<script>","https://evil/1.2.3","1.2.3-beta"}){boolean refused=false;try{AppUpdateCore.normalized(s);}catch(IOException e){refused=true;}check(refused,"invalid tag rejected");}
+        check(AppUpdateCore.compareVersions("v1.3.4-test-hotfix", "1.3.4-test") == 0,
+                "test hotfix uses the same numeric version for fallback comparisons");
+        for(String s:new String[]{"", "latest", "1.2", "1.2.3<script>","https://evil/1.2.3","1.2.3-beta", "1.2.3-test-hotfix-extra", "1.2.3-hotfix", "1.2.3-test-hotfix/other"}){boolean refused=false;try{AppUpdateCore.normalized(s);}catch(IOException e){refused=true;}check(refused,"invalid tag rejected");}
         for(Object o:new Object[]{"51",true,0,-1,1.5,2147483648L}){boolean refused=false;try{AppUpdateCore.integer(o);}catch(IOException e){refused=true;}check(refused,"invalid versionCode rejected");}
     }
     static void cache()throws Exception {
@@ -38,6 +40,37 @@ public final class AppUpdateCoreOfflineTest {
         t.time+=AppUpdateCore.ERROR_BACKOFF;n.manifest.put("versionCode",51).put("versionName","1.2.999");check(!c.check(true).optString("error").isEmpty(),"manifest/tag mismatch refused");
         t.time+=AppUpdateCore.ERROR_BACKOFF;n.data.getJSONArray("assets").getJSONObject(0).put("browser_download_url","https://evil.example/update.json");check(!c.check(true).getBoolean("showPrompt"),"foreign manifest URL cannot prompt");
     }
+    static void hotfixUpdates() throws Exception {
+        Net net = new Net();
+        String tag = "v1.3.5-test";
+        net.data = release(tag);
+        net.data.getJSONArray("assets").put(new JSONObject().put("name", "update.json")
+                .put("browser_download_url", "https://github.com/xunianooo/All-in/releases/download/" + tag + "/update.json"));
+        net.manifest = new JSONObject().put("schema", 1).put("tag", tag)
+                .put("versionName", "1.3.5-test").put("versionCode", 277);
+        AppUpdateCore installed = new AppUpdateCore(new Mem(), net, new Time(), 277, "1.3.4-test-hotfix");
+        JSONObject same = installed.check(true);
+        check(same.getString("error").isEmpty() && !same.getBoolean("updateAvailable")
+                && !same.getBoolean("aheadOfRelease") && net.calls == 2,
+                "Build 277 hotfix name accepts the published release with the same versionCode");
+        net.manifest.put("versionCode", 278);
+        check(installed.check(true).getBoolean("updateAvailable"), "hotfix install can detect a newer build");
+        net.manifest.put("versionCode", 276);
+        JSONObject older = installed.check(true);
+        check(!older.getBoolean("updateAvailable") && older.getBoolean("aheadOfRelease"),
+                "a lower code cannot downgrade a hotfix install");
+
+        String hotfixTag = "v1.3.4-test-hotfix";
+        net.data = release(hotfixTag);
+        check(!installed.check(true).getBoolean("updateAvailable"),
+                "without a manifest an equal hotfix tag does not offer an update");
+        net.data.getJSONArray("assets").put(new JSONObject().put("name", "update.json")
+                .put("browser_download_url", "https://github.com/xunianooo/All-in/releases/download/" + hotfixTag + "/update.json"));
+        net.manifest.put("tag", hotfixTag).put("versionName", "1.3.4-test-hotfix").put("versionCode", 279);
+        check(installed.check(true).getBoolean("updateAvailable"),
+                "hotfix release tags and manifests can identify a newer build at the same numeric version");
+    }
+
     static void errors()throws Exception {
         for(String name:new String[]{"", "invalid"}){Mem m=new Mem();Net net=new Net();Time time=new Time();JSONObject unknown=new AppUpdateCore(m,net,time,0,name).check(true);check(unknown.optString("error").equals("current_version_unknown")&&net.calls==0,"unknown installed version never requests or offers update");}
 
@@ -56,7 +89,14 @@ public final class AppUpdateCoreOfflineTest {
         check(AppUpdateManager.nextDelay(new JSONObject().put("lastChecked",now+1).put("retryAfter",now+AppUpdateCore.ERROR_BACKOFF),now)==AppUpdateCore.ERROR_BACKOFF,"clock rollback preserves active backoff");
 
         check(AppUpdateTransport.allowed(AppUpdateCore.API,false),"only intended API allowed");for(String url:new String[]{"http://api.github.com/repos/xunianooo/All-in/releases/latest","https://api.github.com.evil/repos/xunianooo/All-in/releases/latest","https://user:pass@api.github.com/repos/xunianooo/All-in/releases/latest","https://github.com/evil/All-in/releases/download/v1.2.3/update.json","https://evil.example/update.json"})check(!AppUpdateTransport.allowed(url,false),"untrusted endpoint refused");
+        String manifestBase = "https://github.com/xunianooo/All-in/releases/download/";
+        check(AppUpdateTransport.allowed(manifestBase + "v1.3.4-test-hotfix/update.json", false),
+                "the production transport accepts the exact hotfix manifest path");
+        for (String path : new String[]{"v1.3.4-test-other/update.json", "v1..4-test-hotfix/update.json",
+                "v1.3.4-test-hotfix/extra/update.json", "v1.3.4-test-hotfix/update.json?x=1"}) {
+            check(!AppUpdateTransport.allowed(manifestBase + path, false), "invalid hotfix manifest URL rejected");
+        }
         String head=new String(AppUpdateTransport.requestBytes(new URI(AppUpdateCore.API)),java.nio.charset.StandardCharsets.US_ASCII);check(head.startsWith("GET /repos/xunianooo/All-in/releases/latest HTTP/1.1"),"exact public endpoint");for(String h:new String[]{"Authorization:","Cookie:","X-All-In-Management:","Proxy-Authorization:"})check(!head.contains(h),"no private headers");check(head.contains("Accept-Encoding: identity")&&head.contains("Connection: close"),"bounded ordinary public request");
     }
-    public static void main(String[] args)throws Exception{versions();cache();manifest();errors();concurrency();transport();System.out.println("AppUpdateCoreOfflineTest PASS: "+checks+" checks");}
+    public static void main(String[] args)throws Exception{versions();cache();manifest();hotfixUpdates();errors();concurrency();transport();System.out.println("AppUpdateCoreOfflineTest PASS: "+checks+" checks");}
 }
