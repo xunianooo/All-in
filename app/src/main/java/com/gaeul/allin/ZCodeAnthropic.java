@@ -21,6 +21,12 @@ import java.util.List;
  *  - image_url(data:/http) 原样转成 image block（base64 拆分 media_type）
  */
 final class ZCodeAnthropic {
+    static final class UndeclaredToolChoice extends IllegalArgumentException {
+        UndeclaredToolChoice() {
+            super("tool_choice requires a tool declaration");
+        }
+    }
+
 
     private ZCodeAnthropic() {}
 
@@ -242,6 +248,13 @@ final class ZCodeAnthropic {
         }
 
         Object tc = openai.opt("tool_choice");
+        if (!out.has("tools")) {
+            if ("required".equals(tc) || tc instanceof JSONObject
+                    && ((JSONObject) tc).optJSONObject("function") != null) {
+                throw new UndeclaredToolChoice();
+            }
+            tc = null;
+        }
         if (tc instanceof String) {
             String s = (String) tc;
             JSONObject choice = new JSONObject();

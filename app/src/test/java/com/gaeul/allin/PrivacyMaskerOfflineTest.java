@@ -1,5 +1,8 @@
 package com.gaeul.allin;
 
+import com.gaeul.allin.json.JSONArray;
+import com.gaeul.allin.json.JSONObject;
+
 import java.io.*;
 import java.nio.file.Files;
 import java.util.*;
@@ -122,6 +125,23 @@ public class PrivacyMaskerOfflineTest {
         raw.placeholderToReal.put("{{MASK_X}}", "A");
         raw.placeholderToReal.put("{{MASK_X}}suffix", "B");
         check(PrivacyMasker.unmaskText("{{MASK_X}}suffix {{MASK_X}}", raw).equals("B A"));
+        PrivacyMasker.Session toolSession = new PrivacyMasker.Session();
+        String value = "quote\" and backslash\\ and newline\n";
+        toolSession.placeholderToReal.put("{{MASK_TOOL_fixture}}", value);
+        GatewayServer.StreamUnmask tool = new GatewayServer.StreamUnmask(toolSession, true);
+        String json = tool.feed("{\"arg\":\"{{MASK_") + tool.feed("TOOL_fixture}}\"}") + tool.flush();
+        check(value.equals(new JSONObject(json).getString("arg")));
+        check(value.equals(new GatewayServer.StreamUnmask(toolSession).feed("{{MASK_TOOL_fixture}}")));
+        GatewayServer.OpenAiUnmask openAi = new GatewayServer.OpenAiUnmask(toolSession);
+        StringBuilder openAiArgument = new StringBuilder();
+        for (String part : new String[]{"{\"arg\":\"{{MASK_", "TOOL_fixture}}\"}"}) {
+            JSONObject function = new JSONObject().put("arguments", part);
+            JSONObject delta = new JSONObject().put("tool_calls", new JSONArray()
+                    .put(new JSONObject().put("index", 0).put("function", function)));
+            openAi.apply(new JSONObject().put("choices", new JSONArray().put(new JSONObject().put("delta", delta))));
+            openAiArgument.append(function.getString("arguments"));
+        }
+        check(value.equals(new JSONObject(openAiArgument.toString()).getString("arg")));
         File processDir = Files.createTempDirectory("privacy-process").toFile();
         String javaBin = new File(System.getProperty("java.home"), "bin/java").getPath();
         String cp = System.getProperty("java.class.path");

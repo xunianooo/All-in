@@ -10,6 +10,10 @@ import java.util.Set;
 /** Bounded, structured interpretation of Qoder failures and request limits. */
 public final class QoderFailurePolicy {
     private QoderFailurePolicy() {}
+    private static final java.util.regex.Pattern ALLOWANCE_USED = java.util.regex.Pattern.compile(
+            "\\b(?:daily allowance exhausted|billing daily count exceeded|user quota exhausted)\\b",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final Set<String> PAID_CONFIRM_CODES = new HashSet<>(Arrays.asList("145", "146"));
     private static final Set<String> QUOTA = new HashSet<>(Arrays.asList("110","112","113","114","115","116","117","118","119","122"));
     private static final Set<String> REQUEST = new HashSet<>(Arrays.asList("406","416","430","80411","80412","100400","100401","100403"));
     /** Qoder's plan queue for the model: busy for now, never a lapsed sign-in (index.mjs:1578). */
@@ -255,7 +259,7 @@ public final class QoderFailurePolicy {
     public static boolean lapsedFailure(int status, int code) {
         if (status != 401) return false;
         String c = code > 0 ? Integer.toString(code) : "";
-        return !QUEUED.equals(c) && !QUOTA.contains(c) && !REQUEST.contains(c);
+        return !QUEUED.equals(c) && !QUOTA.contains(c) && !PAID_CONFIRM_CODES.contains(c) && !REQUEST.contains(c);
     }
     /**
      * The same classification, also teaching the model what a range refusal named, so a
@@ -406,7 +410,7 @@ public final class QoderFailurePolicy {
             double n = queue == null ? 0.0d : queue.optDouble("retryAfterSeconds", 0.0d);
             retry = (Double.isNaN(n) || Double.isInfinite(n) || n <= 0.0d) ? 30 : (int) Math.min(3600.0d, Math.ceil(n));
         }
-        else if (QUOTA.contains(found)) { status = 429; kind = "quota"; message = "Qoder usage limit reached"; }
+        else if (QUOTA.contains(found) || PAID_CONFIRM_CODES.contains(found)) { status = 429; kind = "quota"; message = "Qoder usage limit reached"; }
         else if (contentFilter406) {
             status = 400; kind = "request"; errorType = "content_filter";
             message = "Qoder content filter blocked the request; please start a new conversation";
@@ -414,6 +418,9 @@ public final class QoderFailurePolicy {
         else if (REQUEST.contains(found)) { status = 400; kind = "request"; message = "Qoder refused the request"; }
         else if (rangeFailure) { status = 400; kind = "request"; message = "Qoder refused the request max_tokens"; }
         else if (vendorFailure) { status = 502; kind = "upstream"; message = "Qoder upstream provider failed"; }
+        else if ((answered == 401 || answered == 403) && !"105".equals(found) && ALLOWANCE_USED.matcher(said).find()) {
+            status = 429; kind = "quota"; message = "Qoder usage limit reached";
+        }
         // (:1651) The lapsed sign-in is the answered status and nothing else, and this branch is the
         // only one that says so. A 105 beside any other status is that status: Qoder named the code,
         // but a call it did not refuse as a lapsed sign-in must not spend a refresh token.

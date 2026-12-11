@@ -41,7 +41,9 @@ public final class Audit214To221FixOfflineTest {
         ok(bootSvc.contains("nohup /system/bin/sh"), "P1-10 boot module includes nohup fallback");
 
         String wdScript = RootKeepAlive.buildWatchdogScript("com.gaeul.allin", 10181, "/data/user/0/com.gaeul.allin/files");
-        ok(wdScript.contains("echo $((S * 1000))"), "Root watchdog now_ms avoids leading-zero 0000 JSON");
+        ok(wdScript.contains("''|0*|*[!0-9]*) printf '0\\n'")
+                && wdScript.contains("printf '%s000\\n' \"$S\"") && !wdScript.contains("$((S * 1000))"),
+                "Root watchdog now_ms emits JSON-safe milliseconds without 32-bit arithmetic");
 
         ok(RootKeepAlive.parseLiveWatchdogPid("ok\nWPID=4321\n") == 4321, "P1-10 parses live WPID");
         ok(RootKeepAlive.parseLiveWatchdogPid("WPID=0\n") == 0, "P1-10 rejects zero WPID");
@@ -1726,7 +1728,7 @@ public final class Audit214To221FixOfflineTest {
         ok("pat-live-231".equals(pat2) && patCalls.get() == 2,
                 "231 ZCode PAT reuses unexpired cached key on generic wrapped network Exception");
 
-        // 6) Trae: transient_http rolls back "pending" and falls back to unexpired token without poisoning
+        // 6) Trae: a transient HTTP response cannot prove a rotating refresh ticket remained unused
         JSONObject traeAcc = new JSONObject().put("id", "trae-231").put("generation", "1").put("enabled", true)
                 .put("token", "jwt-still-valid").put("refresh", "rt-231").put("expires", now + 120_000L);
         final JSONObject[] traeStoreBox = { new JSONObject(traeAcc.toString()) };
@@ -1738,9 +1740,15 @@ public final class Audit214To221FixOfflineTest {
             }
         };
         TraeAccounts traeMgr = new TraeAccounts((a, n, r) -> { throw new TraeAuth.Failure("transient_http", "BROWSER_HTTP_502"); });
-        JSONObject leased = traeMgr.lease("trae-231", traeStore, null, null);
-        ok("jwt-still-valid".equals(leased.optString("token")) && traeStoreBox[0].optString("refreshState").isEmpty(),
-                "231 Trae transient_http rolls back pending and returns unexpired token");
+        boolean refreshUnconfirmed = false;
+        try {
+            traeMgr.lease("trae-231", traeStore, null, null);
+        } catch (TraeAuth.Failure failure) {
+            refreshUnconfirmed = "transient_http".equals(failure.code);
+        }
+        ok(refreshUnconfirmed && "pending".equals(traeStoreBox[0].optString("refreshState"))
+                        && "jwt-still-valid".equals(traeStoreBox[0].optString("token")),
+                "231 Trae transient HTTP refresh retains the pending fence and original token");
 
         // 7) MiniMaxLifecycle: TRANSIENT_REFUSAL (502/429) does NOT poison entry
         MiniMaxLifecycle mmLc = new MiniMaxLifecycle(() -> now);
@@ -2025,7 +2033,7 @@ public final class Audit214To221FixOfflineTest {
 
         java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("allin-233-fixes-");
         try {
-            // 2) trae-cn transient 502 in TokenMaintenance keeps 2m backoff despite pending/rollback revision bump
+            // 2) trae-cn dispatched 502 in TokenMaintenance fences the one-use credential
             java.nio.file.Path traeCfgPath = dir.resolve("trae_config.json");
             JSONObject traeDev = TraeDevice.create()
                     .put("id", "trae-tm-233").put("generation", "1").put("enabled", true)
@@ -2048,10 +2056,10 @@ public final class Audit214To221FixOfflineTest {
                         ok(traeHits.get() == 1, "233 Trae maintenance fired initial refresh attempt: hits=" + traeHits.get());
                         clock[0] = 35_000L; // past 30s MIN_SWEEP_INTERVAL_MS, well inside 120s backoff
                         tm.sweep();
-                        ok(traeHits.get() == 1, "233 Trae maintenance honors 2m backoff after pending rollback instead of 30s spin: hits=" + traeHits.get());
+                        ok(traeHits.get() == 1, "233 Trae maintenance leaves a dispatched uncertain refresh pending: hits=" + traeHits.get());
                         clock[0] = 125_000L; // past 120s backoff
                         tm.sweep();
-                        ok(traeHits.get() == 2, "233 Trae maintenance retries normally after 2m backoff: hits=" + traeHits.get());
+                        ok(traeHits.get() == 1, "233 Trae maintenance never retries the uncertain credential after backoff: hits=" + traeHits.get());
                     }
                 } finally {
                     traeGw.stop();
@@ -2777,7 +2785,7 @@ public final class Audit214To221FixOfflineTest {
         ok(bootScript.contains("UNLOCK_TRIES") && bootScript.contains("--user 0"),
                 "237 D-P1-2 RootKeepAlive boot script waits for FBE unlock and passes --user");
         String wdScript = RootKeepAlive.buildWatchdogScript("com.gaeul.allin", 10123, "/data/user/0/com.gaeul.allin/files");
-        ok(wdScript.contains("PUID") && wdScript.contains("APP_UID") && wdScript.contains("freezer.state"),
+        ok(wdScript.contains("proc_uid_is \"$1\" \"$APP_UID\"") && wdScript.contains("Uid:") && wdScript.contains("freezer.state"),
                 "237 D-P2-8 RootKeepAlive watchdog verifies process UID and handles v1 freezer.state");
         ok(WorkBuddyChatSignatures.MAX_TOTAL_CHARS >= 4L * 1024 * 1024 && WorkBuddyChatSignatures.MAX_TOTAL_CHARS <= 16L * 1024 * 1024,
                 "237 B-P2-8 WorkBuddyChatSignatures MAX_TOTAL_CHARS stays within bounded 4M-16M chars");
@@ -3013,10 +3021,10 @@ public final class Audit214To221FixOfflineTest {
             GatewayServer gwDb = MultiAccountGatewayOfflineTest.gateway(
                     MultiAccountGatewayOfflineTest.config(new JSONArray().put(dbProv)), tmpDir.resolve("db.json"));
             try {
-                Method absorbM = GatewayServer.class.getDeclaredMethod("absorbDoubaoSetCookies", JSONObject.class, java.util.List.class, boolean.class);
+                Method absorbM = GatewayServer.class.getDeclaredMethod("absorbDoubaoSetCookies", JSONObject.class, java.util.List.class);
                 absorbM.setAccessible(true);
                 JSONObject staleSnap = new JSONObject().put("id", "db_live").put("cookie", "sessionid=old_login; ttwid=stale_tt");
-                absorbM.invoke(gwDb, staleSnap, java.util.Collections.singletonList("ttwid=poisoned_by_old_cleanup; Path=/"), true);
+                absorbM.invoke(gwDb, staleSnap, java.util.Collections.singletonList("ttwid=poisoned_by_old_cleanup; Path=/"));
                 String afterStale = MultiAccountGatewayOfflineTest.live(gwDb).getJSONArray("providers")
                         .getJSONObject(0).getJSONArray("accounts").getJSONObject(0).optString("cookie");
                 ok(afterStale.contains("ttwid=live_tt") && !afterStale.contains("poisoned_by_old_cleanup"),

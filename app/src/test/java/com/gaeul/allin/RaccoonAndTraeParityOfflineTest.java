@@ -374,7 +374,7 @@ public final class RaccoonAndTraeParityOfflineTest {
         check("builder".equals(meta.getJSONObject("builder_only").getString("function")), "builder model discovered");
 
         // Sync: batch returns empty lists -> falls back to get_detail_param; if all empty -> throws empty_catalog
-        AtomicInteger batchCalls = new AtomicInteger(), singleCalls = new AtomicInteger();
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
         final boolean[] returnModelOnSingle = {true};
         final boolean[] returnHiddenBatchModel = {false};
         NanoHTTPD mock = new NanoHTTPD("127.0.0.1", 0) {
@@ -385,7 +385,7 @@ public final class RaccoonAndTraeParityOfflineTest {
                     session.parseBody(files);
                     String body = files.getOrDefault("postData", "");
                     if ("/api/ide/v1/batch_get_detail_param".equals(uri)) {
-                        batchCalls.incrementAndGet();
+                        requests.add("batch:" + session.getHeaders().get("x-app-version"));
                         check(body.contains("\"builder_v3\"") && body.contains("\"builder\""), "batch asks for builder_v3 and builder");
                         String entries = returnHiddenBatchModel[0]
                                 ? "[{\"config_name\":\"hidden\",\"is_invisible_to_user\":true}]" : "[]";
@@ -393,7 +393,7 @@ public final class RaccoonAndTraeParityOfflineTest {
                                 "{\"function_configs\":[{\"function\":\"chat_v3\",\"config_info_list\":" + entries + "}]}");
                     }
                     if ("/api/ide/v1/get_detail_param".equals(uri)) {
-                        singleCalls.incrementAndGet();
+                        requests.add("single:" + session.getHeaders().get("x-app-version") + ":" + new JSONObject(body).getString("function"));
                         if (returnModelOnSingle[0] && body.contains("\"builder_v3\"")) {
                             return newFixedLengthResponse(Response.Status.OK, "application/json",
                                     "{\"config_info_list\":[{\"config_name\":\"kuka\",\"model_detail_list\":[{\"model_name\":\"kuka__dev\"}]}]}");
@@ -411,20 +411,29 @@ public final class RaccoonAndTraeParityOfflineTest {
         try {
             JSONObject account = TraeDevice.create().put("token", "tok").put("uid", "u1");
             JSONObject synced = TraeModels.sync(account, NetworkPolicy.capture(), null);
-            check(batchCalls.get() == 1 && singleCalls.get() == 7, "empty batch falls back to all 7 single calls: " + singleCalls.get());
+            List<String> soloFallback = Arrays.asList("batch:0.1.69", "single:0.1.69:chat_v3", "single:0.1.69:solo_work_lite",
+                    "single:0.1.69:solo_agent", "single:0.1.69:solo_agent_lite", "single:0.1.69:solo_coder", "single:0.1.69:builder_v3", "single:0.1.69:builder");
+            List<String> fallbackWithIde = new ArrayList<>(soloFallback);
+            fallbackWithIde.add("batch:3.4.30");
+            check(requests.equals(fallbackWithIde),
+                    "empty SOLO batch tries all 7 single calls before one IDE batch: " + requests);
             check(synced.getJSONArray("models").length() == 1 && "kuka".equals(synced.getJSONArray("models").getString(0)), "fallback discovered builder_v3 model");
 
+            requests.clear();
             returnHiddenBatchModel[0] = true;
             synced = TraeModels.sync(account, NetworkPolicy.capture(), null);
-            check(batchCalls.get() == 2 && singleCalls.get() == 14 && "kuka".equals(synced.getJSONArray("models").getString(0)),
-                    "batch with only filtered entries still takes the per-function fallback");
+            check(requests.equals(fallbackWithIde),
+                    "SOLO batch with only hidden models still falls back before one IDE batch: " + requests);
+            check("kuka".equals(synced.getJSONArray("models").getString(0)), "fallback still exposes the visible SOLO model");
 
             // All empty must fail closed with empty_catalog instead of wiping models
+            requests.clear();
             returnModelOnSingle[0] = false;
             boolean threwEmpty = false;
             try { TraeModels.sync(account, NetworkPolicy.capture(), null); }
             catch (TraeAuth.Failure f) { threwEmpty = "empty_catalog".equals(f.code); }
             check(threwEmpty, "empty catalog throws empty_catalog");
+            check(requests.equals(soloFallback), "empty SOLO catalog stops before the optional IDE batch: " + requests);
         } finally {
             TraeAuth.setFixtureBase(null);
             mock.stop();

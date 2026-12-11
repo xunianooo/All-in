@@ -1,5 +1,7 @@
 package com.gaeul.allin;
 
+import com.gaeul.allin.json.JSONObject;
+
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import javax.crypto.Mac;
@@ -323,6 +325,20 @@ public class PrivacyMasker {
     }
 
     public static String unmaskText(String input, Session session) {
+        return unmask(input, session, false);
+    }
+
+    static String unmaskJsonStringContent(String input, Session session) {
+        return unmask(input, session, true);
+    }
+
+    private static String replacement(String value, boolean jsonStringContent) {
+        if (!jsonStringContent) return value;
+        String quoted = JSONObject.quote(value);
+        return quoted.substring(1, quoted.length() - 1);
+    }
+
+    private static String unmask(String input, Session session, boolean jsonStringContent) {
         if (input == null || session == null) return input;
         synchronized (session) {
             if (session.placeholderToReal.isEmpty()) return input;
@@ -341,7 +357,7 @@ public class PrivacyMasker {
                 StringBuffer sb = new StringBuffer(input.length());
                 do {
                     String replacement = session.placeholderToReal.get(m.group());
-                    m.appendReplacement(sb, Matcher.quoteReplacement(replacement != null ? replacement : m.group()));
+                    m.appendReplacement(sb, Matcher.quoteReplacement(replacement != null ? replacement(replacement, jsonStringContent) : m.group()));
                 } while (m.find());
                 m.appendTail(sb);
                 return sb.toString();
@@ -372,7 +388,7 @@ public class PrivacyMasker {
                     }
                 }
                 if (found == null) out.append(ch);
-                else { out.append(session.placeholderToReal.get(found)); pos += found.length() - 1; }
+                else { out.append(replacement(session.placeholderToReal.get(found), jsonStringContent)); pos += found.length() - 1; }
                 if (found == null) pos++; else pos++;
             }
             return out.toString();

@@ -22,7 +22,8 @@ public final class TraeBrowserLoginHttpTest {
     static final class Fixture implements AutoCloseable {
         final TraeControlLoginHttpTest.Host host;
         final ServerSocket server = new ServerSocket(0,20,InetAddress.getByName("127.0.0.1"));
-        final AtomicInteger bindings=new AtomicInteger(), validations=new AtomicInteger(), renewals=new AtomicInteger(), models=new AtomicInteger(), claims=new AtomicInteger();
+        final AtomicInteger bindings=new AtomicInteger(), validations=new AtomicInteger(), renewals=new AtomicInteger(), claims=new AtomicInteger();
+        final List<String> catalogRequests = Collections.synchronizedList(new ArrayList<>());
         final Thread accept;
         volatile String bindingMode="rejected", validationMode="valid", renewalMode="valid", lastClient="";
         volatile JSONObject lastRenewal;
@@ -73,7 +74,7 @@ public final class TraeBrowserLoginHttpTest {
                     else if(validationMode.equals("business-error"))response=error(1001).put("user_entitlement_pack_list",new JSONArray()).toString();
                     else response=new JSONObject().put("user_entitlement_pack_list",new JSONArray()).put("is_credits_billing",true).toString();
                 } else if(path.contains("batch_get_detail_param")) {
-                    models.incrementAndGet();
+                    catalogRequests.add(TraeControlLoginHttpTest.catalogRequestVersion(headers));
                     response=new JSONObject().put("function_configs",new JSONArray().put(new JSONObject().put("function","chat_v3").put("config_info_list",new JSONArray().put(new JSONObject().put("config_name","fixture-model").put("display_name","Fixture Model").put("context_window_tokens",new JSONObject().put("dev",4096)))))).toString();
                 } else if(path.endsWith("/claim")) { claims.incrementAndGet();response="{}"; }
                 else throw new IOException("unexpected fixture path: "+path);
@@ -105,7 +106,15 @@ public final class TraeBrowserLoginHttpTest {
             ok(!a.optBoolean("bound",true)&&a.optBoolean("browserSessionVerified")&&"browser".equals(a.optString("authMode")),"browser session must be verified and honestly unbound");
             ok(IDE.equals(a.optString("clientId")),"retain callback client identity");
             ok(f.bindings.get()==2&&f.validations.get()==1&&f.renewals.get()==0,"login validates access without spending refresh credential");
-            ok(f.models.get()==1&&f.claims.get()==0,"sync models only; no automatic check-in");
+            ok(f.catalogRequests.equals(Arrays.asList("0.1.69", "3.4.30")),
+                    "one SOLO catalog request followed by one IDE catalog request: " + f.catalogRequests);
+            ok(f.claims.get()==0,"login does not claim check-in credits");
+            JSONObject provider=h.snapshot().getJSONArray("providers").getJSONObject(0);
+            JSONArray models=provider.getJSONArray("models");
+            ok(models.length()==1 && "fixture-model".equals(models.getString(0)), "shared catalog model saved once");
+            JSONObject metadata=provider.getJSONObject("modelMeta").getJSONObject("fixture-model");
+            ok(metadata.getInt("contextWindow")==4096 && !metadata.optBoolean("traeIdeClient"),
+                    "shared catalog model keeps SOLO metadata and identity");
             ok(result.optString("hint").contains("设备绑定未启用")&&!result.optString("hint").contains("重新登录"),"accurate non-binding hint");
             ok(!result.toString().contains("fixture-browser-access")&&!result.toString().contains("fixture-browser-refresh"),"poll must not expose tokens");
             h.expire();ExecutorService workers=Executors.newFixedThreadPool(2);

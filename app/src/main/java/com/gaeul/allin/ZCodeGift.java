@@ -776,19 +776,22 @@ final class ZCodeGift {
         } catch(Exception e) { return null; }
     }
     private static byte[] readCompleteError(HttpURLConnection conn, RequestContext ctx, int timeoutMs) throws java.io.IOException {
+        long length=conn.getContentLengthLong();
+        String transfer=conn.getHeaderField("Transfer-Encoding");
+        boolean noTransfer=transfer==null || transfer.trim().isEmpty();
+        if (length==0 && noTransfer) return new byte[0];
         String contentType=conn.getContentType(), encoding=conn.getContentEncoding();
         if(contentType!=null && contentType.toLowerCase(Locale.ROOT).contains("text/event-stream"))return null;
         if(encoding!=null && !encoding.isEmpty() && !"identity".equalsIgnoreCase(encoding) && !"gzip".equalsIgnoreCase(encoding))return null;
         InputStream raw=conn.getErrorStream();
         if(raw==null && conn.getResponseCode()>=300 && conn.getResponseCode()<400)raw=conn.getInputStream();
-        if (raw==null) return null;
+        if (raw==null) return length<0 && noTransfer ? new byte[0] : null;
         final long[] count={0};
         InputStream counted=new java.io.FilterInputStream(raw) {
             @Override public int read() throws java.io.IOException { int n=in.read(); if(n>=0) count[0]++; return n; }
             @Override public int read(byte[] b,int off,int len) throws java.io.IOException { int n=in.read(b,off,len); if(n>0) count[0]+=n; return n; }
         };
         byte[] result; try(InputStream input=decoded(conn,counted,ctx,timeoutMs)) { result=readBounded(input,65536); }
-        long length=conn.getContentLengthLong();
         return length>=0 && count[0]!=length ? null : result;
     }
     /**

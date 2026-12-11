@@ -158,44 +158,42 @@ final class AccountRestStore {
     synchronized ClearResult clearWithStatus(String provider, String accountId) {
         String k = key(provider, accountId);
         if (k.isEmpty()) return new ClearResult(false, true);
-        Long prevEpoch = clearedEpoch.put(k, ++clearSeq);
-        Record removed = records.remove(k);
-        if (removed != null) {
+        boolean removed = records.containsKey(k);
+        if (removed) {
+            LinkedHashMap<String, Record> before = new LinkedHashMap<>(records);
             boolean previousUnconfirmed = persistenceUnconfirmed;
+            records.remove(k);
             if (!saveLocked()) {
-                records.put(k, removed);
+                records.clear();
+                records.putAll(before);
                 persistenceUnconfirmed = previousUnconfirmed;
-                if (prevEpoch == null) clearedEpoch.remove(k);
-                else clearedEpoch.put(k, prevEpoch);
                 return new ClearResult(true, false);
             }
-            return new ClearResult(true, true);
         }
-        return new ClearResult(false, true);
+        clearedEpoch.put(k, ++clearSeq);
+        return new ClearResult(removed, true);
     }
 
     synchronized boolean clear(String provider, String accountId) {
-        String k = key(provider, accountId);
-        if (k.isEmpty()) return false;
-        clearedEpoch.put(k, ++clearSeq);
-        Record removed = records.remove(k);
-        return removed != null && saveLocked();
+        ClearResult result = clearWithStatus(provider, accountId);
+        return result.existed && result.persisted;
     }
 
     synchronized int clearProvider(String provider) {
         if (provider == null || provider.trim().isEmpty()) return 0;
         String target = provider.trim();
-        providerClearedEpoch.put(target, ++clearSeq);
-        int removed = 0;
-        Iterator<Map.Entry<String, Record>> it = records.entrySet().iterator();
-        while (it.hasNext()) {
-            Record rec = it.next().getValue();
-            if (rec != null && target.equals(rec.provider)) {
-                it.remove();
-                removed++;
-            }
+        LinkedHashMap<String, Record> before = new LinkedHashMap<>(records);
+        boolean previousUnconfirmed = persistenceUnconfirmed;
+        records.values().removeIf(rec -> rec != null && target.equals(rec.provider));
+        int removed = before.size() - records.size();
+        if (removed > 0 && !saveLocked()) {
+            records.clear();
+            records.putAll(before);
+            persistenceUnconfirmed = previousUnconfirmed;
+            return 0;
         }
-        return removed > 0 && !saveLocked() ? 0 : removed;
+        providerClearedEpoch.put(target, ++clearSeq);
+        return removed;
     }
 
     static void reconcileAntigravity(AccountRestStore store, JSONObject beforeConfig, JSONObject afterConfig) {

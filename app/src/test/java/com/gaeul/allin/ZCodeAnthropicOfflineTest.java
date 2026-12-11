@@ -45,6 +45,17 @@ public final class ZCodeAnthropicOfflineTest {
         check(named.getJSONObject("tool_choice").getBoolean("disable_parallel_tool_use"), "named parallel");
         JSONObject no = ZCodeAnthropic.toAnthropic(json("{\"tools\":[{\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"none\",\"parallel_tool_calls\":false}"));
         check(!no.getJSONObject("tool_choice").has("disable_parallel_tool_use"), "none parallel");
+        for (Object invalidChoice : new Object[]{"required",
+                new JSONObject().put("type", "function").put("function", new JSONObject().put("name", "missing"))}) {
+            try {
+                ZCodeAnthropic.toAnthropic(new JSONObject().put("tool_choice", invalidChoice));
+                throw new AssertionError("forced tool choice without declarations must be rejected");
+            } catch (ZCodeAnthropic.UndeclaredToolChoice expectedFailure) { }
+        }
+        for (String optionalChoice : new String[]{"auto", "none"}) {
+            check(!ZCodeAnthropic.toAnthropic(new JSONObject().put("tool_choice", optionalChoice)).has("tool_choice"),
+                    "optional choice is omitted when no tools are declared");
+        }
         ZCodeAnthropic.StreamState interleaved = new ZCodeAnthropic.StreamState("m");
         event(interleaved, "{\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"f\"}}");
         event(interleaved, "{\"type\":\"content_block_start\",\"index\":6,\"content_block\":{\"type\":\"tool_use\",\"id\":\"b\",\"name\":\"g\"}}");

@@ -19,8 +19,12 @@ public final class AccountRestPersistenceOfflineTest {
         Path tmp = Files.createDirectory(file.resolveSibling("account_rests.json.tmp"));
         Path blocker = Files.write(tmp.resolve("block-write"), new byte[]{1});
         byte[] old = Files.readAllBytes(file);
-        check(!store.clear(provider, "remove-one") && !store.isDisabled(provider, "remove-one", now), "single clear pending, still clears runtime");
-        check(store.clearProvider(provider) == 0 && !store.isDisabled(provider, "remove-all", now), "bulk clear reports no durable records");
+        long epochBeforeFailure = store.currentEpoch();
+        check(!store.clear(provider, "remove-one") && store.isDisabled(provider, "remove-one", now),
+                "unpersisted single clear restores the runtime record");
+        check(store.clearProvider(provider) == 0 && store.isDisabled(provider, "remove-all", now),
+                "unpersisted bulk clear restores the runtime records");
+        check(store.currentEpoch() == epochBeforeFailure, "failed clears do not fence pending upstream observations");
         check(!store.markDisabled(provider, "new", "Google", "fixture", now) && store.isDisabled(provider, "new", now),
                 "disk failure reported while upstream suspension continues to protect this process");
         check(store.persistenceUnconfirmed() && java.util.Arrays.equals(old, Files.readAllBytes(file)), "old file retained atomically");
@@ -35,8 +39,14 @@ public final class AccountRestPersistenceOfflineTest {
         check(!store.persistenceUnconfirmed(), "recovered disk accepts pending state");
         AccountRestStore restarted = new AccountRestStore();
         restarted.bindFile(file.toFile());
-        check(!restarted.isDisabled(provider, "remove-one", now) && !restarted.isDisabled(provider, "remove-all", now)
-                && restarted.isDisabled(provider, "new", now), "latest state survives reopening after recovery");
+        check(restarted.isDisabled(provider, "remove-one", now) && restarted.isDisabled(provider, "remove-all", now)
+                && restarted.isDisabled(provider, "new", now), "failed clears stay rolled back after reopening");
+        check(restarted.clear(provider, "remove-one"), "explicit retry persists the single clear");
+        check(restarted.clearProvider(provider) == 2, "explicit retry persists the bulk clear");
+        AccountRestStore cleared = new AccountRestStore();
+        cleared.bindFile(file.toFile());
+        check(!cleared.isDisabled(provider, "remove-one", now) && !cleared.isDisabled(provider, "remove-all", now)
+                && !cleared.isDisabled(provider, "new", now), "successful retries survive reopening");
         System.out.println("AccountRestPersistenceOfflineTest passed");
     }
 }
