@@ -13,10 +13,16 @@ final class WorkBuddyLogin {
     interface Api {
         JSONObject call(String provider, String method, String path, Map<String,String> headers, JSONObject body) throws Exception;
     }
+    static final class UnreadablePoll extends IOException { }
     static final class ApiFailure extends IOException {
         final int status, code;
-        ApiFailure(int status, int code) { super("WorkBuddy account API refused"); this.status=status; this.code=code; }
-        boolean pending(boolean identity) { return code==(identity?12151:11217) || status==408 || status==429; }
+        final String retryAfter;
+        ApiFailure(int status, int code) { this(status,code,null); }
+        ApiFailure(int status, int code,String retryAfter) {
+            super("WorkBuddy account API refused");
+            this.status=status; this.code=code; this.retryAfter=retryAfter;
+        }
+        boolean pending(boolean identity) { return code==(identity?12151:11217); }
     }
     static final class Flow {
         final String provider, state, authUrl;
@@ -24,6 +30,21 @@ final class WorkBuddyLogin {
         JSONObject token, account;
         String savedId;
         int consecutiveNetworkFailures;
+        long retryAt;
+        int backoffSeconds;
+        String retryReason;
+        void defer(ApiFailure answer,long now) {
+            String hint=ProviderRetryPolicy.safeRetryAfter(answer.retryAfter,now);
+            backoffSeconds=Math.min(30,Math.max(3,backoffSeconds*2));
+            long seconds=hint==null?0:Long.parseLong(hint);
+            retryAt=Math.min(deadline,now+1000L*(seconds>0?seconds:backoffSeconds));
+            retryReason=answer.status==429?"rate-limit":"timeout";
+        }
+        JSONObject waiting(long now) {
+            return new JSONObject().put("ok",true).put("status","pending")
+                    .put("phase",token==null?"authorization":"identity")
+                    .put("retryReason",retryReason).put("retryAfterMs",Math.max(0L,retryAt-now));
+        }
         Flow(String provider, String state, String authUrl) { this.provider=provider; this.state=state; this.authUrl=authUrl; }
     }
     private WorkBuddyLogin() {}
@@ -141,8 +162,16 @@ final class WorkBuddyLogin {
                 try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
             }
             int status=conn.getResponseCode();
+            boolean pollGet="GET".equals(method)
+                    && (path.startsWith("/v2/plugin/auth/token?") || path.startsWith("/v2/plugin/login/account?"));
+            if(pollGet && (status==408 || status==429))throw new ApiFailure(status,-1,conn.getHeaderField("Retry-After"));
+            boolean globalPoll=pollGet && "workbuddy-ai".equals(provider);
+            if(globalPoll && (status==502 || status==503 || status==504))throw new UnreadablePoll();
             InputStream stream=status>=200 && status<300?conn.getInputStream():conn.getErrorStream();
-            if(stream==null)throw new ApiFailure(status,-1);
+            if(stream==null) {
+                if(globalPoll && status>=200 && status<300)throw new UnreadablePoll();
+                throw new ApiFailure(status,-1);
+            }
             ByteArrayOutputStream bytes=new ByteArrayOutputStream();long deadline=System.nanoTime()+15000000000L;
             try(InputStream in=stream) {
                 byte[] buffer=new byte[4096];int n;
@@ -151,7 +180,12 @@ final class WorkBuddyLogin {
                     bytes.write(buffer,0,n);
                 }
             }
-            JSONObject envelope=new JSONObject(new String(bytes.toByteArray(),StandardCharsets.UTF_8));
+            JSONObject envelope;
+            try { envelope=new JSONObject(new String(bytes.toByteArray(),StandardCharsets.UTF_8)); }
+            catch(com.gaeul.allin.json.JSONException malformed) {
+                if(globalPoll && status>=200 && status<300)throw new UnreadablePoll();
+                throw new ApiFailure(status,-1);
+            }
             int code=envelope.optInt("code",-1);
             if(status<200 || status>=300 || code!=0)throw new ApiFailure(status,code);
             JSONObject data=envelope.optJSONObject("data");

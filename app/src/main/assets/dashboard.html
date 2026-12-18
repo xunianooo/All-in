@@ -18954,14 +18954,23 @@ async function removeCustomProvider(id) {
           window.open(data.authUrl, '_blank');
 
           // 自动启动后台监听
-          let polling = false;
+          let polling = false, resumeAt = 0;
           const timer = wbScanTimer = setInterval(async () => {
-            if (polling || wbScanTimer !== timer) return;
+            if (polling || Date.now() < resumeAt || wbScanTimer !== timer) return;
             polling = true;
             try {
               const pollRes = await fetch(API_BASE + '/api/auth/workbuddy/poll-login?state=' + encodeURIComponent(data.state) + '&baseUrl=' + encodeURIComponent(data.baseUrl));
               const pollData = await pollRes.json();
               if (wbScanTimer !== timer) return;
+              if (pollData.status === 'pending' && pollData.retryAfterMs > 0) {
+                resumeAt = Date.now() + pollData.retryAfterMs;
+                tip.innerText = (pollData.retryReason === 'rate-limit' ? '官方暂时限流' : '官方响应超时') + '，稍后自动确认，无需重新登录。';
+                return;
+              }
+              if (resumeAt && pollData.status === 'pending') {
+                resumeAt = 0;
+                tip.innerText = pollData.phase === 'identity' ? '已收到授权，正在确认账号。' : '正在等待官方授权。';
+              }
               if (pollData.ok && pollData.status === 'success') {
                 clearInterval(wbScanTimer);
                 tip.style.display = 'none';
@@ -22092,14 +22101,23 @@ async function removeCustomProvider(id) {
           indicator.innerText = '● 正在监听登录状态，登录后将自动关闭入池...';
           indicator.style.color = '#10b981';
 
-          let polling = false;
+          let polling = false, resumeAt = 0;
           const timer = inAppPollTimer = setInterval(async () => {
-            if (polling || inAppPollTimer !== timer) return;
+            if (polling || Date.now() < resumeAt || inAppPollTimer !== timer) return;
             polling = true;
             try {
               const pollRes = await fetch(API_BASE + '/api/auth/workbuddy/poll-login?state=' + encodeURIComponent(data.state) + '&baseUrl=' + encodeURIComponent(data.baseUrl));
               const pollData = await pollRes.json();
               if (inAppPollTimer !== timer) return;
+              if (pollData.status === 'pending' && pollData.retryAfterMs > 0) {
+                resumeAt = Date.now() + pollData.retryAfterMs;
+                indicator.innerText = (pollData.retryReason === 'rate-limit' ? '官方暂时限流' : '官方响应超时') + '，稍后自动确认，无需重新登录。';
+                return;
+              }
+              if (resumeAt && pollData.status === 'pending') {
+                resumeAt = 0;
+                indicator.innerText = pollData.phase === 'identity' ? '已收到授权，正在确认账号。' : '正在等待官方授权。';
+              }
               if (pollRes.ok && pollData.ok === true && pollData.status === 'success'
                   && typeof pollData.id === 'string' && pollData.id.trim()) {
                 clearInterval(inAppPollTimer);

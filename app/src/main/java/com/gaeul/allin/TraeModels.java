@@ -54,15 +54,23 @@ public final class TraeModels {
     private static JSONObject withIde(JSONObject solo,JSONObject soloBatch,long observedAt,JSONObject account,
                                       JSONObject body,NetworkPolicy.Snapshot network,RequestContext request) throws Exception {
         // The optional batch must leave enough time to persist the primary catalog.
-        if(!TraeAuth.supportsIdeCatalog(account) || (request!=null && request.remainingMillis()<TraeAuth.IDE_CATALOG_TIMEOUT_MS+1000)) return solo;
-        try {
-            JSONObject ide=TraeAuth.modelRequest(account,BATCH_PATH,body,network,request,true);
-            check(ide);
-            return mergeIde(solo,soloBatch,parse(ide,observedAt));
-        } catch(Exception unavailable) {
-            if(request!=null)request.check();
-            return solo;
+        if(!TraeAuth.supportsIdeCatalog(account))return solo;
+        for(int attempt=0;attempt<2;attempt++) {
+            if(request!=null && request.remainingMillis()<TraeAuth.IDE_CATALOG_TIMEOUT_MS+1000)
+                return solo.put("catalogPartial",true);
+            try {
+                JSONObject ide=TraeAuth.modelRequest(account,BATCH_PATH,body,network,request,true);
+                check(ide);
+                return mergeIde(solo,soloBatch,parse(ide,observedAt));
+            } catch(Exception unavailable) {
+                if(request!=null)request.check();
+                if(attempt!=0 || !(unavailable instanceof TraeAuth.Failure)
+                        || !((TraeAuth.Failure)unavailable).code.matches("network_error|outcome_unknown|http_50[234]|invalid_response"))
+                    break;
+                if(request!=null)request.awaitMillis(400);
+            }
         }
+        return solo.put("catalogPartial",true);
     }
 
     private static JSONObject mergeIde(JSONObject solo,JSONObject soloBatch,JSONObject ide) throws Exception {

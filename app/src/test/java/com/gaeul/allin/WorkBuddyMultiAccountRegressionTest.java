@@ -37,7 +37,15 @@ public final class WorkBuddyMultiAccountRegressionTest {
         public void connect(){throw new AssertionError("Real provider connections are forbidden");}
         public boolean usingProxy(){return false;}public void disconnect(){disconnected=true;}
         public OutputStream getOutputStream(){return sent;}
+        public String getHeaderField(String name){return "Retry-After".equalsIgnoreCase(name)?api.retryAfter:null;}
         public int getResponseCode() throws IOException {
+            if(getURL().getPath().equals("/v2/plugin/auth/token"))api.tokenAttempts++;
+            if(api.identityStatus!=0 && getURL().getPath().equals("/v2/plugin/login/account")){
+                int status=api.identityStatus;api.identityStatus=0;return status;
+            }
+            if(api.temporaryStatus!=0 && getURL().getPath().equals("/v2/plugin/auth/token")) {
+                int s=api.temporaryStatus;api.temporaryStatus=0;return s;
+            }
             if (api.identityTimeouts > 0 && getURL().getPath().equals("/v2/plugin/login/account")) {
                 api.identityTimeouts--;
                 throw new java.net.SocketTimeoutException("synthetic timeout");
@@ -45,10 +53,15 @@ public final class WorkBuddyMultiAccountRegressionTest {
             if(!seen){seen=true;api.calls.add(this);}
             return 200;
         }
-        public InputStream getInputStream(){return new ByteArrayInputStream(api.answer(this).toString().getBytes(StandardCharsets.UTF_8));}
+        public InputStream getInputStream(){
+            if(api.temporaryBody!=null && getURL().getPath().equals("/v2/plugin/auth/token")){
+                String body=api.temporaryBody;api.temporaryBody=null;
+                return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+            }
+            return new ByteArrayInputStream(api.answer(this).toString().getBytes(StandardCharsets.UTF_8));}
     }
     private static final class FakeApi {
-        int identityTimeouts;
+        int identityTimeouts, temporaryStatus, identityStatus, tokenAttempts; String retryAfter; String temporaryBody;
         int states;
         volatile boolean failIdentityAfterDelete;
         final CountDownLatch catalogEntered=new CountDownLatch(1), catalogRelease=new CountDownLatch(1);
@@ -286,6 +299,45 @@ public final class WorkBuddyMultiAccountRegressionTest {
         check("platform=workbuddy-ai".equals(api.calls.get(0).getURL().getQuery()),
                 "International browser authorization uses the international platform");
         Map<String, List<String>> state = query("state", init.getString("state"));
+        java.lang.reflect.Field flows=GatewayServer.class.getDeclaredField("workBuddyFlows");
+        flows.setAccessible(true);
+        WorkBuddyLogin.Flow flow=(WorkBuddyLogin.Flow)((Map<?,?>)flows.get(gateway)).get(init.getString("state"));
+        WorkBuddyLogin.Flow probe=new WorkBuddyLogin.Flow("workbuddy-ai","test","unused");
+        probe.defer(new WorkBuddyLogin.ApiFailure(429,-1,"Thu, 01 Jan 1970 00:00:10 GMT"),1000L);
+        check(probe.retryAt==10000L,"HTTP date respected");
+        for(int delay:new int[]{6,12,24,30,30}) {
+            probe.defer(new WorkBuddyLogin.ApiFailure(408,-1,"bad"),1000L);
+            check(probe.retryAt==1000L+delay*1000L,"bounded exponential fallback");
+        }
+        probe.defer(new WorkBuddyLogin.ApiFailure(429,-1,"99999999999999999999999"),System.currentTimeMillis());
+        check(probe.retryAt==probe.deadline,"Retry-After cannot extend login");
+        for(int status:new int[]{408,429}) {
+            api.retryAfter=status==429?"17":null;
+            api.temporaryStatus=status;
+            JSONObject wait=ask(gateway,pollPath,state);
+            check("pending".equals(wait.optString("status")) && wait.getLong("retryAfterMs")==(status==429?17000:3000),"transient HTTP without JSON");
+            int attempts=api.tokenAttempts;
+            check(ask(gateway,"/api/auth/workbuddy/poll-login",state).optLong("retryAfterMs")>0 && api.tokenAttempts==attempts,"dashboard cannot bypass native cooldown");
+            flow.retryAt=0;
+            api.retryAfter=null;
+        }
+        api.temporaryStatus=503;
+        check(ask(gateway,pollPath,state).optBoolean("retrying"),"temporary upstream unavailable");
+        api.temporaryStatus=408;
+        check("pending".equals(ask(gateway,pollPath,state).optString("status")),"408 resets transport failures");
+        flow.retryAt=0;
+        for(String body:new String[]{"","{broken"}) {
+            api.temporaryBody=body;
+            check(ask(gateway,pollPath,state).optBoolean("retrying"),"unreadable temporary response");
+        }
+        api.temporaryStatus=429;
+        check("pending".equals(ask(gateway,pollPath,state).optString("status")),"valid pending resets transient failure count");
+        flow.retryAt=0;
+        api.identityStatus=429;
+        JSONObject limited=ask(gateway,pollPath,state);
+        check("identity".equals(limited.optString("phase")) && limited.getLong("retryAfterMs")==3000,"identity stage starts a separate delay");
+        check(ask(gateway,pollPath,state).has("retryReason"),"identity cooldown retained");
+        flow.retryAt=0;
         api.identityTimeouts = 2;
         for (int i=0; i<2; i++) {
             JSONObject pending = ask(gateway, pollPath, state);
@@ -297,7 +349,7 @@ public final class WorkBuddyMultiAccountRegressionTest {
                 "International account login returns a confirmed saved slot");
         JSONObject repeated = ask(gateway, pollPath, state);
         check(saved.getString("id").equals(repeated.optString("id"))
-                && api.count("/v2/plugin/auth/token") == 1 && api.count("/v2/plugin/login/account") == 1,
+                && api.count("/v2/plugin/auth/token") == 3 && api.count("/v2/plugin/login/account") == 1,
                 "Repeat confirmation neither exchanges credentials nor creates another account");
         JSONArray rows = new JSONObject(Files.readString(file, StandardCharsets.UTF_8)).getJSONArray("providers");
         check(rows.getJSONObject(0).getJSONArray("accounts").length() == 0

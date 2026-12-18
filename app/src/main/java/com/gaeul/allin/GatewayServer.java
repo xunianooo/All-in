@@ -12957,6 +12957,19 @@ public class GatewayServer extends NanoHTTPD {
                     JSONObject missing=getProviderById(pid);
                     if (missing!=null && "deepseek-web".equals(missing.optString("protocol")) && !providerHasCredential(missing))
                         return errorResponse(401,"请先添加网页账号: " + pid);
+                    if("trae-cn".equals(pid) && missing!=null && missing.optBoolean("enabled",true)) {
+                        JSONArray pool=missing.optJSONArray("accounts");
+                        boolean active=false,listed=false;
+                        String model=requestedModel.substring(requestedModel.indexOf('/')+1);
+                        for(int i=0;pool!=null && i<pool.length();i++) {
+                            JSONObject a=pool.optJSONObject(i);
+                            if(a==null || !a.optBoolean("enabled",true) || a.optString("token").isEmpty())continue;
+                            active=true;
+                            JSONArray ids=a.optJSONArray("models");
+                            for(int k=0;ids!=null && k<ids.length();k++)if(model.equals(ids.optString(k)))listed=true;
+                        }
+                        if(active && !listed)return errorResponse(400,"Trae 当前账号目录未列出此模型，请先同步官方模型，再刷新客户端模型列表并重新选择");
+                    }
                     return errorResponse(400, "No available API Key or active account for model: " + requestedModel
                             + (noRouteHint == null || noRouteHint.isEmpty() ? "" : "（" + noRouteHint + "）"));
                 }
@@ -13581,6 +13594,10 @@ public class GatewayServer extends NanoHTTPD {
                     return workBuddyLoginSaved(flow.savedId,account);
                 }
             }
+            // All login surfaces share the same cooldown inside the per-flow lock.
+            long now=System.currentTimeMillis();
+            if(now<flow.retryAt)return jsonResponse(flow.waiting(now));
+            boolean hadToken=flow.token!=null;
             try {
                 account=WorkBuddyLogin.poll(flow,workBuddyLoginApi());
                 flow.consecutiveNetworkFailures=0;
@@ -13588,6 +13605,14 @@ public class GatewayServer extends NanoHTTPD {
             catch (WorkBuddyLogin.ApiFailure answer) {
                 flow.consecutiveNetworkFailures=0;
                 boolean identity=flow.token!=null;
+                if(identity!=hadToken)flow.backoffSeconds=0;
+                if(answer.status==408 || answer.status==429) {
+                    now=System.currentTimeMillis();
+                    if(now>=flow.deadline)return errorResponse(410,"WorkBuddy 登录流程已过期，请重新发起");
+                    flow.defer(answer,now);
+                    return jsonResponse(flow.waiting(now));
+                }
+                flow.backoffSeconds=0;
                 if(answer.pending(identity))return jsonResponse(new JSONObject().put("ok",true).put("status","pending")
                         .put("phase",identity?"identity":"authorization"));
                 workBuddyFlows().remove(state,flow);
@@ -13598,12 +13623,16 @@ public class GatewayServer extends NanoHTTPD {
                 if ("workbuddy-ai".equals(flow.provider)
                         && (failed instanceof java.net.SocketTimeoutException
                             || failed instanceof java.net.UnknownHostException
-                            || failed instanceof java.net.SocketException)
+                            || failed instanceof java.net.SocketException
+                            || failed instanceof java.io.EOFException
+                            || failed instanceof WorkBuddyLogin.UnreadablePoll)
                         && ++flow.consecutiveNetworkFailures <= 2 && System.currentTimeMillis() < flow.deadline) {
                     return jsonResponse(new JSONObject().put("ok",true).put("status","pending")
-                            .put("phase",flow.token==null?"authorization":"identity"));
+                            .put("phase",flow.token==null?"authorization":"identity").put("retrying",true));
                 }
                 workBuddyFlows().remove(state,flow);
+                if(flow.consecutiveNetworkFailures>=3)return errorResponseWithDetail(502,new JSONObject()
+                        .put("type","network-failed").put("message","连续三次未收到有效响应，请检查网络后重新授权"));
                 return errorResponse(502,"WorkBuddy 官方身份确认未完成，请重新授权");
             }
             try {
@@ -24214,7 +24243,11 @@ public class GatewayServer extends NanoHTTPD {
             }
             JSONObject account=traeControl().lease(selectedAccount,req);
             JSONObject all=account.optJSONObject("modelMeta"); JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
-            if(meta==null) throw new IOException("account model catalog missing");
+            if(meta==null) {
+                out.status=409; out.localRejection=true;
+                out.body="Trae 当前账号缺少该模型的目录信息，请先同步模型并检查账号权限";
+                out.response=errorResponse(409,out.body);return out;
+            }
             String sid=traeSessionId(account.optString("id"),U_SESSION.get(),payload);
             if(payload.has("metadata")) { if(!(payload.opt("metadata") instanceof JSONObject))throw new IOException("invalid local metadata");payload.remove("metadata"); }
             if(payload.has("stream_options")) {JSONObject options=payload.optJSONObject("stream_options");if(options==null || (options.has("include_usage") && !options.isNull("include_usage") && !(options.opt("include_usage") instanceof Boolean)))throw new IOException("unsupported stream options");payload.remove("stream_options");}

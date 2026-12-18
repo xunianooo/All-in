@@ -604,6 +604,7 @@ public final class TraeGatewayHttpTest {
             start=u.count.get();
             result=new JSONObject(post(g,path,new JSONObject()).body);
             check(result.optBoolean("ok")&&result.getJSONArray("models").toString().equals("[\"fixture\"]"),"optional 401 leaves the SOLO catalog: "+result);
+            check(result.optBoolean("partial"),"missing IDE catalog must be visible as partial");
             check(u.count.get()==start+2,"optional 401 does not refresh or retry");
             start=u.count.get();
             String claims=Base64.getUrlEncoder().withoutPadding().encodeToString(bytes("{\"data\":{\"scope\":\"saas\"}}"));

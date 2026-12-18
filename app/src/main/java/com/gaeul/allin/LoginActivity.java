@@ -91,6 +91,8 @@ public class LoginActivity extends Activity {
     private Button workBuddyCopyLinkButton;
     private String workBuddyBrowserUrl = "";
     private long workBuddyBrowserDeadline;
+    private volatile long lastWorkBuddyPoll;
+    private volatile String workBuddyProgress="正在确认授权";
     private String currentState = "";
     private String currentProvider = "workbuddy";
     private volatile RaccoonAuthorizationFlow raccoonAuthorizationFlow;
@@ -105,6 +107,8 @@ public class LoginActivity extends Activity {
     /** 设备流的用户码（GitHub 的设备页不认 ?user_code=，只能等页面出来后用 JS 填） */
     private String deviceFlowCode = "";
     private String antigravityFlowId = "";
+    private String traeCatalogAccount = "";
+    private Button traeCheck;
     private String traeFlowId = "";
     private String traeUrl = "";
     private String traeLastError = "";
@@ -226,7 +230,8 @@ public class LoginActivity extends Activity {
                     if(workBuddyInitializing)return;
                     if(isPolling) {
                         if (usesWorkBuddySystemBrowser()) {
-                            subtitleView.setText("正在确认本次授权。若网页还未登录，请继续在浏览器操作。");
+                            long elapsed=android.os.SystemClock.elapsedRealtime()-lastWorkBuddyPoll;
+                            subtitleView.setText(workBuddyProgress+"（"+elapsed/1000+" 秒前开始检查）。无需重复登录。");
                             return;
                         }
                         if(workBuddyFinishRequested==0)workBuddyFinishRequested=android.os.SystemClock.elapsedRealtime();
@@ -305,7 +310,7 @@ public class LoginActivity extends Activity {
         }
 
         if ("trae-cn".equals(currentProvider)) {
-            doneBtn.setText("检查状态");
+            traeCheck=doneBtn; doneBtn.setText("检查状态");
             LinearLayout content = new LinearLayout(this);
             content.setOrientation(LinearLayout.VERTICAL);
             content.setPadding(30, 32, 30, 20);
@@ -909,7 +914,7 @@ public class LoginActivity extends Activity {
     private void initTraeAuth(boolean fresh) {
         final int generation = ++traeGeneration;
         android.content.SharedPreferences prefs = getSharedPreferences("magpie", MODE_PRIVATE);
-        if (fresh) clearTraeFlow();
+        if (fresh) { clearTraeFlow(); traeCatalogAccount=""; traeCheck.setEnabled(true); traeCheck.setText("检查状态"); }
         traeFlowId = prefs.getString("trae_flow_id", "");
         traeUrl = prefs.getString("trae_flow_url", "");
         traeLastError = prefs.getString("trae_flow_error", "");
@@ -993,6 +998,32 @@ public class LoginActivity extends Activity {
     }
 
     private void checkTraeStatus() {
+        if (!traeCatalogAccount.isEmpty()) {
+            final String account=traeCatalogAccount;
+            final int generation=++traeGeneration;
+            traeCheck.setEnabled(false);
+            subtitleView.setText("账号已保存，正在重新同步该账号的模型…");
+            startLoginTask(()->{
+                boolean ready=false;
+                try {
+                    String body=new JSONObject().put("accountId",account).toString();
+                    LocalBridge.Result res=loginRequest("POST","/api/auth/trae-cn/sync-models",body,65000);
+                    JSONObject reply=new JSONObject(res.body);
+                    ready=res.status==200 && reply.optBoolean("ok") && reply.optInt("succeeded")==1;
+                } catch(Exception unavailable) { /* Keep the saved account available for manual sync. */ }
+                final boolean ok=ready;
+                postLoginUi(()->{
+                    if(!traeCurrent(generation))return;
+                    traeCheck.setEnabled(true);
+                    if(ok) {
+                        clearTraeFlow();
+                        Toast.makeText(this,"Trae 账号已就绪，模型同步成功",Toast.LENGTH_LONG).show();
+                        finish();
+                    } else subtitleView.setText("账号已保存，模型同步未成功。可稍后在账号池同步模型。");
+                });
+            });
+            return;
+        }
         if (traeFlowId.isEmpty()) {
             subtitleView.setText(traeLastError.isEmpty() ? "尚未发起授权，请点击重新发起授权" : traeLastError);
             return;
@@ -1010,7 +1041,8 @@ public class LoginActivity extends Activity {
             while (traeCurrent(generation) && (firstCheck || System.currentTimeMillis() < deadline)) {
                 firstCheck = false;
                 try {
-                    String body = gatewayGet("http://127.0.0.1:3425/api/auth/trae-cn/poll?flowId=" + URLEncoder.encode(id, "UTF-8"));
+                    LocalBridge.Result poll=loginRequest("GET","/api/auth/trae-cn/poll?flowId="+URLEncoder.encode(id,"UTF-8"),null,35000);
+                    String body=poll.transportError.isEmpty()?poll.body:null;
                     if (body == null) throw new java.io.IOException("无法连接网关");
                     JSONObject r = new JSONObject(body);
                     String status = r.optString("status", "");
@@ -1022,13 +1054,22 @@ public class LoginActivity extends Activity {
                         return;
                     }
                     failures = 0;
+                    if ("catalog-pending".equals(status) && r.optBoolean("ok") && !r.optString("keyId").isEmpty()) {
+                        postLoginUi(()->{
+                            if(!traeCurrent(generation))return;
+                            traeCatalogAccount=r.optString("keyId");
+                            traeCheck.setText("重试同步模型");
+                            subtitleView.setText(r.optString("hint"));
+                        });
+                        return;
+                    }
                     if ("ready".equals(status)) {
                         if (!Boolean.TRUE.equals(r.opt("ok")) || !(r.opt("keyId") instanceof String) || r.optString("keyId", "").trim().isEmpty()) {
                             postLoginUi(() -> { if (traeCurrent(generation)) rememberTraeFailure("未收到有效的账号保存确认，请检查账号池后重新授权"); });
                             return;
                         }
                         final String hint = r.optString("hint", "");
-                        postLoginUi(() -> { if (traeCurrent(generation)) { clearTraeFlow(); Toast.makeText(this, "Trae 账号已入池" + (hint.isEmpty() ? "" : "：" + hint), Toast.LENGTH_LONG).show(); finish(); } });
+                        postLoginUi(() -> { if (traeCurrent(generation)) { clearTraeFlow(); Toast.makeText(this, "Trae 已入池，当前可用目录 "+r.optInt("modelCount")+" 个模型，请在客户端刷新模型列表" + (hint.isEmpty() ? "" : "：" + hint), Toast.LENGTH_LONG).show(); finish(); } });
                         return;
                     }
                     if ("binding".equals(status)) postLoginUi(() -> { if (traeCurrent(generation)) subtitleView.setText("登录成功，正在绑定设备…"); });
@@ -1732,6 +1773,8 @@ public class LoginActivity extends Activity {
     private void startWorkBuddyPolling(final String state, final int generation) {
         isPolling=true;
         final boolean browser = usesWorkBuddySystemBrowser();
+        lastWorkBuddyPoll=android.os.SystemClock.elapsedRealtime();
+        workBuddyProgress="正在确认授权";
         workBuddyDoneButton.setText(browser ? "检查入池" : "完成入池");
         final long deadline = browser ? workBuddyBrowserDeadline : android.os.SystemClock.elapsedRealtime()+5*60*1000L;
         startLoginTask(() -> {
@@ -1739,11 +1782,14 @@ public class LoginActivity extends Activity {
             String lastPhase="";
             // An explicit retry asks the gateway to confirm the same flow, even at the deadline.
             boolean firstCheck = browser;
+            long nextDelay=1500L;
             while(isPolling && generation==workBuddyGeneration && (firstCheck || android.os.SystemClock.elapsedRealtime()<deadline)) {
                 firstCheck = false;
                 try {
-                    Thread.sleep(1500);
+                    Thread.sleep(Math.min(nextDelay,Math.max(0L,deadline-android.os.SystemClock.elapsedRealtime())));
+                    nextDelay=1500L;
                     if(!isPolling || generation!=workBuddyGeneration)return;
+                    lastWorkBuddyPoll=android.os.SystemClock.elapsedRealtime();
                     LocalBridge.Result response=loginRequest("GET",workBuddyAuthPath()+"poll-login?state="
                             +URLEncoder.encode(state,"UTF-8"),null,55000);
                     if(!response.transportError.isEmpty())throw new java.io.IOException("missing local confirmation");
@@ -1764,6 +1810,13 @@ public class LoginActivity extends Activity {
                     if("save-failed".equals(status) && result.opt("ok")==Boolean.FALSE) {
                         endWorkBuddyPolling(generation,false,"官方身份已确认，但保存未成功。请点「重试确认」；不会重新交换凭据");return;
                     }
+                    if(browser && (response.status==410 || response.status==409 || response.status==502)) {
+                        String detail=response.status==410 ? "授权已过期或网关已重启。请先查看账号池，未入池再重新授权。"
+                                :response.status==409 ? "本次登录的账号已移除或停用，请检查账号池。"
+                                :result.optJSONObject("error")!=null && "network-failed".equals(result.optJSONObject("error").optString("type")) ? "连续三次未收到有效响应，请检查网络后重新授权。"
+                                :"官方未能确认授权或账号身份，请在浏览器核对所选账号后重新授权。";
+                        endWorkBuddyPolling(generation,true,detail);return;
+                    }
                     if(response.status==410 || response.status==409 || response.status==502) {
                         endWorkBuddyPolling(generation,true,browser ? "本次授权已失效或官方未确认，请检查账号池后再重新授权。"
                                 : "本次授权已失效或官方未确认，请点「重新授权」。可使用原手机号");return;
@@ -1774,10 +1827,24 @@ public class LoginActivity extends Activity {
                     String phase=result.optString("phase");
                     boolean identity="identity".equals(phase);
                     long requested=workBuddyFinishRequested;
-                    if(!browser && requested!=0 && android.os.SystemClock.elapsedRealtime()-requested>=20000L) {
+                    if(result.optLong("retryAfterMs",0L)>0)workBuddyFinishRequested=0;
+                    else if(!browser && requested!=0 && android.os.SystemClock.elapsedRealtime()-requested>=20000L) {
                         endWorkBuddyPolling(generation,true,"官方尚未确认本次登录，请点「重新授权」。可使用原手机号");return;
                     }
-                    if(!phase.equals(lastPhase)) {
+                    long wait=result.optLong("retryAfterMs",0L);
+                    if(wait>0)nextDelay=Math.max(1500L,wait);
+                    if(browser || wait>0) {
+                        String progress=wait>0?("rate-limit".equals(result.optString("retryReason"))?"官方暂时限流":"官方响应超时")
+                                +"，约 "+((wait+999)/1000)+" 秒后自动确认，无需重新登录"
+                                :result.optBoolean("retrying")?"官方响应暂时不可用，正在重试"
+                                :identity?"已收到授权，正在确认所选账号"
+                                :"正在等待本次授权。若网页直接显示成功但未入池，请确认浏览器已完成本次授权和账号选择";
+                        workBuddyProgress=progress;
+                        if(!progress.equals(lastPhase)) {
+                            lastPhase=progress;
+                            postLoginUi(()->{if(generation==workBuddyGeneration && isPolling)subtitleView.setText(progress);});
+                        }
+                    } else if(!phase.equals(lastPhase)) {
                         lastPhase=phase;
                         postLoginUi(() -> {if(generation==workBuddyGeneration && isPolling)
                             subtitleView.setText(identity?"已收到授权，正在等待官方确认您选择的账号":
@@ -1791,7 +1858,9 @@ public class LoginActivity extends Activity {
                     }
                 }
             }
-            endWorkBuddyPolling(generation,true,"本次授权等待超时，请点「重新授权」");
+            endWorkBuddyPolling(generation,true,browser && lastPhase.startsWith("正在等待本次授权")
+                    ?"官方始终未确认本次授权。若网页直接显示成功，请退出官网账号后重新授权。"
+                    :"本次授权等待超时，请点「重新授权」");
         });
     }
     private void endWorkBuddyPolling(int generation,boolean fresh,String message) {
