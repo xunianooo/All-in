@@ -2612,8 +2612,22 @@ public class GatewayServer extends NanoHTTPD {
         return ensureStoredToken(provider, account, failedAccess, null);
     }
 
+    private static final AccountTokenCoordinator CN_RENEWALS = new AccountTokenCoordinator();
     private JSONObject ensureStoredToken(String provider, JSONObject account, String failedAccess,
                                          ScheduledRefresh scheduled) throws Exception {
+        if ("workbuddy".equals(provider) && "oauth".equals(account.optString("type"))) {
+            String id = storedTokenIdentity(account);
+            if (id == null) throw new IOException("Missing account identity");
+            // Include recovery and ahead checks in the same critical section as exchange + commit.
+            synchronized (CN_RENEWALS.stripe(provider, id)) {
+                return ensureCoordinatedToken(provider, account, failedAccess, scheduled);
+            }
+        }
+        return ensureCoordinatedToken(provider, account, failedAccess, scheduled);
+    }
+
+    private JSONObject ensureCoordinatedToken(String provider, JSONObject account, String failedAccess,
+                                               ScheduledRefresh scheduled) throws Exception {
         final boolean isWorkBuddy = isWorkBuddyProvider(provider);
         if (!"github-copilot".equals(provider) && !"antigravity".equals(provider) && !isWorkBuddy)
             throw new IllegalArgumentException("unsupported token provider");
@@ -2626,7 +2640,22 @@ public class GatewayServer extends NanoHTTPD {
         final JSONObject[] workBuddyPreSnapshot = new JSONObject[1];
         long marginMs = "github-copilot".equals(provider) ? COPILOT_REFRESH_LEAD_MS
                 : (isWorkBuddy ? WorkBuddyAuth.EARLY_MS : 180000L);
-        if (isWorkBuddy && failedAccess == null) {
+        final WorkBuddyRotation journal = "workbuddy".equals(provider) && configFile != null
+                ? new WorkBuddyRotation(configFile, id) : null;
+        if (journal != null && !hasPendingRotation(provider, id)) {
+            synchronized (this) {
+                JSONObject live = storedTokenAccount(configJson, provider, id);
+                if (live != null && !backupRetired && !stopping) {
+                    try {
+                        JSONObject recovered = journal.load(live);
+                        if (recovered != null) rememberPendingRotation(provider, id, live, recovered);
+                    } catch (Exception staleOrUnreadable) {
+                        // Never apply data from another generation. Existing spent fence remains active.
+                    }
+                }
+            }
+        }
+        if (isWorkBuddy && failedAccess == null && !hasPendingRotation(provider, id)) {
             long now = System.currentTimeMillis();
             JSONObject live;
             synchronized (this) {
@@ -2657,6 +2686,7 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
         }
+        final boolean restoringCn = journal != null && hasPendingRotation(provider, id);
         AccountTokenCoordinator.Store store = new AccountTokenCoordinator.Store() {
             public JSONObject read(String p, String key) throws Exception {
                 synchronized (GatewayServer.this) {
@@ -2732,15 +2762,18 @@ public class GatewayServer extends NanoHTTPD {
                         // WorkBuddy 方案 B：上游已返回新凭据但写盘瞬时失败时，必须保留在 pendingRotation 内存队列，
                         // 下次使用直接补写落盘而绝不重放旧凭据（对齐 magpie host.js unsaved / plugin unsavedSignIns）。
                         if (refreshValueRotatesOnExchange(p) && !isWorkBuddyProvider(p)) throw refreshOutcomeUnknown(p);
-                        // 上游给了新值、配置却写不进去：留在内存里等下次写入，绝不写到别处；
+                        // 配置写入失败时保留内存补写；国内版另有按凭据代次加密的恢复记录。
                         // 连内存快照都建不出来时如实说「没有保留」，不承诺做不到的事。
                         boolean retained = rememberPendingRotation(p, key, expected, candidate);
                         throw refreshRotationNotStored(p, retained);
                     }
                     settleRefreshFence(p, commitValue, rotated);
+                    if (durable && rotated && journal != null) journal.clear();
                     forgetPendingRotation(p, key);
                     publishConfig(copy);
-                    providerDiagnostics().recordRenewal(p, durable ? ProviderDiagnostics.Renewal.COMMITTED : ProviderDiagnostics.Renewal.PERSIST_FAILED,
+                    ProviderDiagnostics.Renewal success = restoringCn && rotated
+                            ? ProviderDiagnostics.Renewal.ROTATION_RECOVERED : ProviderDiagnostics.Renewal.COMMITTED;
+                    providerDiagnostics().recordRenewal(p, durable ? success : ProviderDiagnostics.Renewal.PERSIST_FAILED,
                             durable ? FailureLayers.Kind.NONE : FailureLayers.Kind.LOCAL_REJECTION);
                     if (scheduled != null) scheduled.recordPersistence(durable);
                     generation[0] = accountRevision(p, key);
@@ -2820,7 +2853,18 @@ public class GatewayServer extends NanoHTTPD {
             try {
                 // 落盘 fsync 间隙若发生断网/停服/配置变化，精准撤销本次预登记（一字节未发送）。
                 if (scheduled != null) scheduled.requireCurrent();
+                JSONObject before = journal == null ? null : new JSONObject(snapshot.toString());
                 JSONObject refreshedCandidate = delegate.refresh(snapshot, force);
+                if (journal != null && refreshedCandidate != null && !storedAccess(refreshedCandidate).isEmpty()
+                        && id.equals(storedTokenIdentity(refreshedCandidate))
+                        && refreshValueRotated(provider, value, refreshedCandidate.optString("refresh", ""))) {
+                    try { journal.save(before, refreshedCandidate); }
+                    catch (Exception unavailable) {
+                        // Still attempt the primary atomic write and retain the in-memory fallback.
+                        providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.PERSIST_FAILED,
+                                FailureLayers.Kind.LOCAL_REJECTION);
+                    }
+                }
                 if (refreshedCandidate != null && !refreshedCandidate.optString("refresh", "").isEmpty()
                         && refreshValueRotated(provider, value, refreshedCandidate.optString("refresh", "")))
                     noteSpentRefreshFence(provider, value);
@@ -2851,7 +2895,16 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 FailureLayers.Kind kind = failure.refreshRefused ? FailureLayers.Kind.AUTH
                         : (failure.status > 0 ? FailureLayers.http(failure.status) : FailureLayers.transport(failure));
-                providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.FAILED, kind);
+                ProviderDiagnostics.Renewal outcome = ProviderDiagnostics.Renewal.FAILED;
+                if (journal != null && failure.notSent && failure.status == 401) {
+                    kind = FailureLayers.Kind.LOCAL_REJECTION;
+                    outcome = value.trim().isEmpty() ? ProviderDiagnostics.Renewal.REFRESH_MISSING
+                            : snapshot.optLong("refreshExpiresAt",0)>0 && snapshot.optLong("refreshExpiresAt")<=System.currentTimeMillis()
+                            ? ProviderDiagnostics.Renewal.REFRESH_EXPIRED : ProviderDiagnostics.Renewal.REFRESH_INVALID;
+                } else if (journal != null && failure.refreshRefused) {
+                    outcome = ProviderDiagnostics.Renewal.REFRESH_REFUSED;
+                }
+                providerDiagnostics().recordRenewal(provider, outcome, kind);
                 throw failure;
             } catch (IOException failure) {
                 // 只有传输层证明「一个请求字节都没写」才精准撤销本次预登记；
@@ -4016,6 +4069,9 @@ public class GatewayServer extends NanoHTTPD {
             }
             if("trae-cn".equals(provider)) {
                 JSONObject raw=traeControl().api("/api/trae/checkin",Collections.emptyMap(),new JSONObject().put("accountId",id));
+                if("done".equals(raw.optString("outcome")) && raw.optJSONObject("status")!=null
+                        && raw.optJSONObject("status").optBoolean("checked_in",false))
+                    traeCredits().observe(id,System.currentTimeMillis(),false);
                 // The status balance is not evidence of this attempt's newly granted reward.
                 JSONObject result=new JSONObject().put("outcome",raw.optString("outcome","unknown"));
                 if("done".equals(raw.optString("outcome"))){JSONObject status=raw.optJSONObject("status");result.put("verified",status!=null&&Boolean.TRUE.equals(status.opt("checked_in"))).put("evidenceType","official_status").put("message","今日签到状态已确认；上游未提供本次新增奖励数额");}
@@ -5623,16 +5679,51 @@ public class GatewayServer extends NanoHTTPD {
             usage = TraeAuth.request(active, "/trae/api/v2/pay/ide_user_ent_usage", "POST",
                     new JSONObject().put("require_usage", true).put("req_source", 0), context.network, context);
         }
+        synchronized(this) {
+            if(!billingAccountCurrent("trae-cn",account)) throw new IOException("Trae account changed");
+            return traeCreditSummary(id,usage,System.currentTimeMillis());
+        }
+    }
+
+    // A same-day balance reading alone never blocks inference. Require a matching 4008.
+    static final class TraeCredits {
+        private final java.util.LinkedHashMap<String,Long> records=new java.util.LinkedHashMap<>();
+        static long nextDay(long now) {
+            return ((now+28800000L)/86400000L+1)*86400000L-28800000L;
+        }
+        synchronized long observe(String id,long now,boolean empty) {
+            if(!empty) { records.remove(id); return 0; }
+            long end=nextDay(now);
+            if(!Long.valueOf(-end).equals(records.get(id))) records.put(id,end);
+            if(records.size()>1024) records.remove(records.keySet().iterator().next());
+            return end;
+        }
+        synchronized long until(String id,long now,boolean refused) {
+            Long entry=records.get(id);
+            if(entry==null) return 0;
+            long end=Math.abs(entry);
+            if(end!=nextDay(now)) { records.remove(id); return 0; }
+            if(refused) records.put(id,-end);
+            return refused || entry<0 ? end : 0;
+        }
+    }
+    private TraeCredits traeCreditState;
+    synchronized TraeCredits traeCredits(){
+        if(traeCreditState==null) traeCreditState=new TraeCredits();
+        return traeCreditState;
+    }
+    JSONObject traeCreditSummary(String id,JSONObject usage,long now) throws IOException {
         JSONArray packs=usage.optJSONArray("user_entitlement_pack_list");
         if(packs==null) throw new IOException("Trae usage response missing entitlement packs");
-        long now=System.currentTimeMillis();
+        boolean live=false, uncertain=false, positivePack=false;
         double limit=0, used=0, lapsing=0; boolean unlimited=false, knownCreditLimit=false; long soonest=0;
         for(int i=0;i<packs.length();i++) {
-            JSONObject pack=packs.optJSONObject(i); if(pack==null) continue;
+            JSONObject pack=packs.optJSONObject(i); if(pack==null) { uncertain=true; continue; }
             JSONObject base=pack.optJSONObject("entitlement_base_info"), quota=base==null?null:base.optJSONObject("quota");
             Double packLimit=traeUsageNumber(quota==null?null:quota.opt("credits_limit"));
-            if(packLimit==null) continue;
+            if(packLimit==null || packLimit<0 && packLimit!=-1d) { uncertain=true; continue; }
             knownCreditLimit=true;
+            if(packLimit>0) positivePack=true;
             long expires=base==null?0L:TraeAuth.expiry(base.opt("end_time"));
             if(expires<=0L && base!=null) expires=TraeAuth.expiry(base.opt("expire_time"));
             if(expires<=0L) expires=TraeAuth.expiry(pack.opt("end_time"));
@@ -5645,6 +5736,7 @@ public class GatewayServer extends NanoHTTPD {
             double usedVal=packUsed!=null && packUsed>0 ? packUsed : 0d;
             if(usedVal>0) { used+=usedVal; if(!Double.isFinite(used)) throw new IOException("Trae usage amount overflow"); }
             boolean hasLeft=packLimit==-1d || (packLimit>0d && usedVal<packLimit);
+            live |= hasLeft;
             if(expires>now && hasLeft) {
                 double rest=packLimit==-1d ? 0d : Math.max(0d, packLimit-usedVal);
                 if(soonest==0 || expires<soonest) { soonest=expires; lapsing=rest; }
@@ -5653,12 +5745,15 @@ public class GatewayServer extends NanoHTTPD {
         }
         JSONObject allowance=new JSONObject().put("kind","allowance").put("scope","account").put("unit","credits")
                 .put("observedAt",now).put("windows",new JSONArray());
+        boolean drained=!uncertain && !unlimited && positivePack && !live;
+        long reset=traeCredits().observe(id,now,drained);
         if(unlimited) return allowance.put("unlimited",true);
         if(limit>0) {
             double percent=Math.max(0,Math.min(100,(used/limit)*100));
             JSONObject window=new JSONObject().put("name","Credits").put("used",traeUsageRound(percent))
                     .put("amount",traeUsageRound(used)).put("limit",traeUsageRound(limit)).put("unit","credits")
                     .put("remaining",traeUsageRound(Math.max(0,limit-used))).put("total",traeUsageRound(limit));
+            if(drained) soonest=reset;
             if(soonest>0) {
                 java.text.SimpleDateFormat format=new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",java.util.Locale.US);
                 format.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
@@ -5671,6 +5766,7 @@ public class GatewayServer extends NanoHTTPD {
         } else if(knownCreditLimit) {
             // An explicit zero credit limit is known zero; an empty/feature-only pack list is unknown.
             allowance.put("remaining",0);
+            if(drained) allowance.put("resetsAt",reset);
         }
         return allowance;
     }
@@ -13721,13 +13817,19 @@ public class GatewayServer extends NanoHTTPD {
         }
         JSONObject account=new JSONObject(incoming.toString());
         account.put("id",AccountPoolPolicy.newId("wb_")).put("addedAt",System.currentTimeMillis());
-        JSONObject saved=AccountPoolPolicy.upsert(target,account,provider);
+        JSONObject saved=AccountPoolPolicy.upsertWorkBuddyLogin(target,account,provider);
         // The login Flow retains its candidate on failure; do not publish a phantom pool slot.
         GatewayAccessCatalog.preserveAccountScope(configJson,staged);
         persistConfigStrict(staged);
         String savedId = saved.optString("id", "");
         invalidateBillingDisplayName(provider, savedId);
         String refresh=saved.optString("refresh","");
+        if ("workbuddy".equals(provider) && "oauth".equals(saved.optString("type"))
+                && !WorkBuddyAuth.isRefreshable(saved,System.currentTimeMillis())) {
+            providerDiagnostics().recordRenewal(provider,refresh.trim().isEmpty()
+                    ? ProviderDiagnostics.Renewal.REFRESH_MISSING : ProviderDiagnostics.Renewal.REFRESH_EXPIRED,
+                    FailureLayers.Kind.LOCAL_REJECTION);
+        }
         if(!refresh.isEmpty())try{releaseUnknownRefreshFence(provider,refresh);}catch(Exception ignored){}
         // A slow or unavailable catalog does not change the committed account receipt.
         if ("oauth".equals(incoming.optString("type"))) {
@@ -18374,10 +18476,10 @@ public class GatewayServer extends NanoHTTPD {
                         // Fixed-length HttpURLConnection may withhold a 401 body. A Bearer invalid_token
                         // challenge can authorize same-account renewal, but cannot open cross-account fallback.
                         String challenge = conn.getHeaderField("WWW-Authenticate");
-                        boolean knownTokenRefusal = !error.complete && challenge != null && challenge.length() <= 512
-                                && challenge.matches("(?i)^Bearer[ \\t]+(?:[^,]+,[ \\t]*)*error[ \\t]*=[ \\t]*\"invalid_token\"(?:[ \\t]*,.*)?$");
+                        boolean knownTokenRefusal = WorkBuddyAuth.isExplicitInvalidToken(challenge,
+                                error.complete ? error.body : null);
                         boolean canRenew = logical.attempts < maxAttempts && request.mayContinueAfterRejection()
-                                && (confirmed || knownTokenRefusal);
+                                && knownTokenRefusal;
                         if (canRenew && status == 401 && !renewed && "oauth".equals(target.account.optString("type"))
                                 && !target.account.optString("refresh", "").trim().isEmpty()) {
                             try {
@@ -22011,7 +22113,7 @@ public class GatewayServer extends NanoHTTPD {
             waitSec = st.retryAfterSeconds > 0 ? st.retryAfterSeconds : 30.0d;
             if (queueDiagOut != null && queueDiagOut.length > 0 && !activeType.isEmpty()) {
                 StringBuilder diag = new StringBuilder(activeType);
-                if (st.queueCount >= 0) diag.append(", ahead=").append(st.queueCount);
+                if (st.queueCount > 1) diag.append(", ahead=").append(st.queueCount - 1);
                 if (!st.subCode.isEmpty() && st.subCode.matches("[A-Za-z0-9_.-]{1,40}")) diag.append(", ").append(st.subCode);
                 queueDiagOut[0] = diag.toString();
             }
@@ -24209,6 +24311,16 @@ public class GatewayServer extends NanoHTTPD {
         return history;
     }
 
+    private void markTraeCreditLimit(Attempt out,String id,boolean refused) {
+        long now=System.currentTimeMillis();
+        long end=traeCredits().until(id,now,refused);
+        if(end==0) return;
+        out.status=429;
+        out.traeCreditReset=end;
+        out.retryAfter=Long.toString((end-now+999)/1000);
+        out.body="Trae 当前账号可用额度已耗尽（code 4008），请在北京时间次日 00:00 后签到，或补充额度后刷新余额";
+    }
+
     private void markTraeRateLimit(Attempt attempt, String account, String code) {
         if (attempt.status != 429 || account.isEmpty() || !"4011".equals(code)) return;
         long now = System.currentTimeMillis();
@@ -24221,6 +24333,9 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private Response traeErrorResponse(Attempt out, JSONArray rejections) {
+        if (out.traeCreditReset>0) return errorResponseWithDetail(429,new JSONObject()
+                .put("type","rate_limit_error").put("code","4008").put("message",out.body)
+                .put("resets_at",out.traeCreditReset/1000L));
         if (rejections.length()==0) return errorResponse(out.status,out.body);
         JSONObject detail = new JSONObject().put("message", out.body).put("type", "gateway_error")
                 .put("trae", new JSONObject().put("host", java.net.URI.create(TraeAuth.MODEL_HOST).getHost())
@@ -24240,6 +24355,13 @@ public class GatewayServer extends NanoHTTPD {
             Long rateUntil=traeRateUntil().get(selectedAccount);
             if(rateUntil!=null && rateUntil>System.currentTimeMillis()) {
                 out.status=429;out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";out.response=errorResponse(429,out.body);out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));return out;
+            }
+            markTraeCreditLimit(out,selectedAccount,false);
+            if(out.traeCreditReset>0) {
+                out.localRejection=true;
+                out.response=traeErrorResponse(out,rejections);
+                out.response.addHeader("Retry-After",out.retryAfter);
+                return out;
             }
             JSONObject account=traeControl().lease(selectedAccount,req);
             JSONObject all=account.optJSONObject("modelMeta"); JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
@@ -24313,6 +24435,7 @@ public class GatewayServer extends NanoHTTPD {
                 if(call.error!=null) throw call.error;
                 if(call.stream==null) {
                     out.status=call.status; out.body=call.body;
+                    if(out.status==429 && "4008".equals(call.code)) markTraeCreditLimit(out,selectedAccount,true);
                     markTraeRateLimit(out, selectedAccount, call.code);
                     out.response=traeErrorResponse(out,rejections);
                     if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);
@@ -24356,6 +24479,8 @@ public class GatewayServer extends NanoHTTPD {
             UsageLedger.Row trRow = U_ROW.get();
             if (trRow != null && e.code != null && !e.code.isEmpty()) trRow.upstreamErrorCode = e.code;
             out.status=e.status;out.body=e.safeMessage+"（code "+e.code+"）";out.ok=false;
+            if (target.account != null && out.status==429 && "4008".equals(e.code))
+                markTraeCreditLimit(out,target.account.optString("id"),true);
             if (target.account != null) markTraeRateLimit(out, target.account.optString("id"), e.code);
         } catch(OutboundRejected e) {
             recordRowFailureMeta(U_ROW.get(), "outbound_admission", "local_rejection");
@@ -24866,7 +24991,7 @@ public class GatewayServer extends NanoHTTPD {
 
     /** 单次转发的结果：成功就直接是响应；失败带上状态码与错误体供 retryable 判定 */
     private static class Attempt {
-        long workBuddyQuotaReset;
+        long workBuddyQuotaReset, traeCreditReset;
         CallEvidence.Builder callObservation;
         boolean stopFallback; // Terminal adapter result; preserve affinity and do not replay.
         boolean zcodePlanDenied;

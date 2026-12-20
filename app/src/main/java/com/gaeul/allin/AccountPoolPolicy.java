@@ -82,6 +82,11 @@ final class AccountPoolPolicy {
             accounts.put(incoming);
             return incoming;
         }
+        // A fresh WorkBuddy CN login replaces the grant, unlike an incremental token refresh.
+        if ("workbuddy".equals(provider) && "oauth".equals(value(incoming,"type"))) {
+            for (String field : WorkBuddyAuth.ROTATING_FIELDS)
+                if (!incoming.has(field)) found.remove(field);
+        }
         Iterator<String> names=incoming.keys();
         while (names.hasNext()) {
             String key=names.next();
@@ -126,6 +131,43 @@ final class AccountPoolPolicy {
             result.add(slot);
         }
         return result;
+    }
+
+    // A personal CN OAuth sign-in can change between these two official login domains.
+    // Keep the old slot when it is unique. If both exist, keep the exact slot and retire
+    // the obsolete route without deleting its id or any references to it.
+    private static void reconcileCnDomain(JSONArray accounts, JSONObject incoming) {
+        String domain=value(incoming,"domain"), uid=value(incoming,"uid");
+        if (!"oauth".equals(value(incoming,"type")) || uid.isEmpty() || uid.startsWith("anonymous_")
+                || !value(incoming,"enterpriseId").isEmpty() || !value(incoming,"site").isEmpty()) return;
+        String alias;
+        if ("www.workbuddy.cn".equals(domain)) alias="www.codebuddy.cn";
+        else if ("www.codebuddy.cn".equals(domain)) alias="www.workbuddy.cn";
+        else return;
+        JSONObject prior=null, exact=null;
+        for (int i=0;i<accounts.length();i++) {
+            JSONObject a=accounts.optJSONObject(i);
+            if (!uid.equals(value(a,"uid")) || !"oauth".equals(value(a,"type"))
+                    || !value(a,"enterpriseId").isEmpty() || !value(a,"site").isEmpty()
+                    || !value(a,"authMode").equals(value(incoming,"authMode"))
+                    || "desktop".equals(value(a,"source")) || "key".equals(value(a,"source"))) continue;
+            if (alias.equals(value(a,"domain"))) {
+                if (prior!=null) throw new IllegalArgumentException("Ambiguous WorkBuddy personal account");
+                prior=a;
+            } else if (domain.equals(value(a,"domain"))) {
+                if (exact!=null) throw new IllegalArgumentException("Ambiguous WorkBuddy personal account");
+                exact=a;
+            }
+        }
+        if (prior==null) return;
+        if (exact==null) prior.put("domain",domain);
+        else prior.put("enabled",false);
+    }
+
+    static JSONObject upsertWorkBuddyLogin(JSONObject provider, JSONObject incoming, String providerId) {
+        JSONArray accounts=provider.optJSONArray("accounts");
+        if ("workbuddy".equals(providerId) && accounts!=null) reconcileCnDomain(accounts,incoming);
+        return upsert(provider,incoming,providerId);
     }
 
     static JSONObject upsert(JSONObject provider, JSONObject incoming, String providerId) {

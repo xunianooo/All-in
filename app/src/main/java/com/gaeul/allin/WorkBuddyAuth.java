@@ -6,6 +6,8 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.net.ssl.*;
 
 /** WorkBuddy OAuth contract aligned with community 0.2.54; never retry an ambiguous refresh POST. */
@@ -60,16 +62,70 @@ final class WorkBuddyAuth {
         if (d.isEmpty() || "tencent.sso.copilot.tencent.com".equals(d) || "tencent.sso.codebuddy.cn".equals(d)) return base;
         return CLOUD_HOSTED_DOMAIN.matcher(d).matches() ? "https://" + d : base;
     }
-    /** 识别明确的 WorkBuddy access token 失效（响应头 WWW-Authenticate 或响应体明确令牌失效词），放过无关代理裸 401。 */
-    static boolean isExplicitInvalidToken(String wwwAuthenticate, String errorBody) {
-        if (wwwAuthenticate != null && wwwAuthenticate.toLowerCase(Locale.ROOT).contains("invalid_token")) {
-            return true;
+    private static final String AUTH_TOKEN = "[!#$%&'*+.^_\\x60|~0-9A-Za-z-]+";
+    private static final Pattern BEARER_CHALLENGE = Pattern.compile("(?i)\\s*Bearer[ \\t]+");
+    private static final Pattern AUTH_PARAM = Pattern.compile(
+            "\\s*(" + AUTH_TOKEN + ")\\s*=\\s*(?:\"((?:[^\"\\\\]|\\\\.)*+)\"|(" + AUTH_TOKEN + "))\\s*(?:,|$)");
+
+    static boolean bearerInvalidToken(String challenge) {
+        return "invalid_token".equalsIgnoreCase(bearerError(challenge));
+    }
+
+    // null means an ambiguous or malformed challenge. An empty result allows a body-only error.
+    private static String bearerError(String challenge) {
+        if (challenge == null || challenge.length() > 4096) return null;
+        Matcher scheme = BEARER_CHALLENGE.matcher(challenge);
+        if (!scheme.lookingAt()) return null;
+        Matcher param = AUTH_PARAM.matcher(challenge);
+        String error = null;
+        for (int start = scheme.end(); start < challenge.length(); start = param.end()) {
+            if (!param.region(start, challenge.length()).lookingAt()) return null;
+            if (!"error".equalsIgnoreCase(param.group(1))) continue;
+            if (error != null) return null;
+            error = param.group(2) == null ? param.group(3) : param.group(2);
         }
-        if (errorBody == null || errorBody.isEmpty()) return false;
-        String low = errorBody.toLowerCase(Locale.ROOT);
-        return low.contains("invalid_token") || low.contains("invalid token")
-                || low.contains("token_expired") || low.contains("token expired")
-                || low.contains("12153");
+        return error == null ? "" : error;
+    }
+
+    private static boolean tokenError(String value) {
+        switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "invalid_token": case "invalid token": case "token_expired": case "token expired":
+            case "access token expired": case "invalid access token": case "access_token_expired":
+                return true;
+            default: return false;
+        }
+    }
+
+    // Never search free text, challenge descriptions, or request IDs for a token error.
+    static boolean isExplicitInvalidToken(String challenge, String body) {
+        if (challenge != null && !challenge.trim().isEmpty()) {
+            String error = bearerError(challenge);
+            if (error == null) return false;
+            if (!error.isEmpty()) return "invalid_token".equalsIgnoreCase(error);
+        }
+        if (body == null || body.length() > 65536) return false;
+        if (tokenError(body)) return true;
+        try {
+            new BoundedStrictJson(body).run();
+            JSONObject root = new JSONObject(body);
+            JSONObject nested = root.optJSONObject("error");
+            for (JSONObject part : new JSONObject[]{root,nested}) {
+                if (part == null) continue;
+                for (String key : new String[]{"error","code","type"}) {
+                    String tag = part.optString(key,"").trim().toLowerCase(Locale.ROOT);
+                    if ("insufficient_scope".equals(tag) || "permission_denied".equals(tag)
+                            || "rate_limit_exceeded".equals(tag) || "insufficient_quota".equals(tag)) return false;
+                }
+            }
+            if (nested == null && tokenError(root.optString("error",""))) return true;
+            for (JSONObject part : new JSONObject[]{root,nested}) {
+                if (part == null) continue;
+                String code = part.optString("code","").trim();
+                if ("12153".equals(code) || tokenError(code) || tokenError(part.optString("type",""))) return true;
+                if (tokenError(part.optString("message","")) || tokenError(part.optString("msg",""))) return true;
+            }
+        } catch (Exception ignored) { }
+        return false;
     }
     static String providerOfOrigin(String url) {
         if("https://copilot.tencent.com".equals(url))return "workbuddy";

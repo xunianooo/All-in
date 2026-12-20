@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 覆盖 opencode-workbuddy-auth 0.2.54 关键对齐项的离线回归测试（P0 + P1 去企业云域名）：
- * 1) 刷新与登录 User-Agent: WorkBuddy/5.13.1；
+ * 1) 刷新与登录 User-Agent: WorkBuddy/5.13.2；
  * 2) merge() 对新 refreshToken JWT exp 解码与旧 refreshExpiresAt 清理；
  * 3) 长寿命凭据 AGED_MS(24h)/AHEAD_MS(10d) 主动滚续、退避、同 token 免写盘、失败降级保活；
  * 4) 后台 TokenMaintenance 覆盖 workbuddy / workbuddy-ai（离线延迟、恢复提交、401 停试）；
@@ -91,8 +91,8 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         JSONObject acc = oauthAccount("a1", longAccess, "r-old", (nowSec + 27 * 86400L) * 1000L, now + 5000L);
 
         Map<String, String> headers = WorkBuddyAuth.refreshHeaders("copilot.tencent.com", acc);
-        check("WorkBuddy/5.12.4".equals(WorkBuddyAuth.refreshHeaders("www.workbuddy.ai",acc).get("User-Agent")), "international refresh version");
-        check("WorkBuddy/5.13.1".equals(headers.get("User-Agent")), "refresh must send WorkBuddy/5.13.1 UA: " + headers);
+        check("WorkBuddy/5.12.5".equals(WorkBuddyAuth.refreshHeaders("www.workbuddy.ai",acc).get("User-Agent")), "international refresh version");
+        check("WorkBuddy/5.13.2".equals(headers.get("User-Agent")), "refresh must send WorkBuddy/5.13.2 UA: " + headers);
         check("r-old".equals(headers.get("X-Refresh-Token")), "refresh header carries refresh token");
         check("plugin".equals(headers.get("X-Auth-Refresh-Source")), "refresh source is plugin");
 
@@ -150,8 +150,8 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         WorkBuddyLogin.Flow flow = WorkBuddyLogin.begin("workbuddy",
                 (p, m, path, h, b) -> WorkBuddyLogin.call(p, m, path, h, b, mockFactory));
         check("st1".equals(flow.state), "login flow started");
-        check(seenUa.size() == 1 && "WorkBuddy/5.13.1".equals(seenUa.get(0)),
-                "WorkBuddyLogin.call must carry User-Agent WorkBuddy/5.13.1: " + seenUa);
+        check(seenUa.size() == 1 && "WorkBuddy/5.13.2".equals(seenUa.get(0)),
+                "WorkBuddyLogin.call must carry User-Agent WorkBuddy/5.13.2: " + seenUa);
     }
 
     // ------------------------------------------------------------------ 3: 提前滚续 + 退避 + 降级保活 + 免写盘
@@ -986,10 +986,70 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         }
     }
 
+    private static void verifyCnRotation(Path root) throws Exception {
+        Path dir = Files.createDirectory(root.resolve("cn-crash"));
+        Path f = dir.resolve("config.json");
+        long now = System.currentTimeMillis(), sec = now / 1000L;
+        JSONObject old = oauthAccount("cn1", "expired", "old-cn-refresh", now-10000, now+86400000);
+        JSONObject cfg = MultiAccountGatewayOfflineTest.config(new JSONArray().put(wbProvider("workbuddy", new JSONArray().put(old))));
+        GatewayServer first = MultiAccountGatewayOfflineTest.gateway(cfg, f);
+        AtomicInteger calls = new AtomicInteger();
+        String access = jwt(sec, sec+28*86400);
+        first.setTokenRefreshForTests((a, force) -> {
+            calls.incrementAndGet();
+            Files.delete(f);
+            Files.createDirectory(f);
+            Files.createFile(f.resolve("block"));
+            return WorkBuddyAuth.merge(a, new JSONObject().put("accessToken",access)
+                    .put("refreshToken","rotated-cn-secret").put("expiresIn",28*86400));
+        });
+        try {
+            try { ensure(first,"workbuddy",old); throw new AssertionError("disk failure expected"); }
+            catch (IOException expected) { check(calls.get()==1,"exchange before failed commit"); }
+        } finally { first.stop(); }
+        Files.delete(f.resolve("block"));
+        Files.delete(f);
+        Path journal;
+        try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+            journal = files.filter(x -> x.toString().endsWith(".rotation")).findFirst().get();
+        }
+        check(!new String(Files.readAllBytes(journal),StandardCharsets.UTF_8).contains("rotated-cn-secret"),"no plaintext rotation");
+        WorkBuddyRotation record = new WorkBuddyRotation(f.toFile(),"id:cn1");
+        try {
+            record.load(new JSONObject(old.toString()).put("refresh","new-login"));
+            throw new AssertionError("new login must reject previous journal");
+        } catch (java.security.GeneralSecurityException expected) { checks++; }
+        GatewayServer second = MultiAccountGatewayOfflineTest.gateway(cfg,f);
+        second.setTokenRefreshForTests((a, force) -> { calls.incrementAndGet(); throw new IOException("replay"); });
+        try {
+            JSONObject restored = ensure(second,"workbuddy",old);
+            check(second.providerDiagnostics().snapshot(cfg.getJSONArray("providers")).toString().contains("rotation_recovered"),"safe rotation recovery diagnostic");
+            check(access.equals(restored.optString("access")) && calls.get()==1,"restart recovered without second POST");
+            check(!Files.exists(journal) && new String(Files.readAllBytes(f),StandardCharsets.UTF_8).contains("rotated-cn-secret"),"durable then cleared");
+        } finally { second.stop(); }
+        old.put("refresh","another-login"); GatewayServer concurrent = MultiAccountGatewayOfflineTest.gateway(cfg,f);
+        calls.set(0);
+        concurrent.setTokenRefreshForTests((a,force) -> {
+            calls.incrementAndGet();
+            Thread.sleep(80);
+            return WorkBuddyAuth.merge(a,new JSONObject().put("accessToken",access)
+                    .put("refreshToken","parallel-cn").put("expiresIn",28*86400));
+        });
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(12);
+        try {
+            List<java.util.concurrent.Future<JSONObject>> jobs = new ArrayList<>();
+            for (int n=0;n<12;n++) jobs.add(pool.submit(() -> ensure(concurrent,"workbuddy",old)));
+            for (java.util.concurrent.Future<JSONObject> job : jobs)
+                check(access.equals(job.get(10,java.util.concurrent.TimeUnit.SECONDS).optString("access")),"same concurrent result");
+            check(calls.get()==1,"one exchange for twelve requests");
+        } finally { pool.shutdownNow(); concurrent.stop(); }
+    }
+
     public static void main(String[] args) throws Exception {
         Path root = Files.createTempDirectory("workbuddy-0254-parity-");
         try {
             verifyRefreshHeadersAndMerge();
+            verifyCnRotation(root);
             verifyAheadRenewalFallbackAndBackoff(root);
             verifyTokenMaintenanceForWorkBuddy(root);
             verifyEdgeResetProbe(root);

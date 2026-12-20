@@ -26,6 +26,7 @@ public final class WorkBuddyCheckinRegressionTest {
         check(r.getString("outcome").equals("claimed")&&r.getDouble("credit")==30&&r.getDouble("streak")==3,"official reward and streak");
         check(calls.size()==2,"one status then one claim");
         check(calls.get(0).getURL().toString().equals("https://copilot.tencent.com"+WorkBuddyCheckin.STATUS)&&calls.get(1).getURL().toString().equals("https://copilot.tencent.com"+WorkBuddyCheckin.CLAIM),"fixed official paths");
+        for(Conn c:calls) check(c.getRequestProperty("User-Agent").contains("WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3"),"CN Electron check-in UA");
         for(Conn c:calls){check(c.getRequestMethod().equals("POST")&&c.sent.toString("UTF-8").equals("{}"),"post empty object");check(!c.getInstanceFollowRedirects()&&c.disconnected,"no redirects, always disconnected");check(c.getRequestProperty("Authorization").equals("Bearer fixture-a")&&c.getRequestProperty("X-User-Id").equals("uid-a"),"selected account identity headers");}
         calls.clear();r=ask(status(false,false),0,null,calls);check(r.getString("outcome").equals("inactive")&&calls.size()==1,"inactive never claims");
         calls.clear();r=ask(env(0,new JSONObject().put("active",true).put("today_checked_in",true).put("today_credit",30).put("daily_credit",100)),0,null,calls);check(r.getString("outcome").equals("done")&&r.getDouble("credit")==30&&calls.size()==1,"actual today credit wins over daily forecast");

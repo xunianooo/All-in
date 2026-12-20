@@ -10,7 +10,7 @@
       "origin": "https://copilot.tencent.com",
       "path": "/v2/chat/completions",
       "headers": {
-        "User-Agent": "WorkBuddy/5.13.1 CLI/2.185.0",
+        "User-Agent": "WorkBuddy/5.13.2 CLI/2.185.0",
         "X-Requested-With": "XMLHttpRequest",
         "X-Product": "SaaS",
         "X-Agent-Intent": "craft",

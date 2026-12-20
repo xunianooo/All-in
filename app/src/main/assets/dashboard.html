@@ -10949,6 +10949,8 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     const providerDiagnosticOutcomes = new Map([
       ['unobserved','未观测'], ['success','成功'], ['failed','失败'], ['committed','已持久化'],
       ['memory_only','仅更新内存'], ['skipped','已跳过'], ['outcome_unknown','结果未知'], ['persist_failed','持久化失败'],
+      ['refresh_missing','缺少自动续期凭据'], ['refresh_expired','本地续期凭据已过期'], ['refresh_invalid','本地续期凭据格式异常'],
+      ['refresh_refused','上游拒绝续期'], ['rotation_recovered','已恢复并保存轮换凭据'],
       ['started','已开始'], ['completed','已完成'], ['deferred','已推迟'], ['no_candidate','无可用候选']
     ]);
     const providerDiagnosticFailures = new Map([

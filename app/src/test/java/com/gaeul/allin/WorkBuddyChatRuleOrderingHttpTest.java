@@ -53,8 +53,8 @@ public final class WorkBuddyChatRuleOrderingHttpTest {
         String route(){return provider+"/fixture-model";}
     }
     static final Site[] SITES={
-            new Site("workbuddy","https://copilot.tencent.com","WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"),
-            new Site("workbuddy-ai","https://www.workbuddy.ai","WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0")
+            new Site("workbuddy","https://copilot.tencent.com","WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"),
+            new Site("workbuddy-ai","https://www.workbuddy.ai","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36")
     };
 
     // ------------------------------------------------------------------ documents
@@ -196,7 +196,7 @@ public final class WorkBuddyChatRuleOrderingHttpTest {
                         site.provider+": an omitted name keeps the policy value: "+header(sent.headers,"X-Agent-Runtime"));
                 check("WorkBuddy".equals(header(sent.headers,"X-IDE-Type")),
                         site.provider+": IDE type default kept: "+header(sent.headers,"X-IDE-Type"));
-                check(("workbuddy".equals(site.provider)?"5.13.1":"5.12.4").equals(header(sent.headers,"X-IDE-Version")),
+                check(("workbuddy".equals(site.provider)?"5.13.2":"5.12.5").equals(header(sent.headers,"X-IDE-Version")),
                         site.provider+": IDE version default kept: "+header(sent.headers,"X-IDE-Version"));
                 check("application/json".equals(header(sent.headers,"Accept")),
                         site.provider+": chat accept default kept: "+header(sent.headers,"Accept"));

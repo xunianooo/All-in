@@ -6,8 +6,6 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /** Read-only account meter. Fixed origins; no chat, check-in, key guessing or redirects. */
 final class WorkBuddyAllowance {
@@ -16,11 +14,6 @@ final class WorkBuddyAllowance {
     static final String ACCOUNTS="/v2/plugin/accounts";
     /** WorkBuddy APISIX 边缘对超过 2 MiB 且 token 失效的请求会直接 TCP reset（对齐 0.2.54 EDGE_READS）。 */
     static final int EDGE_READS_BYTES = 2 * 1024 * 1024;
-    private static final String AUTH_TOKEN = "[!#$%&'*+.^_\\x60|~0-9A-Za-z-]+";
-    private static final Pattern BEARER_CHALLENGE = Pattern.compile("(?i)\\s*Bearer[ \\t]+");
-    private static final Pattern AUTH_PARAM = Pattern.compile(
-            "\\s*(" + AUTH_TOKEN + ")\\s*=\\s*(?:\"((?:[^\"\\\\]|\\\\.)*)\"|(" + AUTH_TOKEN + "))\\s*(?:,|$)");
-
     /**
      * 对齐 opencode-workbuddy-auth 0.2.54 {@code unanswered()}：大请求遭遇连接重置时，
      * 探测只读额度接口确认是否为 401 {@code invalid_token}；任何非 401 或网络异常均返回 false。
@@ -49,7 +42,7 @@ final class WorkBuddyAllowance {
             try (OutputStream out = c.getOutputStream()) { out.write(new byte[]{'{', '}'}); }
             int status = c.getResponseCode();
             if (status != 401) return false;
-            return bearerInvalidToken(c.getHeaderField("WWW-Authenticate"));
+            return WorkBuddyAuth.bearerInvalidToken(c.getHeaderField("WWW-Authenticate"));
         } catch (Exception ignored) {
             return false;
         } finally {
@@ -59,20 +52,7 @@ final class WorkBuddyAllowance {
             }
         }
     }
-    private static boolean bearerInvalidToken(String challenge) {
-        if (challenge == null || challenge.length() > 4096) return false;
-        Matcher scheme = BEARER_CHALLENGE.matcher(challenge);
-        if (!scheme.lookingAt()) return false;
-        Matcher param = AUTH_PARAM.matcher(challenge);
-        String error = null;
-        for (int start = scheme.end(); start < challenge.length(); start = param.end()) {
-            if (!param.region(start, challenge.length()).lookingAt()) return false;
-            if (!"error".equalsIgnoreCase(param.group(1))) continue;
-            if (error != null) return false;
-            error = param.group(2) == null ? param.group(3) : param.group(2);
-        }
-        return "invalid_token".equalsIgnoreCase(error);
-    }
+
 
     static final class Failure extends IOException {
         final String kind; final boolean invalidToken;
@@ -181,6 +161,7 @@ final class WorkBuddyAllowance {
             c=factory.open(url); c.setInstanceFollowRedirects(false); c.setRequestMethod("POST");
             c.setConnectTimeout(5000); c.setReadTimeout(5000);
             for(Map.Entry<String,String> h:headers.entrySet())c.setRequestProperty(h.getKey(),h.getValue());
+            if ("workbuddy".equals(provider) && SUMMARY.equals(path)) c.setRequestProperty("Accept-Language","zh");
             c.setRequestProperty("Content-Type","application/json"); c.setDoOutput(true); c.setFixedLengthStreamingMode(2);
             try(OutputStream out=c.getOutputStream()){out.write(new byte[]{'{','}'});}
             int status=c.getResponseCode();
@@ -296,6 +277,7 @@ final class WorkBuddyAllowance {
                 try {
                     c.setInstanceFollowRedirects(false);c.setRequestMethod("POST");c.setConnectTimeout((int)Math.min(4000,left));c.setReadTimeout((int)Math.min(4000,left));
                     for(Map.Entry<String,String> h:headers.entrySet())c.setRequestProperty(h.getKey(),h.getValue());
+                    if ("workbuddy".equals(provider)) c.setRequestProperty("Accept-Language","zh");
                     c.setRequestProperty("Content-Type","application/json");c.setDoOutput(true);byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(bytes.length);
                     try(OutputStream os=c.getOutputStream()){os.write(bytes);}
                     if(c.getResponseCode()!=200)throw new Failure("unavailable",false);
