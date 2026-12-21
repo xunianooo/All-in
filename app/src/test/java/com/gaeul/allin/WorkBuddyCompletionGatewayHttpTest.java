@@ -93,7 +93,40 @@ public final class WorkBuddyCompletionGatewayHttpTest {
    }
   }
  }
+ static void echo() throws Exception {
+  String r="跨分片重复推理测试-0123456789";
+  String thought=chunk(new JSONObject().put("reasoning_content",r),null);
+  String source=thought+chunk(new JSONObject().put("content",r.substring(0,6)),null)
+       +chunk(new JSONObject().put("content",r.substring(6)+r+"最终答案"),"stop")+"data: [DONE]\n\n";
+  WorkBuddyChatPolicy.Prepared p=WorkBuddyChatPolicy.prepare(new JSONObject().put("model","m"),null);
+  WorkBuddyChatPolicy.SseRestorer stream=p.newSseRestorer();
+  StringBuilder out=new StringBuilder();
+  for(int i=0;i<source.length();i++)out.append(stream.feed(source.substring(i,i+1),false));
+  out.append(stream.feed(null,true));
+  check(out.toString().contains("最终答案")&&out.indexOf(r)==out.lastIndexOf(r),"split echoes");
+  String partial=thought+chunk(new JSONObject().put("content",r.substring(0,7)),null);
+  check(p.restoreSseResponse(partial).contains(r.substring(0,7)+"\""),"partial at EOF");
+  check(p.restoreSseResponse(partial+"data: [DONE]\n\n").contains(r.substring(0,7)+"\""),"partial at DONE");
+  String tool=thought+chunk(new JSONObject().put("content",r).put("tool_calls",call("c","fn",r).get("tool_calls")),"tool_calls");
+  String filtered=p.restoreSseResponse(tool);
+  check(filtered.contains("tool_calls")&&filtered.contains("arguments")&&filtered.split(r,-1).length==3,"tool arguments preserved");
+  for(String x:new String[]{"brief",r,"a".repeat(65537)}) {
+   JSONObject msg=new JSONObject().put("reasoning",x).put("content",x+"answer");
+   JSONObject full=new JSONObject().put("choices",new JSONArray().put(new JSONObject().put("message",msg)));
+   JSONObject m=new JSONObject(p.restoreJsonResponse(full.toString())).getJSONArray("choices").getJSONObject(0).getJSONObject("message");
+   check(m.getString("content").equals(x.equals(r)?"answer":x+"answer"),"json bounds");
+  }
+  try(VendorPolicyGatewayHttpTest.Upstream u=new VendorPolicyGatewayHttpTest.Upstream((req,n)->new VendorPolicyGatewayHttpTest.Reply(200,"text/event-stream",source));
+      VendorPolicyGatewayHttpTest.Gateway g=new VendorPolicyGatewayHttpTest.Gateway(WorkBuddyCompatibilityGatewayHttpTest.config(),u,false)){
+   for(boolean live:new boolean[]{false,true}){
+    String path="/v1/chat/completions";
+    DeepSeekHarnessGatewayHttpTest.Result res=DeepSeekHarnessGatewayHttpTest.post(g.getListeningPort(),path,WorkBuddyCompatibilityGatewayHttpTest.request(path,live));
+    check(res.status==200 && res.body.contains("最终答案") && res.body.split(r,-1).length==2,"gateway echo "+live+" "+res.body);
+   }
+  }
+ }
  public static void main(String[] args) throws Exception {
+  echo();
   for(String s : new String[]{"length","tool-length","missing","unknown","error"}) run(s);
   for(boolean stream : new boolean[]{false,true}) for(String s : new String[]{"split","missing","empty"}) terminalTools(stream,s);
   failureEvidence();

@@ -335,6 +335,32 @@ final class WorkBuddyAuth {
         if(!enterprise.isEmpty()){headers.put("X-Enterprise-Id",enterprise);headers.put("X-Tenant-Id",enterprise);}
         return headers;
     }
+    // Only a specific denial invalidates a CN grant. Ignore arbitrary descriptions and request IDs.
+    static Failure refreshDenial(String provider,int status,JSONObject envelope) {
+        int code=envelope==null?0:envelope.optInt("code",0);
+        boolean cn="workbuddy".equals(provider);
+        boolean revoked=code==12153 || (!cn && status==401);
+        if(envelope!=null){
+            String msg=envelope.optString("msg","")+" "+envelope.optString("message","");
+            if(!cn) revoked |= "invalid_grant".equalsIgnoreCase(envelope.optString("error",""))
+                    || msg.toLowerCase(Locale.ROOT).contains("invalid_grant");
+            else for(JSONObject item:new JSONObject[]{envelope,envelope.optJSONObject("error")}){
+                if(item==null)continue;
+                if("12153".equals(item.optString("code","").trim())) {code=12153;revoked=true;}
+                for(String key:new String[]{"error","code","type","message","msg","error_description"}){
+                    Object raw=item.opt(key);
+                    if(!(raw instanceof String))continue;
+                    String value=((String)raw).trim().toLowerCase(Locale.ROOT);
+                    if(value.matches("(?:refresh token failed:.*?\\b)?invalid_grant(?:\\s*:.*)?")
+                            || (status==401 && value.matches("(?:refresh token failed:.*?\\b)?refresh token revoked(?:\\s*\\(http 401\\))?")))
+                        revoked=true;
+                }
+            }
+        }
+        if(cn && status==401 && !revoked)
+            return new Failure("refresh HTTP 401",false,status,code,false,true);
+        return new Failure("refresh HTTP "+status+(code!=0?" code "+code:""),false,status,code,revoked);
+    }
     private static JSONObject exchange(String provider,JSONObject account)throws Exception {
         URI u=URI.create(refreshOrigin(provider,account));Socket raw=null;SSLSocket tls=null;boolean sent=false;int status=0;
         long deadline=System.nanoTime()+30000000000L;
@@ -361,18 +387,11 @@ final class WorkBuddyAuth {
             String rawBody=new String(body.toByteArray(),StandardCharsets.UTF_8);
             JSONObject envelope=null;
             try{if(!rawBody.trim().isEmpty())envelope=new JSONObject(rawBody);}catch(Exception ignored){}
-            int apiCode=envelope==null?0:envelope.optInt("code",0);
-            String envError = envelope == null ? "" : envelope.optString("error", "");
-            String envMsg = envelope == null ? "" : (envelope.optString("msg", "") + " " + envelope.optString("message", ""));
-            boolean invalidGrant = status == 401 || apiCode == 12153
-                    || "invalid_grant".equalsIgnoreCase(envError)
-                    || envMsg.toLowerCase(Locale.ROOT).contains("invalid_grant");
-            if(status<200||status>=300)throw new Failure("refresh HTTP "+status+(apiCode!=0?" code "+apiCode:""),false,status,apiCode,invalidGrant);
+            Failure denial=refreshDenial(provider,status,envelope);
+            if(status<200||status>=300)throw denial;
             if(envelope==null)throw new Failure("invalid refresh JSON",false,status,0,false);
             Object code=envelope.opt("code");
-            if(invalidGrant || (code!=null && code!=JSONObject.NULL && !"0".equals(String.valueOf(code)))) {
-                throw new Failure("refresh refused"+(apiCode!=0?" ("+apiCode+")":""),false,status,apiCode,invalidGrant);
-            }
+            if(denial.refreshRefused || (code!=null && code!=JSONObject.NULL && !"0".equals(String.valueOf(code)))) throw denial;
             JSONObject data=envelope.optJSONObject("data");return data==null?envelope:data;
         }catch(Exception failure){if(failure instanceof Failure)throw failure;throw new Failure(sent?"refresh result unknown; sign in again":"refresh not sent",!sent,status,0,false,false);}
         finally{if(tls!=null)try{tls.close();}catch(Exception ignored){}else if(raw!=null)try{raw.close();}catch(Exception ignored){}}

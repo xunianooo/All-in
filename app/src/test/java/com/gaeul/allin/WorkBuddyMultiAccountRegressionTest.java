@@ -260,6 +260,48 @@ public final class WorkBuddyMultiAccountRegressionTest {
         check(!WorkBuddyAuth.isExplicitInvalidToken(null,"{\"error\":\"insufficient_scope\",\"message\":\"invalid_token\"}"),"scope rejection wins");
     }
 
+    private static void cnRefreshDenials(Path root)throws Exception {
+        for(JSONObject body:new JSONObject[]{null,new JSONObject(),new JSONObject().put("request_id","12153")
+                .put("msg","see invalid_grant docs").put("error","unauthorized")}){
+            WorkBuddyAuth.Failure f=WorkBuddyAuth.refreshDenial("workbuddy",401,body);
+            check(!f.refreshRefused && f.transientEdgeRefusal,"bare 401 does not revoke");
+        }
+        for(JSONObject body:new JSONObject[]{new JSONObject().put("code",12153),new JSONObject().put("error","invalid_grant"),
+                new JSONObject().put("error",new JSONObject().put("code","12153")),
+                new JSONObject().put("msg","refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)")})
+            check(WorkBuddyAuth.refreshDenial("workbuddy",200,body).refreshRefused,"explicit denial on HTTP 200");
+        check(WorkBuddyAuth.refreshDenial("workbuddy-ai",401,null).refreshRefused,"AI unchanged");
+        check(WorkBuddyAuth.refreshDenial("workbuddy",401,new JSONObject().put("msg","refresh token revoked")).refreshRefused,"revoked phrase");
+        for(boolean revoked:new boolean[]{false,true}){
+            Path file=Files.createDirectory(root.resolve("edge-"+revoked)).resolve("config.json");
+            JSONObject a=oauth("account-test","private-access","",1);
+            JSONObject cfg=MultiAccountGatewayOfflineTest.config(new JSONArray().put(provider("workbuddy",new JSONArray().put(a),"shared")));
+            AtomicInteger calls=new AtomicInteger();
+            for(int pass=0;pass<2;pass++){
+                GatewayServer gw=MultiAccountGatewayOfflineTest.gateway(cfg,file);
+                try {
+                    gw.setTokenRefreshForTests((snapshot,force)->{
+                        if(calls.incrementAndGet()==1)throw WorkBuddyAuth.refreshDenial("workbuddy",401,
+                                new JSONObject().put("code",revoked?12153:0).put("request_id","private-request"));
+                        return WorkBuddyAuth.merge(snapshot,new JSONObject().put("accessToken","new-secret")
+                                .put("refreshToken","new-refresh").put("expiresIn",3600));
+                    });
+                    for(int i=0;i<2;i++){
+                        try {check("new-secret".equals(ensure(gw,a).getString("access")) && pass==1 && !revoked,"only transient may recover");}
+                        catch(IOException expected){check(pass==0 || revoked,"permanent denial or local hold");}
+                    }
+                    check(calls.get()==(pass==1&&!revoked?2:1),"no immediate replay and no replay after revocation");
+                    JSONObject log=WorkBuddyRenewalLog.snapshot(file.toFile());
+                    JSONObject first=log.getJSONObject(WorkBuddyRenewalLog.slot("id:account-test")).getJSONObject("firstFailure");
+                    check(first.getInt("http")==401 && first.getInt("code")== (revoked?12153:0)
+                            && first.getString("event").equals(revoked?"REVOKED":"EDGE_401"),"original denial survives later events");
+                    for(String key:new String[]{"private-","account-test","new-secret","new-refresh","verified-user"})
+                        check(!log.toString().contains(key),"log is redacted");
+                    if(pass==1&&!revoked)check(log.toString().contains("ROTATED")&&log.toString().contains("SAVED"),"rotation committed");
+                } finally {gw.stop();}
+            }
+        }
+    }
     private static void refresh(Path root)throws Exception {
         JSONObject expired=oauth("refresh-A","old-access","team-1",System.currentTimeMillis()-1);
         JSONObject other=oauth("refresh-B","other-access","other-team",System.currentTimeMillis()+3600000);
@@ -469,7 +511,7 @@ public final class WorkBuddyMultiAccountRegressionTest {
 
     public static void main(String[] args)throws Exception {
         Path root=Files.createTempDirectory("workbuddy-multi-regression-");
-        try {cnDomains();cnChallenge();cnRelogin(root);loginAndCatalog(root);internationalLogin(root);deletedIdentityCanRejoin(root);refresh(root);headersAndHttp();check(IngressMemoryBudget.usedBytes()==0,"HTTP resources and body budgets released");System.out.println("WorkBuddyMultiAccountRegressionTest PASS checks="+checks);}
+        try {cnRefreshDenials(root);cnDomains();cnChallenge();cnRelogin(root);loginAndCatalog(root);internationalLogin(root);deletedIdentityCanRejoin(root);refresh(root);headersAndHttp();check(IngressMemoryBudget.usedBytes()==0,"HTTP resources and body budgets released");System.out.println("WorkBuddyMultiAccountRegressionTest PASS checks="+checks);}
         finally{NetworkPolicy.configure(null);MultiAccountGatewayOfflineTest.clean(root);}
     }
 }
