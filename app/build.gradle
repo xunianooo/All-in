@@ -15,7 +15,7 @@ android {
         applicationId 'com.gaeul.allin'
         minSdk 24
         targetSdk 34
-        versionCode 293
+        versionCode 296
         versionName '1.3.4-test-hotfix'
         testInstrumentationRunner 'com.gaeul.allin.RepairInstrumentation'
     }
@@ -300,13 +300,7 @@ def offlineTestMains = [
         'com.gaeul.allin.ToolCallContractOfflineTest',
         'com.gaeul.allin.ToolContractStrictOfflineTest',
         'com.gaeul.allin.RequestDiagnosticsOfflineTest',
-        'com.gaeul.allin.ProviderQuirksOfflineTest',
-        'com.gaeul.allin.WorkBuddyNativeQuirksHttpTest',
-        'com.gaeul.allin.AnthropicOutputDefaultQuirksHttpTest',
-        'com.gaeul.allin.WorkBuddyChatRuleOrderingHttpTest',
-        'com.gaeul.allin.SignedQuirksStoreOfflineTest',
-        'com.gaeul.allin.QuirksUpdateControllerOfflineTest',
-        'com.gaeul.allin.QuirksHttpsTransportOfflineTest',
+        'com.gaeul.allin.AnthropicPackageDefaultsHttpTest',
         'com.gaeul.allin.MiniMaxLifecycleOfflineTest',
         'com.gaeul.allin.MiniMaxRefreshJournalOfflineTest',
         'com.gaeul.allin.MiniMaxIntegrationHttpTest',
@@ -547,7 +541,7 @@ tasks.register('patienceRoutingHttpTests', JavaExec) {
 tasks.named('streamingHttpTests') { dependsOn 'patienceRoutingHttpTests' }
 
 // Protocol contract and diagnostic loopback regressions share the existing local HTTP gate.
-['ProtocolDiagnosticsHttpTest', 'ToolContractFailoverHttpTest', 'SessionAffinityHttpTest', 'AccountConversationHttpTest', 'WorkBuddyConversationHttpTest', 'WorkBuddyHistoryHttpTest', 'ProviderQuirksHttpTest', 'QuirksGatewayHttpTest', 'MiniMaxIntegrationHttpTest', 'IngressBodyHttpTest', 'IngressGatewayHttpTest', 'ImageGatewayHttpTest', 'LiveCountersPersistenceHttpTest', 'ErrorDiagnosticsEndToEndHttpTest', 'CodexDiagnosticsAndRedactionHttpTest'].each { name ->
+['ProtocolDiagnosticsHttpTest', 'ToolContractFailoverHttpTest', 'SessionAffinityHttpTest', 'AccountConversationHttpTest', 'WorkBuddyConversationHttpTest', 'WorkBuddyHistoryHttpTest', 'MiniMaxIntegrationHttpTest', 'IngressBodyHttpTest', 'IngressGatewayHttpTest', 'ImageGatewayHttpTest', 'LiveCountersPersistenceHttpTest', 'ErrorDiagnosticsEndToEndHttpTest', 'CodexDiagnosticsAndRedactionHttpTest'].each { name ->
     def taskName = name.substring(0, 1).toLowerCase() + name.substring(1)
     tasks.register(taskName, JavaExec) {
         dependsOn 'compileOfflineTests'

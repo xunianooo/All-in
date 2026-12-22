@@ -141,14 +141,17 @@ public final class WorkBuddyPolicy {
             h.put("X-Domain", expectedHost);
         }
         if (!uid.isEmpty()) h.put("X-User-Id", uid);
-        h.put("User-Agent", ai?AI_ELECTRON_UA:agent(false));
+        h.put("User-Agent", imageRoute && ai ? AI_ELECTRON_UA : agent(ai));
         if(ai){h.put("Accept-Language","en");h.put("X-Client-Commit",AI_BUILD_COMMIT);h.put("X-Client-Release-Date",AI_BUILD_DATE);}
         h.put("X-Requested-With", "XMLHttpRequest");
         h.put("X-Product", "SaaS");
         h.put("X-IDE-Type", "WorkBuddy");
         h.put("X-IDE-Name", "WorkBuddy");
         h.put("X-IDE-Version", app(ai));
-        h.put("X-Agent-Intent", "craft");
+        String model = outboundPayload == null ? "" : outboundPayload.optString("model","");
+        boolean custom = model.startsWith("custom:") || model.startsWith("custom-local:");
+        if (imageRoute || !custom) h.put("X-Agent-Intent", "craft");
+        if (!imageRoute && !custom) h.put("X-Private-Data", "true");
         h.put("X-Agent-Purpose", "conversation");
         h.put("X-Agent-Type", "main");
         h.put("X-Agent-Runtime", "local-agent");
@@ -158,7 +161,7 @@ public final class WorkBuddyPolicy {
         h.put("X-Stainless-Retry-Count", "0");
         h.put("X-Stainless-Timeout", "1200");
         h.put("X-Stainless-Lang", "js");
-        h.put("X-Stainless-Package-Version", "6.25.0");
+        h.put("X-Stainless-Package-Version", imageRoute ? "6.25.0" : "7.39.0");
         h.put("X-Stainless-OS", "Linux");
         h.put("X-Stainless-Arch", "arm64");
         h.put("X-Stainless-Runtime", "node");

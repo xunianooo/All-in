@@ -12,7 +12,7 @@ const end = source.indexOf('<section id="tab-gateway"', start);
 assert(start >= 0 && end > start);
 const advanced = source.slice(start, source.lastIndexOf('</section>', end));
 const fixture = `<!doctype html><html class="glass-ui"><head>${css}<style>html{scroll-behavior:auto}</style></head><body class="liquid-glass">
-<details class="card" id="outer"><summary class="card-title">供应商兼容规则</summary><p>规则内容</p><details id="nested"><summary>更多</summary><p>嵌套内容</p></details><div style="height:130px">详细配置</div></details>
+<details class="card" id="outer"><summary class="card-title">网关设置</summary><p>规则内容</p><details id="nested"><summary>更多</summary><p>嵌套内容</p></details><div style="height:130px">详细配置</div></details>
 <div id="next">下一张卡片</div><div id="custom" class="fold-container" hidden><div style="height:88px;margin:12px 0">输入区域</div></div>${advanced}<pre id="result">WAIT</pre>
 <script>
 const motion = {matches:false, addEventListener(type, callback) { this.onchange = callback; }};

@@ -9,7 +9,6 @@
 - Qoder输出限制：两个字段严格正整数并取小；小于64在发送前明确400，不静默突破客户端或治理上限；缺失默认32000。
 - ZCode：仅官方Messages端点的ZCode请求，将ToolSearch临时改名并同步工具声明、历史及具名选择，响应在交付或协议转换前恢复。移除DeferredToolPlaceholder/defer_loading；已有ToolSearchTool冲突时不改。工具ID、参数、正文及不透明thinking/signature不做全局替换。覆盖Coding Plan/gift、原生/桥接、流式/非流式；受保护历史仍服从现有原生门禁，不为gift绕过。
 - ZCode拒绝分类、gift摘要失败不落付费Plan、账号缓存隔离及200错误信封继续保留；Cline图片路由补vision但尊重用户选项。
-- 较旧签名规则缓存不覆盖较新内置1.0.2；缓存保留以供验证/后续更新，线上规则源独立维护。
 
 ## 验证与范围
 

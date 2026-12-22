@@ -7,13 +7,9 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import com.gaeul.allin.json.JSONObject;
 import com.gaeul.allin.json.JSONArray;
 
@@ -42,12 +38,6 @@ public final class WorkBuddyNativeTransport {
         public final int connectTimeoutMillis, readTimeoutMillis;
         public final WorkBuddyHarnessPolicy.Report dshReport;
         public final Map<String,String> protocolHeaders;
-        /**
-         * Compatibility values for this exact destination, resolved by the caller from the
-         * request-scoped rule snapshot before the first send. They are static client fingerprint
-         * values only; see {@link #applyRuleHeaders}.
-         */
-        public final Map<String,String> ruleHeaders;
         public final BeforeDispatch beforeDispatch;
 
         public Request(String provider, String model, String credential, JSONObject account,
@@ -62,22 +52,12 @@ public final class WorkBuddyNativeTransport {
                 boolean clientWantsStream, int connectTimeoutMillis, int readTimeoutMillis,
                 WorkBuddyHarnessPolicy.Report dshReport, Map<String,String> protocolHeaders,
                 BeforeDispatch beforeDispatch) {
-            this(provider,model,credential,account,session,body,modelMetadata,hideDsh,clientWantsStream,
-                    connectTimeoutMillis,readTimeoutMillis,dshReport,protocolHeaders,
-                    Collections.<String,String>emptyMap(),beforeDispatch);
-        }
-        public Request(String provider, String model, String credential, JSONObject account,
-                String session, JSONObject body, JSONObject modelMetadata, boolean hideDsh,
-                boolean clientWantsStream, int connectTimeoutMillis, int readTimeoutMillis,
-                WorkBuddyHarnessPolicy.Report dshReport, Map<String,String> protocolHeaders,
-                Map<String,String> ruleHeaders, BeforeDispatch beforeDispatch) {
             this.provider=provider; this.model=model; this.credential=credential; this.account=account;
             this.session=session; this.body=body; this.modelMetadata=modelMetadata;
             this.hideDsh=hideDsh; this.clientWantsStream=clientWantsStream;
             this.connectTimeoutMillis=connectTimeoutMillis; this.readTimeoutMillis=readTimeoutMillis;
             this.dshReport=dshReport;
             this.protocolHeaders=protocolHeaders==null?Collections.<String,String>emptyMap():new LinkedHashMap<>(protocolHeaders);
-            this.ruleHeaders=ruleHeaders==null?Collections.<String,String>emptyMap():new LinkedHashMap<>(ruleHeaders);
             this.beforeDispatch=beforeDispatch;
         }
     }
@@ -247,9 +227,6 @@ public final class WorkBuddyNativeTransport {
             if(request.readTimeoutMillis>0)connection.setReadTimeout(request.readTimeoutMillis);
             connection.setRequestProperty("Content-Type","application/json");
             for(Map.Entry<String,String> h:auth.entrySet())connection.setRequestProperty(h.getKey(),h.getValue());
-            // Compatibility values restyle the static fingerprint only; identity, conversation and
-            // the client's own Anthropic protocol headers are already set and stay untouched.
-            applyRuleHeaders(connection,request.ruleHeaders);
             for(Map.Entry<String,String> h:request.protocolHeaders.entrySet()) {
                 if(h.getValue()==null || h.getValue().length()>8192
                         || h.getValue().indexOf('\r')>=0 || h.getValue().indexOf('\n')>=0)
@@ -305,51 +282,6 @@ public final class WorkBuddyNativeTransport {
         }
     }
 
-    /**
-     * The only names an engine 2 rule may set on this route: exactly the static client
-     * fingerprint this transport already sends from {@code WorkBuddyPolicy.nativeHeaders}. A rule
-     * may restyle that fingerprint and nothing else. Credential ({@code Authorization},
-     * {@code X-API-Key}), account ({@code X-User-Id}, {@code X-Domain}), conversation/turn
-     * identity ({@code X-Conversation-*}, {@code X-Request-ID}), framing ({@code Content-Type},
-     * {@code Content-Encoding}, {@code Content-Length}) and the client's own Anthropic protocol
-     * headers ({@code anthropic-version}, {@code anthropic-beta}) are outside the set, so a rule
-     * cannot rename the caller, replace a secret, break SSE, or change the Messages contract even
-     * if a snapshot were ever wider than the parser allows.
-     *
-     * <p>This set and {@code ProviderQuirks.NATIVE_HEADERS} are one contract read twice: the parser
-     * refuses a name this filter would drop, and this filter drops a name the parser would refuse,
-     * so neither side can grow alone. The {@code X-Stainless-*} entries are literals of the
-     * installed client build in {@code WorkBuddyPolicy.endpointHeaders} — including the retry count
-     * and timeout it announces — and the transport encoding is still not among them.
-     */
-    private static final Set<String> RULE_HEADERS = Collections.unmodifiableSet(new LinkedHashSet<>(
-            Arrays.asList("user-agent", "x-requested-with", "x-product", "x-ide-type", "x-ide-name",
-                    "x-ide-version", "x-agent-intent", "x-agent-purpose", "x-agent-type",
-                    "x-agent-runtime", "accept",
-                    "x-stainless-lang", "x-stainless-package-version", "x-stainless-os",
-                    "x-stainless-arch", "x-stainless-runtime", "x-stainless-runtime-version",
-                    "x-stainless-retry-count", "x-stainless-timeout")));
-
-    /** Applied after identity headers, so only the allowlisted static values can be replaced. */
-    private static void applyRuleHeaders(HttpURLConnection connection, Map<String,String> headers) {
-        if (headers == null || headers.isEmpty()) return;
-        for (Map.Entry<String,String> h : headers.entrySet()) {
-            String name = h.getKey() == null ? "" : h.getKey().trim();
-            String value = h.getValue();
-            if (!RULE_HEADERS.contains(name.toLowerCase(Locale.ROOT))) continue;
-            if (value == null || value.isEmpty() || value.length() > 256 || !printableAscii(value)) continue;
-            connection.setRequestProperty(name, value);
-        }
-    }
-
-    /** Same value space the rules document itself allows: visible ASCII, no controls, no folds. */
-    private static boolean printableAscii(String value) {
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < 0x20 || c > 0x7e) return false;
-        }
-        return true;
-    }
 
     private static boolean protectedMessage(JSONObject message) {
         if(message==null)return false;

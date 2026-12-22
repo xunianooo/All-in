@@ -36,6 +36,23 @@ public final class WorkBuddyCheckinRegressionTest {
         calls.clear();r=WorkBuddyCheckin.checkin("workbuddy",WorkBuddyAllowanceRegressionTest.account("a"),url->{Conn c=new Conn(url,status(true,false));if(url.endsWith(WorkBuddyCheckin.CLAIM))c.http=401;calls.add(c);return c;});check(r.getString("outcome").equals("ineligible")&&calls.size()==2,"client eligibility refusal no refresh/replay");
         calls.clear();r=WorkBuddyCheckin.checkin("workbuddy",WorkBuddyAllowanceRegressionTest.account("a"),url->{Conn c=new Conn(url,status(true,false));if(url.endsWith(WorkBuddyCheckin.CLAIM))c.text="<html>";calls.add(c);return c;});check(r.getString("outcome").equals("unknown")&&calls.size()==2,"unreadable claim unknown not success");
         calls.clear();r=WorkBuddyCheckin.checkin("workbuddy",WorkBuddyAllowanceRegressionTest.account("a"),url->{if(url.endsWith(WorkBuddyCheckin.CLAIM))throw new IOException("lost answer");Conn c=new Conn(url,status(true,false));calls.add(c);return c;});check(r.getString("outcome").equals("failed")&&!r.getBoolean("claimPossible"),"factory failure before claim send is a query/preflight failure");
+        JSONObject ai=WorkBuddyAllowanceRegressionTest.account("ai").put("domain","www.workbuddy.ai");
+        for(boolean done:new boolean[]{false,true}){
+            calls.clear();
+            r=WorkBuddyCheckin.checkin("workbuddy-ai",ai,url->{
+                check(url.startsWith("https://www.workbuddy.ai/"),"international origin");
+                Conn c=new Conn(url,env(0,url.endsWith(WorkBuddyCheckin.STATUS)?
+                        new JSONObject().put("active",true).put("today_checked_in",done).put("today_credit",25):
+                        new JSONObject().put("credit",25).put("daily_credit",25).put("bonus_credit",0)));
+                calls.add(c);return c;
+            });
+            check(r.getDouble("credit")==25 && r.getString("outcome").equals(done?"done":"claimed") && calls.size()==(done?1:2),"AI one grant or status only");
+            for(Conn c:calls)check(WorkBuddyPolicy.AI_ELECTRON_UA.equals(c.getRequestProperty("User-Agent"))&&"www.workbuddy.ai".equals(c.getRequestProperty("X-Domain")),"AI checkin headers");
+        }
+        for(String field:new String[]{"enterpriseId","tenantId","type"}){
+            JSONObject invalid=new JSONObject(ai.toString()).put(field,field.equals("type")?"api":"org");
+            check(!CheckinCenter.eligible("workbuddy-ai",invalid),"AI personal OAuth only");
+        }
         AtomicCounter count=new AtomicCounter();for(String provider:new String[]{"workbuddy-ai","unsupported"})check(WorkBuddyCheckin.checkin(provider,WorkBuddyAllowanceRegressionTest.account("a"),url->{count.n++;throw new AssertionError();}).getString("outcome").equals("ineligible"),"no unsupported origin request");
         check(WorkBuddyCheckin.checkin("workbuddy",WorkBuddyAllowanceRegressionTest.account("a").put("type","api"),url->{count.n++;throw new AssertionError();}).getString("outcome").equals("ineligible")&&count.n==0,"no static-key claim");
         r=WorkBuddyCheckin.checkin("workbuddy",WorkBuddyAllowanceRegressionTest.account("a"),url->new Conn(url,new JSONObject().put("code",0.5).put("data",new JSONObject().put("active",true).put("todayCheckedIn",false))));check(r.getString("outcome").equals("failed"),"fractional business code rejected");
