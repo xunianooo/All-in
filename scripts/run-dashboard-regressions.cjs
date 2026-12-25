@@ -61,6 +61,7 @@ const scripts=[
   "tests/dashboard-diagnostics.cjs",
   "tests/dashboard-combined.cjs",
   "tests/dashboard-package-only.cjs",
+  "tests/dashboard-comate-model-editor.cjs",
   "tests/dashboard-guard-defaults.cjs",
   "tests/dashboard-image-body.cjs",
   "tests/dashboard-trae.cjs",

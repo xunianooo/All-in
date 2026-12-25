@@ -12384,6 +12384,11 @@ public class GatewayServer extends NanoHTTPD {
                 return addComateModel(rawBody);
             }
 
+            // 7.4.1 WPS Comate 手工模型清单管理：改名 / 删除 / 整表替换（含清空）
+            if ("/api/auth/comate/models".equals(uri) && "POST".equalsIgnoreCase(method)) {
+                return manageComateModels(rawBody);
+            }
+
             // 7.5 真实端到端模型连通性测试
             //
             // 这里不再自己拼 baseUrl + /chat/completions —— 那是「第二套 HTTP 实现」，
@@ -26138,17 +26143,25 @@ public class GatewayServer extends NanoHTTPD {
      */
     private Response syncComateModels(JSONObject prov, String rawBody) {
         JSONArray parsed = new JSONArray();
+        boolean explicit = false;
         try {
             JSONObject req = rawBody == null || rawBody.trim().isEmpty() ? new JSONObject() : new JSONObject(rawBody);
             JSONArray incoming = req.optJSONArray("models");
-            if (incoming != null) parsed = ComateUpstream.parseModels(joinModelIds(incoming));
-            else parsed = ComateUpstream.parseModels(req.optString("text", ""));
+            if (incoming != null) {
+                parsed = ComateUpstream.parseModels(joinModelIds(incoming));
+                explicit = true;
+            } else if (req.has("text")) {
+                parsed = ComateUpstream.parseModels(req.optString("text", ""));
+                explicit = true;
+            }
         } catch (IllegalArgumentException invalid) {
             return errorResponse(400, invalid.getMessage());
         } catch (Exception ignored) {
             parsed = new JSONArray();
+            explicit = false;
         }
-        if (parsed.length() > 0) {
+        // 显式给了清单就整表替换，空数组/空文本表示清空；只有没给清单时才是查询。
+        if (explicit) {
             synchronized (this) {
                 JSONObject staged = new JSONObject(configJson.toString());
                 JSONObject current = findProviderById(staged.optJSONArray("providers"), "comate");
@@ -26208,6 +26221,103 @@ public class GatewayServer extends NanoHTTPD {
         } catch (Exception failure) {
             return errorResponse(500, "模型清单保存失败");
         }
+    }
+
+    /**
+     * WPS Comate 手工模型清单的单条维护：add-model 只能追加，改名/删除/整表替换必须落在
+     * 服务端当前配置上，不能让面板把缓存的整表覆盖回去。
+     * action = list(默认) / rename / delete / replace；所有写入都在同一把锁里做并落盘。
+     */
+    private Response manageComateModels(String rawBody) {
+        JSONObject req;
+        try {
+            req = rawBody == null || rawBody.trim().isEmpty() ? new JSONObject() : new JSONObject(rawBody);
+        } catch (Exception bad) {
+            return errorResponse(400, "请求格式无效");
+        }
+        String action = req.optString("action", "list").trim().toLowerCase(java.util.Locale.ROOT);
+        if ("add".equals(action)) return addComateModel(rawBody);
+        if (!java.util.Arrays.asList("list", "rename", "delete", "replace").contains(action)) {
+            return errorResponse(400, "不支持的模型操作: " + action);
+        }
+        try {
+            JSONArray stored;
+            boolean changed = false;
+            JSONObject detail = new JSONObject();
+            synchronized (this) {
+                JSONObject staged = new JSONObject(configJson.toString());
+                JSONObject prov = findProviderById(staged.optJSONArray("providers"), "comate");
+                if (prov == null) return errorResponse(404, "供应商不存在: comate");
+                JSONArray models = prov.optJSONArray("models");
+                if (models == null) { models = new JSONArray(); prov.put("models", models); }
+
+                if ("rename".equals(action)) {
+                    String from = singleComateModelId(req.optString("model", req.optString("from", "")));
+                    String to = singleComateModelId(req.optString("to", req.optString("name", req.optString("newModel", ""))));
+                    int at = indexOfComateModel(models, from);
+                    if (at < 0) return errorResponse(404, "模型不存在: " + from);
+                    int clash = indexOfComateModel(models, to);
+                    if (clash >= 0 && clash != at) return errorResponse(409, "模型 ID 已存在: " + to);
+                    if (!to.equals(models.optString(at, ""))) {
+                        models.put(at, to);
+                        changed = true;
+                    }
+                    detail.put("model", from).put("to", to);
+                } else if ("delete".equals(action)) {
+                    JSONArray incoming = req.optJSONArray("models");
+                    java.util.List<String> targets = new java.util.ArrayList<String>();
+                    if (incoming != null) {
+                        JSONArray normalized = ComateUpstream.parseModels(joinModelIds(incoming));
+                        for (int i = 0; i < normalized.length(); i++) targets.add(normalized.optString(i, ""));
+                    } else {
+                        targets.add(singleComateModelId(req.optString("model", "")));
+                    }
+                    int removed = 0;
+                    for (String target : targets) {
+                        int at = indexOfComateModel(models, target);
+                        if (at >= 0) { models.remove(at); removed++; changed = true; }
+                    }
+                    if (removed == 0) return errorResponse(404, "模型不存在: " + String.join("、", targets));
+                    detail.put("removed", removed);
+                } else if ("replace".equals(action)) {
+                    JSONArray incoming = req.optJSONArray("models");
+                    JSONArray parsed = incoming != null
+                            ? ComateUpstream.parseModels(joinModelIds(incoming))
+                            : ComateUpstream.parseModels(req.optString("text", ""));
+                    if (!jsonEquivalent(models, parsed)) {
+                        while (models.length() > 0) models.remove(0);
+                        for (int i = 0; i < parsed.length(); i++) models.put(parsed.optString(i, ""));
+                        changed = true;
+                    }
+                }
+                if (changed && !saveConfig(staged)) return errorResponse(500, "模型清单保存失败，未生效");
+                stored = models;
+            }
+            JSONObject ret = new JSONObject().put("ok", true).put("provider", "comate")
+                    .put("action", action).put("changed", changed)
+                    .put("count", stored.length()).put("models", stored);
+            java.util.Iterator<String> keys = detail.keys();
+            while (keys.hasNext()) { String k = keys.next(); ret.put(k, detail.opt(k)); }
+            return jsonResponse(ret);
+        } catch (IllegalArgumentException invalid) {
+            return errorResponse(400, invalid.getMessage());
+        } catch (Exception failure) {
+            return errorResponse(500, "模型清单保存失败");
+        }
+    }
+
+    /** 单条模型 ID 也走与批量添加同样的形状校验。 */
+    private static String singleComateModelId(String text) {
+        JSONArray parsed = ComateUpstream.parseModels(text == null ? "" : text.trim());
+        if (parsed.length() != 1) throw new IllegalArgumentException("请填写单个有效的模型 ID");
+        return parsed.optString(0, "");
+    }
+
+    private static int indexOfComateModel(JSONArray models, String id) {
+        for (int i = 0; models != null && i < models.length(); i++) {
+            if (id.equalsIgnoreCase(models.optString(i, "").trim())) return i;
+        }
+        return -1;
     }
 
     private Response syncWorkBuddyCatalog(String providerId) {

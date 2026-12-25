@@ -562,6 +562,22 @@
     .model-tag.is-free { background: var(--accent-weak) !important; border-color: rgba(47,158,106,.22) !important; }
     .mt-rate { font-size: 11px !important; opacity: .9; }
 
+    /* WPS Comate：模型 ID 本地维护，逐条可改可删 */
+    .comate-model-hint { width: 100%; font-size: .72rem; color: var(--text-muted); margin-bottom: 6px; line-height: 1.6; }
+    .comate-model-row { display: flex; align-items: center; gap: 6px; width: 100%; margin-bottom: 6px; }
+    .comate-model-input {
+      flex: 1 1 auto; min-width: 0; font-size: .74rem; padding: 6px 9px;
+      border: 1px solid var(--input-border) !important; border-radius: 10px;
+      background: var(--fill-2) !important; color: var(--text) !important;
+      overflow-wrap: anywhere;
+    }
+    .comate-model-btn {
+      flex: 0 0 auto; font-size: .72rem !important; padding: 6px 10px !important;
+      border: 1px solid var(--input-border) !important; border-radius: 10px;
+      background: var(--fill-2) !important; color: var(--text) !important; cursor: pointer;
+    }
+    .comate-model-btn:disabled { opacity: .45; cursor: default; }
+
     /* ---------- 提示条 ---------- */
     /*
      * 提示条：默认必须是「不可见」的。
@@ -7525,7 +7541,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
             <div class="pv-util-dock">
               <button type="button" id="endpoint-probe-button-comate" class="btn pv-util-btn" onclick="providerEndpointProbe('comate')"><span class="pv-util-dot" aria-hidden="true"></span><span class="pv-btn-label">端点探测</span></button>
               <button type="button" class="btn pv-util-btn" onclick="promptAddComateModel()"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></span><span>添加模型</span></button>
-              <button type="button" class="btn pv-util-btn" onclick="syncUniversalModels('comate')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span><span>查看模型清单</span></button>
+              <button type="button" class="btn pv-util-btn" onclick="showComateModelManager()"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span><span>管理模型清单</span></button>
               <button type="button" class="btn pv-util-btn" data-account-file-action="export" onclick="exportAccount('comate')"><span class="pv-btn-ico" aria-hidden="true"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 20h14"/></svg></span><span class="pv-btn-label">导出账号</span></button>
             </div>
           </div>
@@ -7533,14 +7549,14 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           <div id="acc-pool-comate" class="pv-pool" hidden></div>
           <div class="pv-models-box">
             <div class="pv-models-head">
-              <span id="model-pool-summary-comate" class="pv-sub" style="margin:0;">手工维护模型清单:</span>
+              <span id="model-pool-summary-comate" class="pv-sub" style="margin:0;">手工维护模型清单（可修改 / 删除）:</span>
             </div>
             <div id="models-tags-comate" class="pv-models-tags">
               <span style="font-size: 0.72rem; color: var(--text-muted);">尚未添加模型</span>
             </div>
           </div>
           <div class="pv-card-note">
-            需要浏览器登录 <code>wps.cn</code> 后复制 <code>wps_sid</code> Cookie；Comate 不提供远端模型目录，模型 ID 用「添加模型」粘贴。
+            需要浏览器登录 <code>wps.cn</code> 后复制 <code>wps_sid</code> Cookie；Comate 不提供远端模型目录，模型 ID 用「添加模型」粘贴，可在清单里逐条修改或删除。
             <details class="ui-more-details"><summary>反代说明</summary><div class="ui-more-body">请求发往 comate.wps.cn/llmproxy 并强制流式；developer 角色改写为 system、tool_choice 压平成字符串、图片按上游形状整形。登录态失效时错误会提示重新粘贴 wps_sid。</div></details>
           </div>
         </div>
@@ -18837,6 +18853,9 @@ async function removeCustomProvider(id) {
         if (!c) return;
         const prov = appConfig.providers.find(p => p.id === pid);
 
+        // WPS Comate 没有远端目录，清单由用户手工维护：渲染成逐条可改/可删的编辑行
+        if (pid === 'comate') { renderComateModelEditor(c, prov); return; }
+
         // 未配置凭据：展示支持的模型清单，并提示需配置账号调用
         if (!providerHasCredential(prov)) {
           let models = prov && Array.isArray(prov.models) ? prov.models : [];
@@ -23717,6 +23736,120 @@ async function removeCustomProvider(id) {
         showToast('已保存 Comate 模型清单，共 ' + (data.count || 0) + ' 个');
       } catch (e) {
         showToast('模型添加异常：' + errText(e, '请检查网关状态'));
+      }
+    }
+
+    /** Comate 模型清单的写操作统一入口：服务端在当前配置上做定点修改，不回传整表。 */
+    async function postComateModelAction(payload) {
+      const res = await fetch(API_BASE + '/api/auth/comate/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(errText(data && (data.error || data.message), 'HTTP ' + res.status));
+      return data;
+    }
+
+    async function refreshComateModels(message) {
+      await loadConfig();
+      renderAllModelsTags();
+      if (message) showToast(message);
+    }
+
+    /** 把 Comate 的手工清单渲染成逐条可改 / 可删的编辑行（替代只读的 model-tag）。 */
+    function renderComateModelEditor(container, prov) {
+      const models = prov && Array.isArray(prov.models)
+        ? prov.models.filter(m => typeof m === 'string' && m.trim()) : [];
+      const summary = document.getElementById('model-pool-summary-comate');
+      if (summary) summary.innerText = '手工维护模型清单（可修改 / 删除）: 共 ' + models.length + ' 个';
+      container.innerHTML = '';
+      const hint = document.createElement('div');
+      hint.className = 'comate-model-hint';
+      hint.innerText = '改完点「保存」，不需要的点「删除」；调用名 comate/<模型 ID>。';
+      container.appendChild(hint);
+      if (!models.length) {
+        const empty = document.createElement('span');
+        empty.style.cssText = 'font-size: 0.72rem; color: var(--text-muted);';
+        empty.innerText = '尚未添加模型，点「添加模型」粘贴模型 ID';
+        container.appendChild(empty);
+        return;
+      }
+      models.forEach((id, index) => {
+        const row = document.createElement('div');
+        row.className = 'comate-model-row';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'comate-model-input';
+        input.value = id;
+        input.setAttribute('aria-label', 'Comate 模型 ID ' + (index + 1));
+        const save = document.createElement('button');
+        save.type = 'button';
+        save.className = 'comate-model-btn';
+        save.textContent = '保存';
+        save.onclick = () => saveComateModelName(id, input, save);
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'comate-model-btn';
+        del.textContent = '删除';
+        del.setAttribute('aria-label', '删除模型 ' + id);
+        del.onclick = () => deleteComateModel(id);
+        row.append(input, save, del);
+        container.appendChild(row);
+      });
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.className = 'comate-model-btn';
+      clear.textContent = '清空清单';
+      clear.onclick = clearComateModels;
+      container.appendChild(clear);
+    }
+
+    async function saveComateModelName(oldId, input, button) {
+      const next = input && typeof input.value === 'string' ? input.value.trim() : '';
+      if (!next) { showToast('模型 ID 不能为空'); return; }
+      if (next === oldId) { showToast('模型 ID 未改动'); return; }
+      if (button) button.disabled = true;
+      try {
+        await postComateModelAction({ action: 'rename', model: oldId, to: next });
+        await refreshComateModels('模型 ID 已更新');
+      } catch (e) {
+        if (button) button.disabled = false;
+        showToast('修改失败：' + errText(e, '请检查网关状态'));
+      }
+    }
+
+    async function deleteComateModel(id) {
+      if (!confirm('删除 Comate 模型「' + id + '」？')) return;
+      try {
+        await postComateModelAction({ action: 'delete', model: id });
+        await refreshComateModels('已删除模型');
+      } catch (e) {
+        showToast('删除失败：' + errText(e, '请检查网关状态'));
+      }
+    }
+
+    async function clearComateModels() {
+      if (!confirm('清空全部 Comate 模型 ID？')) return;
+      try {
+        await postComateModelAction({ action: 'replace', models: [] });
+        await refreshComateModels('模型清单已清空');
+      } catch (e) {
+        showToast('清空失败：' + errText(e, '请检查网关状态'));
+      }
+    }
+
+    async function showComateModelManager() {
+      try {
+        await loadConfig();
+        renderAllModelsTags();
+        const box = document.getElementById('models-tags-comate');
+        if (box && typeof box.scrollIntoView === 'function') box.scrollIntoView({ block: 'nearest' });
+        const first = box && box.querySelector('.comate-model-input');
+        if (first) first.focus();
+        else showToast('清单为空，点「添加模型」粘贴模型 ID');
+      } catch (e) {
+        showToast('读取模型清单失败：' + errText(e, '请检查网关状态'));
       }
     }
 

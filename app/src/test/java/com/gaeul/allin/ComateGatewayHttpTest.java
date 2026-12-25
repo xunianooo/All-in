@@ -164,6 +164,88 @@ public final class ComateGatewayHttpTest {
         }
     }
 
+    static NanoHTTPD.Response act(VendorPolicyGatewayHttpTest.Gateway g, String action, JSONObject payload) throws Exception {
+        return g.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/api/auth/comate/models", "POST",
+                payload.put("action", action).toString(), null));
+    }
+
+    static JSONObject actJson(VendorPolicyGatewayHttpTest.Gateway g, String action, JSONObject payload) throws Exception {
+        return new JSONObject(ResponsesGatewayOfflineTest.read(act(g, action, payload).getData()));
+    }
+
+    static boolean containsModel(JSONArray models, String id) {
+        for (int i = 0; models != null && i < models.length(); i++) if (id.equals(models.optString(i, ""))) return true;
+        return false;
+    }
+
+    /** Comate 手工清单的改名 / 删除 / 整表替换 / 清空，含冲突与未命中的错误分支。 */
+    static void modelEditing() throws Exception {
+        try (VendorPolicyGatewayHttpTest.Upstream up = new VendorPolicyGatewayHttpTest.Upstream(
+                (r, n) -> new VendorPolicyGatewayHttpTest.Reply(200, "text/event-stream", VendorPolicyGatewayHttpTest.SSE));
+             VendorPolicyGatewayHttpTest.Gateway g = new VendorPolicyGatewayHttpTest.Gateway(config(provider()), up, false)) {
+            JSONObject listed = actJson(g, "list", new JSONObject());
+            check(listed.optBoolean("ok") && listed.optInt("count") == 1 && containsModel(listed.optJSONArray("models"), MODEL),
+                    "list returns stored catalog " + listed);
+
+            JSONObject added = actJson(g, "add", new JSONObject().put("text", "vendor/model-a//public\nvendor/model-b//public"));
+            check(added.optInt("count") == 3, "action add appends two " + added);
+
+            String renamedId = "41000207/deepseek/renamed//public";
+            NanoHTTPD.Response renamedResp = act(g, "rename", new JSONObject().put("model", MODEL).put("to", renamedId));
+            JSONObject renamed = new JSONObject(ResponsesGatewayOfflineTest.read(renamedResp.getData()));
+            check(renamedResp.getStatus().getRequestStatus() == 200 && renamed.optBoolean("changed")
+                    && containsModel(renamed.optJSONArray("models"), renamedId) && !containsModel(renamed.optJSONArray("models"), MODEL),
+                    "rename replaces one id in place " + renamed);
+
+            NanoHTTPD.Response clashResp = act(g, "rename", new JSONObject().put("model", renamedId).put("to", "vendor/model-b//public"));
+            check(clashResp.getStatus().getRequestStatus() == 409, "rename to existing id must be 409");
+            NanoHTTPD.Response absentResp = act(g, "rename", new JSONObject().put("model", "vendor/missing//public").put("to", "vendor/other//public"));
+            check(absentResp.getStatus().getRequestStatus() == 404, "rename unknown id must be 404");
+            NanoHTTPD.Response badIdResp = act(g, "rename", new JSONObject().put("model", renamedId).put("to", "bad id"));
+            check(badIdResp.getStatus().getRequestStatus() == 400, "invalid id must be 400");
+
+            JSONObject deleted = actJson(g, "delete", new JSONObject().put("model", "vendor/model-a//public"));
+            check(deleted.optInt("count") == 2 && !containsModel(deleted.optJSONArray("models"), "vendor/model-a//public"),
+                    "delete removes one " + deleted);
+            NanoHTTPD.Response deleteAbsent = act(g, "delete", new JSONObject().put("model", "vendor/missing//public"));
+            check(deleteAbsent.getStatus().getRequestStatus() == 404, "delete unknown id must be 404");
+
+            JSONObject bulk = actJson(g, "delete", new JSONObject().put("models",
+                    new JSONArray().put(renamedId).put("vendor/model-b//public")));
+            check(bulk.optInt("count") == 0 && bulk.optInt("removed") == 2, "bulk delete " + bulk);
+
+            JSONObject replaced = actJson(g, "replace", new JSONObject().put("models",
+                    new JSONArray().put("vendor/only//public")));
+            check(replaced.optInt("count") == 1 && containsModel(replaced.optJSONArray("models"), "vendor/only//public"),
+                    "replace whole catalog " + replaced);
+            NanoHTTPD.Response catalog = g.serve(RoutingSetupOfflineTest.request("127.0.0.1", "/v1/models", "GET", "", "fixture-auth"));
+            check(ResponsesGatewayOfflineTest.read(catalog.getData()).contains("comate/vendor/only//public"), "catalog follows replace");
+
+            JSONObject cleared = actJson(g, "replace", new JSONObject().put("models", new JSONArray()));
+            check(cleared.optInt("count") == 0 && cleared.optBoolean("changed"), "replace with empty clears " + cleared);
+            java.lang.reflect.Field live = GatewayServer.class.getDeclaredField("configJson");
+            live.setAccessible(true);
+            JSONObject saved = new JSONObject(((JSONObject) live.get(g.gateway)).toString());
+            JSONArray persisted = null;
+            JSONArray providers = saved.optJSONArray("providers");
+            for (int i = 0; providers != null && i < providers.length(); i++) {
+                JSONObject p = providers.optJSONObject(i);
+                if (p != null && "comate".equals(p.optString("id", ""))) persisted = p.optJSONArray("models");
+            }
+            check(persisted != null && persisted.length() == 0, "cleared catalog persisted");
+
+            JSONObject refilled = new JSONObject(serve(g, "/api/auth/comate/sync-models", "POST",
+                    new JSONObject().put("text", "vendor/again//public").toString()));
+            check(refilled.optInt("count") == 1, "sync-models explicit text writes catalog " + refilled);
+            JSONObject syncedEmpty = new JSONObject(serve(g, "/api/auth/comate/sync-models", "POST",
+                    new JSONObject().put("models", new JSONArray()).toString()));
+            check(syncedEmpty.optInt("count") == 0, "sync-models explicit empty clears " + syncedEmpty);
+            JSONObject query = new JSONObject(serve(g, "/api/auth/comate/sync-models", "GET", ""));
+            check(query.optString("message").contains("没有远端模型目录") && query.optInt("count") == 0,
+                    "sync-models without payload stays a query " + query);
+        }
+    }
+
     static JSONArray providerAccounts(JSONObject config, String id) {
         JSONArray providers = config.optJSONArray("providers");
         for (int i = 0; providers != null && i < providers.length(); i++) {
@@ -181,6 +263,7 @@ public final class ComateGatewayHttpTest {
         failure(429, "{\"error\":{\"message\":\"synthetic-upstream-secret rate\"}}", 429, "soft_rate", "rate_limit_error");
         failure(400, "{\"error\":{\"message\":\"synthetic-upstream-secret bad request\"}}", 400, "client", "invalid_request_error");
         management();
+        modelEditing();
         System.out.println("ComateGatewayHttpTest OK");
     }
 }

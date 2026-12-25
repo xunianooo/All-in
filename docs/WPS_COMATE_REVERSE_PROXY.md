@@ -34,6 +34,9 @@
 3. 「添加模型」粘贴模型 ID，每行一个。Comate 的 ID 形如
    `41000207/deepseek/deepseek-v4-flash//public`，前缀随账号/地区变化；也可用
    `POST /api/auth/comate/sync-models {"text":"..."}` 批量写入。
+   清单在卡片里是**逐条可编辑**的：改输入框后点「保存」即改名，点「删除」移除单条，「清空清单」清空整表；
+   「管理模型清单」会重新读取服务端配置并聚焦第一条。写操作走
+   `POST /api/auth/comate/models`，由服务端在当前配置上定点修改，不会用面板缓存覆盖别处刚改的内容。
 4. 客户端用 `comate/<模型 ID>` 调用，例如 `comate/41000207/deepseek/deepseek-v4-flash//public`。
 
 ## 请求整形（发出去的字节）
@@ -96,7 +99,8 @@ Comate 桌面端只走 SSE，所以上游请求强制 `stream:true`。客户端�
 | --- | --- |
 | `POST /api/auth/comate/add` | `{token, cookie?, name?}`：入池；裸 `wps_sid` 会自动归一 |
 | `POST /api/auth/comate/add-model` | `{text:"每行一个"}`：追加模型 ID（去重） |
-| `GET\|POST /api/auth/comate/sync-models` | 带 `models`/`text` 时覆盖清单；不带时返回现有清单与说明 |
+| `POST /api/auth/comate/models` | `{action:"list"\|"add"\|"rename"\|"delete"\|"replace", model?, to?, models?}`：改名（`model`→`to`，重名 409）、删除单条或批量（`model`/`models`，未命中 404）、整表替换（含空数组清空）；`rename`/`delete` 只在服务端当前配置上定点修改 |
+| `GET\|POST /api/auth/comate/sync-models` | 带 `models`/`text` 时覆盖清单（显式空数组/空文本=清空）；不带时返回现有清单与说明 |
 | `POST /api/auth/{provider}/remove` | 通用移除 |
 | `POST /api/auth/{provider}/enabled` / `label` | 通用启停与备注 |
 
@@ -107,7 +111,8 @@ Comate 桌面端只走 SSE，所以上游请求强制 `stream:true`。客户端�
 | 套件 | 覆盖 |
 | --- | --- |
 | `ComateReverseProxyOfflineTest` | Cookie 归一、请求体、tool_choice、图片整形、标题预算、失败分类、模型清单 |
-| `ComateGatewayHttpTest` | 回环网关 + 回环上游：官方路径、Cookie/固定头、无 Bearer、强制流式、聚合、402/401/429/400 分类、入池与模型清单接口 |
+| `ComateGatewayHttpTest` | 回环网关 + 回环上游：官方路径、Cookie/固定头、无 Bearer、强制流式、聚合、402/401/429/400 分类、入池/模型清单接口，以及模型改名/删除/替换/清空与冲突分支 |
+| `tests/dashboard-comate-model-editor.cjs` | 面板逐条改名、删除、清空、失败保留输入与提示 |
 
 ```bash
 ./gradlew :app:offlineTest_ComateReverseProxyOfflineTest :app:offlineTest_ComateGatewayHttpTest
