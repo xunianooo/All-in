@@ -1,7 +1,19 @@
 name: Build signed APK
 
+# Manual only. Collaborators may trigger a formal signed build and release.
+# Signing key lives in repository Actions Secrets (maintainer's decision).
+# Tags/releases are append-only: protect-tags blocks tag updates/deletions,
+# so every release stays available for rollback.
 on:
   workflow_dispatch:
+    inputs:
+      release_notes:
+        description: Release notes (optional)
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -23,7 +35,7 @@ jobs:
           log-accepted-android-sdk-licenses: true
 
       - name: Install Android SDK 37
-        run: sdkmanager --install "platforms;android-37.0"
+        run: sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0"
 
       - name: Decode signing keystore
         env:
@@ -44,12 +56,17 @@ jobs:
             --no-daemon
 
       - name: Bump version for this build
+        id: version
         run: |
           CODE=$(grep -E '^[[:space:]]*versionCode [0-9]+' app/build.gradle | awk '{print $2}')
           NEW=$((CODE + ${{ github.run_number }}))
+          NAME="1.3.4-test-hotfix-r${{ github.run_number }}"
           sed -i -E "s/^([[:space:]]*)versionCode [0-9]+/\1versionCode ${NEW}/" app/build.gradle
-          sed -i -E "s/^([[:space:]]*)versionName '[^']*'/\1versionName '1.3.4-test-hotfix-r${{ github.run_number }}'/" app/build.gradle
+          sed -i -E "s/^([[:space:]]*)versionName '[^']*'/\1versionName '${NAME}'/" app/build.gradle
           grep -nE 'versionCode|versionName' app/build.gradle
+          echo "code=${NEW}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Build signed release APK
         env:
@@ -59,15 +76,29 @@ jobs:
           ALLIN_KEY_ALIAS: ${{ secrets.ALLIN_KEY_ALIAS }}
         run: ./gradlew :app:assembleRelease --no-daemon
 
-      - name: Verify APK signature
+      - name: Verify APK signature and package
         run: |
           APK=app/build/outputs/apk/release/AllIn-release.apk
           test -f "$APK"
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
-          "$APKSIGNER" verify --print-certs "$APK"
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs "$APK" | tee certs.txt
+          grep -qi "34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443" certs.txt
+          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -1 | grep "name='com.gaeul.allin'"
 
       - uses: actions/upload-artifact@v6
         with:
           name: all-in-signed-release-apk
           path: app/build/outputs/apk/release/AllIn-release.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.release_notes }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          gh release create "$TAG" \
+            app/build/outputs/apk/release/AllIn-release.apk \
+            --target "$GITHUB_SHA" \
+            --title "All-in ${{ steps.version.outputs.name }} (versionCode ${{ steps.version.outputs.code }})" \
+            --notes "${NOTES:-Automated signed build from $GITHUB_SHA}"
