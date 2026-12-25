@@ -26,6 +26,7 @@ public final class WorkBuddyRoutingExpiryTest {
                 WorkBuddyAllowanceRegressionTest.Conn c=new WorkBuddyAllowanceRegressionTest.Conn(url,data);sent.add(c);return c;
             }catch(Exception e){throw new IOException(e);}
         },true);
+        for(WorkBuddyAllowanceRegressionTest.Conn c:sent) check("zh".equals(c.getRequestProperty("Accept-Language")),"CN summary and both package languages");
         check(sent.size()==3,"summary, paid and free lists read, no inference/check-in");
         check(sent.stream().allMatch(c->c.closed),"all meter connections closed");
         JSONObject paid=new JSONObject(sent.get(1).sent.toString("UTF-8")),free=new JSONObject(sent.get(2).sent.toString("UTF-8"));

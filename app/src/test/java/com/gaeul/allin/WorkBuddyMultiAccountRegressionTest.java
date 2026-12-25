@@ -37,7 +37,15 @@ public final class WorkBuddyMultiAccountRegressionTest {
         public void connect(){throw new AssertionError("Real provider connections are forbidden");}
         public boolean usingProxy(){return false;}public void disconnect(){disconnected=true;}
         public OutputStream getOutputStream(){return sent;}
+        public String getHeaderField(String name){return "Retry-After".equalsIgnoreCase(name)?api.retryAfter:null;}
         public int getResponseCode() throws IOException {
+            if(getURL().getPath().equals("/v2/plugin/auth/token"))api.tokenAttempts++;
+            if(api.identityStatus!=0 && getURL().getPath().equals("/v2/plugin/login/account")){
+                int status=api.identityStatus;api.identityStatus=0;return status;
+            }
+            if(api.temporaryStatus!=0 && getURL().getPath().equals("/v2/plugin/auth/token")) {
+                int s=api.temporaryStatus;api.temporaryStatus=0;return s;
+            }
             if (api.identityTimeouts > 0 && getURL().getPath().equals("/v2/plugin/login/account")) {
                 api.identityTimeouts--;
                 throw new java.net.SocketTimeoutException("synthetic timeout");
@@ -45,19 +53,29 @@ public final class WorkBuddyMultiAccountRegressionTest {
             if(!seen){seen=true;api.calls.add(this);}
             return 200;
         }
-        public InputStream getInputStream(){return new ByteArrayInputStream(api.answer(this).toString().getBytes(StandardCharsets.UTF_8));}
+        public InputStream getInputStream(){
+            if(api.temporaryBody!=null && getURL().getPath().equals("/v2/plugin/auth/token")){
+                String body=api.temporaryBody;api.temporaryBody=null;
+                return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+            }
+            return new ByteArrayInputStream(api.answer(this).toString().getBytes(StandardCharsets.UTF_8));}
     }
     private static final class FakeApi {
-        int identityTimeouts;
+        int identityTimeouts, temporaryStatus, identityStatus, tokenAttempts; String retryAfter; String temporaryBody;
         int states;
         volatile boolean failIdentityAfterDelete;
         final CountDownLatch catalogEntered=new CountDownLatch(1), catalogRelease=new CountDownLatch(1);
         volatile boolean blockInitialCatalog;
         final List<Official> calls=Collections.synchronizedList(new ArrayList<>());
+        String cnVariant="";
         JSONObject answer(Official connection) {
             String path=connection.getURL().getPath(), q=connection.getURL().getQuery();JSONObject data=new JSONObject();
             if(path.endsWith("/auth/state")){int n=++states;data.put("state","state-"+n).put("authUrl","https://"+connection.getURL().getHost()+"/login?state=state-"+n);}
-            else if(path.endsWith("/auth/token")){boolean team=q.contains("state-2");data.put("accessToken",team?"fixture-team":"fixture-personal").put("refreshToken",team?"refresh-team":"refresh-personal").put("expiresIn",3600).put("refreshExpiresIn",86400).put("domain",connection.getURL().getHost()).put("tokenType","Bearer");}
+            else if(path.endsWith("/auth/token")){boolean team=q.contains("state-2");data.put("accessToken",team?"fixture-team":"fixture-personal").put("refreshToken",team?"refresh-team":"refresh-personal").put("expiresIn",3600).put("refreshExpiresIn",86400).put("domain",connection.getURL().getHost()).put("tokenType","Bearer");
+                if("opaque".equals(cnVariant)){data.remove("expiresIn");data.remove("refreshExpiresIn");}
+                if("missing".equals(cnVariant)){data.remove("refreshToken");data.remove("refreshExpiresIn");}
+                if("expired".equals(cnVariant)){data.remove("refreshExpiresIn");data.put("refreshExpiresAt",System.currentTimeMillis()-10000);}
+            }
             else if(path.endsWith("/login/account")){
                 if(failIdentityAfterDelete && q.contains("state-2"))return new JSONObject().put("code",777);
                 boolean team=q.contains("state-2");data.put("uid","verified-user").put("nickname","同名用户").put("type",team?"enterprise":"personal");if(team)data.put("enterpriseId","team-1").put("enterpriseName","测试团队");}
@@ -83,7 +101,7 @@ public final class WorkBuddyMultiAccountRegressionTest {
         String firstId=null;
         for(int i=1;i<=2;i++) {
             JSONObject init=ask(gateway,"/api/auth/workbuddy/init-login",Collections.emptyMap());check(init.optBoolean("ok"),"Official login initialized");
-            check(init.getString("authUrl").contains("version=5.13.1") && init.getString("authUrl").contains("loginSessionId="),"Official platform/version and unique browser session used");
+            check(init.getString("authUrl").contains("version=5.13.2") && init.getString("authUrl").contains("loginSessionId="),"Official platform/version and unique browser session used");
             JSONObject saved=ask(gateway,"/api/auth/workbuddy/poll-login",query("state",init.getString("state")));
             check(saved.optBoolean("ok") && saved.has("id") && !saved.has("token"),"Login returns only a confirmed id, never raw credential");
             if(i==1)firstId=saved.getString("id");else check(!firstId.equals(saved.getString("id")),"Personal and enterprise uid do not overwrite each other");
@@ -163,6 +181,126 @@ public final class WorkBuddyMultiAccountRegressionTest {
     }
     private static JSONObject ensure(GatewayServer gateway,JSONObject account)throws Exception {
         return (JSONObject)MultiAccountGatewayOfflineTest.invoke(gateway,"ensureStoredToken",new Class[]{String.class,JSONObject.class,String.class},"workbuddy",account,null);
+    }
+    private static void cnRelogin(Path root)throws Exception {
+        for(String mode : new String[]{"opaque","missing","expired","complete"}) {
+            Path file=Files.createDirectory(root.resolve("relogin-"+mode)).resolve("config.json");
+            JSONObject previous=new JSONObject().put("id","stable").put("uid","verified-user")
+                    .put("domain","copilot.tencent.com").put("type","oauth").put("enabled",true)
+                    .put("token","old").put("access","old").put("refresh","old-secret")
+                    .put("expires",1000L).put("refreshExpiresAt",2000L).put("addedAt",77L);
+            JSONObject cfg=MultiAccountGatewayOfflineTest.config(new JSONArray().put(provider("workbuddy",new JSONArray().put(previous),"shared")));
+            GatewayServer gw=MultiAccountGatewayOfflineTest.gateway(cfg,file);
+            FakeApi api=new FakeApi();
+            api.cnVariant=mode;
+            gw.setVendorConnectionsForTests(url->{try{return new Official(url,api);}catch(Exception e){throw new IOException(e);}});
+            try {
+                JSONObject init=ask(gw,"/api/auth/workbuddy/init-login",Collections.emptyMap());
+                JSONObject receipt=ask(gw,"/api/auth/workbuddy/poll-login",query("state",init.getString("state")));
+                check("stable".equals(receipt.getString("id")),"relogin preserves id");
+                JSONArray rows=new JSONObject(new String(Files.readAllBytes(file),StandardCharsets.UTF_8))
+                        .getJSONArray("providers").getJSONObject(0).getJSONArray("accounts");
+                JSONObject row=rows.getJSONObject(0);
+                check(rows.length()==1 && row.getLong("addedAt")==77 && row.getString("access").equals("fixture-personal"),"same slot, new access");
+                check(!row.optString("refresh").equals("old-secret") && row.optLong("refreshExpiresAt")!=2000,"old grant discarded");
+                if(mode.equals("opaque"))check(!row.has("expires")&&!row.has("refreshExpiresAt"),"no inherited expiry");
+                if(mode.equals("missing"))check(!row.has("refresh")&&!row.has("refreshExpiresAt"),"no inherited refresh");
+                AtomicInteger sends=new AtomicInteger();
+                gw.setTokenRefreshForTests((a,force)->WorkBuddyAuth.refreshCandidate("workbuddy",a,(site,snapshot)->{
+                    sends.incrementAndGet();
+                    check("refresh-personal".equals(snapshot.getString("refresh")),"only new refresh used");
+                    return new JSONObject().put("accessToken","rotated").put("refreshToken","rotated-secret").put("expiresIn",3600);
+                }));
+                boolean blocked=mode.equals("missing")||mode.equals("expired");
+                try {
+                    JSONObject got=(JSONObject)MultiAccountGatewayOfflineTest.invoke(gw,"ensureStoredToken",
+                            new Class[]{String.class,JSONObject.class,String.class},"workbuddy",row,"fixture-personal");
+                    check(!blocked && "rotated".equals(got.optString("access")),"new login renews");
+                } catch(WorkBuddyAuth.Failure e){ check(blocked && e.notSent,"local preflight only"); }
+                check(sends.get()==(blocked?0:1),"exact refresh count");
+                String diag=gw.providerDiagnostics().snapshot(cfg.getJSONArray("providers")).toString();
+                check(!diag.contains("secret")&&!diag.contains("fixture-personal")&&!diag.contains("verified-user"),"safe grant diagnostics");
+                if(blocked)check(diag.contains("refresh_"+mode),"specific local reason "+mode);
+            } finally {gw.stop();}
+        }
+    }
+
+    private static void cnDomains() {
+        JSONObject old=new JSONObject().put("id","original").put("type","oauth").put("uid","test-cn")
+                .put("domain","www.codebuddy.cn").put("access","original-access").put("refresh","prior");
+        JSONObject login=new JSONObject(old.toString()).put("domain","www.workbuddy.cn").put("id","new").put("access","fresh");
+        JSONObject team=new JSONObject(old.toString()).put("enterpriseId","enterprise").put("id","team").put("access","team-access");
+        JSONObject provider=provider("workbuddy",new JSONArray().put(old).put(team),"shared");
+        JSONObject saved=AccountPoolPolicy.upsertWorkBuddyLogin(provider,login,"workbuddy");
+        check("original".equals(saved.getString("id")) && "www.workbuddy.cn".equals(saved.getString("domain")),"domain migration preserves slot");
+        check(provider.getJSONArray("accounts").length()==2 && team.optBoolean("enabled",true),"enterprise stays separate");
+        JSONObject stale=new JSONObject(old.toString()).put("domain","www.codebuddy.cn").put("id","duplicate").put("access","stale");
+        provider.getJSONArray("accounts").put(stale);
+        AccountPoolPolicy.upsertWorkBuddyLogin(provider,login,"workbuddy");
+        check(!stale.optBoolean("enabled",true) && !provider.getJSONArray("keys").toString().contains("stale"),"duplicate excluded from routes and keys");
+        check(AccountPoolPolicy.routingAccounts(provider).size()==2,"only one personal route plus team");
+        JSONObject other=new JSONObject(login.toString()).put("uid","different").put("id","other").put("access","other").put("refresh","other-r");
+        AccountPoolPolicy.upsertWorkBuddyLogin(provider,other,"workbuddy");
+        check(provider.getJSONArray("accounts").length()==4,"different uid stays separate");
+    }
+
+    private static void cnChallenge() {
+        for(String header:new String[]{"Bearer realm=\"invalid_token_docs\", error=\"insufficient_scope\"",
+                "Bearer error_description=\"text, error=invalid_token\", error=\"insufficient_scope\"",
+                "Bearer error=\"invalid_token\", error=\"insufficient_scope\""}) {
+            check(!WorkBuddyAuth.isExplicitInvalidToken(header,null),"reject unrelated challenge");
+        }
+        for(String body:new String[]{"{\"request_id\":\"q12153x\",\"error\":\"insufficient_scope\"}",
+                "{\"description\":\"invalid_token\"}","{\"msg\":\"see invalid token docs\"}","12153"})
+            check(!WorkBuddyAuth.isExplicitInvalidToken(null,body),"no substring match");
+        for(String body:new String[]{"{\"code\":12153}","{\"error\":{\"code\":\"12153\"}}","{\"msg\":\"token expired\"}"})
+            check(WorkBuddyAuth.isExplicitInvalidToken(null,body),"recognized structured error");
+        check(WorkBuddyAuth.isExplicitInvalidToken("Bearer error=invalid_token",null),"bearer error");
+        check(WorkBuddyAuth.isExplicitInvalidToken("Bearer realm=\"service\"","{\"code\":12153}"),"realm alone allows structured error");
+        check(!WorkBuddyAuth.isExplicitInvalidToken(null,"{\"error\":\"insufficient_scope\",\"message\":\"invalid_token\"}"),"scope rejection wins");
+    }
+
+    private static void cnRefreshDenials(Path root)throws Exception {
+        for(JSONObject body:new JSONObject[]{null,new JSONObject(),new JSONObject().put("request_id","12153")
+                .put("msg","see invalid_grant docs").put("error","unauthorized")}){
+            WorkBuddyAuth.Failure f=WorkBuddyAuth.refreshDenial("workbuddy",401,body);
+            check(!f.refreshRefused && f.transientEdgeRefusal,"bare 401 does not revoke");
+        }
+        for(JSONObject body:new JSONObject[]{new JSONObject().put("code",12153),new JSONObject().put("error","invalid_grant"),
+                new JSONObject().put("error",new JSONObject().put("code","12153")),
+                new JSONObject().put("msg","refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)")})
+            check(WorkBuddyAuth.refreshDenial("workbuddy",200,body).refreshRefused,"explicit denial on HTTP 200");
+        check(WorkBuddyAuth.refreshDenial("workbuddy-ai",401,null).refreshRefused,"AI unchanged");
+        check(WorkBuddyAuth.refreshDenial("workbuddy",401,new JSONObject().put("msg","refresh token revoked")).refreshRefused,"revoked phrase");
+        for(boolean revoked:new boolean[]{false,true}){
+            Path file=Files.createDirectory(root.resolve("edge-"+revoked)).resolve("config.json");
+            JSONObject a=oauth("account-test","private-access","",1);
+            JSONObject cfg=MultiAccountGatewayOfflineTest.config(new JSONArray().put(provider("workbuddy",new JSONArray().put(a),"shared")));
+            AtomicInteger calls=new AtomicInteger();
+            for(int pass=0;pass<2;pass++){
+                GatewayServer gw=MultiAccountGatewayOfflineTest.gateway(cfg,file);
+                try {
+                    gw.setTokenRefreshForTests((snapshot,force)->{
+                        if(calls.incrementAndGet()==1)throw WorkBuddyAuth.refreshDenial("workbuddy",401,
+                                new JSONObject().put("code",revoked?12153:0).put("request_id","private-request"));
+                        return WorkBuddyAuth.merge(snapshot,new JSONObject().put("accessToken","new-secret")
+                                .put("refreshToken","new-refresh").put("expiresIn",3600));
+                    });
+                    for(int i=0;i<2;i++){
+                        try {check("new-secret".equals(ensure(gw,a).getString("access")) && pass==1 && !revoked,"only transient may recover");}
+                        catch(IOException expected){check(pass==0 || revoked,"permanent denial or local hold");}
+                    }
+                    check(calls.get()==(pass==1&&!revoked?2:1),"no immediate replay and no replay after revocation");
+                    JSONObject log=WorkBuddyRenewalLog.snapshot(file.toFile());
+                    JSONObject first=log.getJSONObject(WorkBuddyRenewalLog.slot("id:account-test")).getJSONObject("firstFailure");
+                    check(first.getInt("http")==401 && first.getInt("code")== (revoked?12153:0)
+                            && first.getString("event").equals(revoked?"REVOKED":"EDGE_401"),"original denial survives later events");
+                    for(String key:new String[]{"private-","account-test","new-secret","new-refresh","verified-user"})
+                        check(!log.toString().contains(key),"log is redacted");
+                    if(pass==1&&!revoked)check(log.toString().contains("ROTATED")&&log.toString().contains("SAVED"),"rotation committed");
+                } finally {gw.stop();}
+            }
+        }
     }
     private static void refresh(Path root)throws Exception {
         JSONObject expired=oauth("refresh-A","old-access","team-1",System.currentTimeMillis()-1);
@@ -286,6 +424,45 @@ public final class WorkBuddyMultiAccountRegressionTest {
         check("platform=workbuddy-ai".equals(api.calls.get(0).getURL().getQuery()),
                 "International browser authorization uses the international platform");
         Map<String, List<String>> state = query("state", init.getString("state"));
+        java.lang.reflect.Field flows=GatewayServer.class.getDeclaredField("workBuddyFlows");
+        flows.setAccessible(true);
+        WorkBuddyLogin.Flow flow=(WorkBuddyLogin.Flow)((Map<?,?>)flows.get(gateway)).get(init.getString("state"));
+        WorkBuddyLogin.Flow probe=new WorkBuddyLogin.Flow("workbuddy-ai","test","unused");
+        probe.defer(new WorkBuddyLogin.ApiFailure(429,-1,"Thu, 01 Jan 1970 00:00:10 GMT"),1000L);
+        check(probe.retryAt==10000L,"HTTP date respected");
+        for(int delay:new int[]{6,12,24,30,30}) {
+            probe.defer(new WorkBuddyLogin.ApiFailure(408,-1,"bad"),1000L);
+            check(probe.retryAt==1000L+delay*1000L,"bounded exponential fallback");
+        }
+        probe.defer(new WorkBuddyLogin.ApiFailure(429,-1,"99999999999999999999999"),System.currentTimeMillis());
+        check(probe.retryAt==probe.deadline,"Retry-After cannot extend login");
+        for(int status:new int[]{408,429}) {
+            api.retryAfter=status==429?"17":null;
+            api.temporaryStatus=status;
+            JSONObject wait=ask(gateway,pollPath,state);
+            check("pending".equals(wait.optString("status")) && wait.getLong("retryAfterMs")==(status==429?17000:3000),"transient HTTP without JSON");
+            int attempts=api.tokenAttempts;
+            check(ask(gateway,"/api/auth/workbuddy/poll-login",state).optLong("retryAfterMs")>0 && api.tokenAttempts==attempts,"dashboard cannot bypass native cooldown");
+            flow.retryAt=0;
+            api.retryAfter=null;
+        }
+        api.temporaryStatus=503;
+        check(ask(gateway,pollPath,state).optBoolean("retrying"),"temporary upstream unavailable");
+        api.temporaryStatus=408;
+        check("pending".equals(ask(gateway,pollPath,state).optString("status")),"408 resets transport failures");
+        flow.retryAt=0;
+        for(String body:new String[]{"","{broken"}) {
+            api.temporaryBody=body;
+            check(ask(gateway,pollPath,state).optBoolean("retrying"),"unreadable temporary response");
+        }
+        api.temporaryStatus=429;
+        check("pending".equals(ask(gateway,pollPath,state).optString("status")),"valid pending resets transient failure count");
+        flow.retryAt=0;
+        api.identityStatus=429;
+        JSONObject limited=ask(gateway,pollPath,state);
+        check("identity".equals(limited.optString("phase")) && limited.getLong("retryAfterMs")==3000,"identity stage starts a separate delay");
+        check(ask(gateway,pollPath,state).has("retryReason"),"identity cooldown retained");
+        flow.retryAt=0;
         api.identityTimeouts = 2;
         for (int i=0; i<2; i++) {
             JSONObject pending = ask(gateway, pollPath, state);
@@ -297,7 +474,7 @@ public final class WorkBuddyMultiAccountRegressionTest {
                 "International account login returns a confirmed saved slot");
         JSONObject repeated = ask(gateway, pollPath, state);
         check(saved.getString("id").equals(repeated.optString("id"))
-                && api.count("/v2/plugin/auth/token") == 1 && api.count("/v2/plugin/login/account") == 1,
+                && api.count("/v2/plugin/auth/token") == 3 && api.count("/v2/plugin/login/account") == 1,
                 "Repeat confirmation neither exchanges credentials nor creates another account");
         JSONArray rows = new JSONObject(Files.readString(file, StandardCharsets.UTF_8)).getJSONArray("providers");
         check(rows.getJSONObject(0).getJSONArray("accounts").length() == 0
@@ -334,7 +511,7 @@ public final class WorkBuddyMultiAccountRegressionTest {
 
     public static void main(String[] args)throws Exception {
         Path root=Files.createTempDirectory("workbuddy-multi-regression-");
-        try {loginAndCatalog(root);internationalLogin(root);deletedIdentityCanRejoin(root);refresh(root);headersAndHttp();check(IngressMemoryBudget.usedBytes()==0,"HTTP resources and body budgets released");System.out.println("WorkBuddyMultiAccountRegressionTest PASS checks="+checks);}
+        try {cnRefreshDenials(root);cnDomains();cnChallenge();cnRelogin(root);loginAndCatalog(root);internationalLogin(root);deletedIdentityCanRejoin(root);refresh(root);headersAndHttp();check(IngressMemoryBudget.usedBytes()==0,"HTTP resources and body budgets released");System.out.println("WorkBuddyMultiAccountRegressionTest PASS checks="+checks);}
         finally{NetworkPolicy.configure(null);MultiAccountGatewayOfflineTest.clean(root);}
     }
 }

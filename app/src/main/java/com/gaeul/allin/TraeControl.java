@@ -177,7 +177,10 @@ public final class TraeControl implements AutoCloseable {
         JSONObject a=lease(id,request); JSONObject data=TraeModels.sync(a,request.network,request);
         request.check(); JSONObject next=copy(a);
         JSONArray models=data.optJSONArray("models"); JSONObject meta=data.optJSONObject("modelMeta");
-        if(models==null || meta==null) throw new IOException("invalid model catalog");
+        if(models==null || models.length()==0 || meta==null) throw new IOException("invalid model catalog");
+        for(int i=0;i<models.length();i++)
+            if(meta.optJSONObject(models.optString(i))==null)throw new IOException("incomplete model catalog");
+        next.put("catalogPartial",data.optBoolean("catalogPartial"));
         next.put("models",new JSONArray(models.toString())); next.put("modelMeta",copy(meta));
         store.replace(id,a,next); return next;
     }
@@ -197,14 +200,36 @@ public final class TraeControl implements AutoCloseable {
             JSONObject result=entry.flow.takeResult();
             if(result==null) return new JSONObject().put("ok",false).put("flowId",id).put("status","failed").put("error","登录结果不可用，请重新登录");
             try {
-                JSONObject a=addAccount(result); String aid=a.optString("id"); boolean synced=false;
-                try(RequestContext req=new RequestContext("trae-model-sync",NetworkPolicy.capture(),30000)) { syncOne(aid,req); synced=true; }
-                catch(Exception ignored) { }
+                JSONObject a=addAccount(result); String aid=a.optString("id"); boolean synced=false,partial=false;int catalogCount=0;
+                String reason="同步未完成";
+                try(RequestContext req=new RequestContext("trae-model-sync",NetworkPolicy.capture(),30000)) {
+                    for(int attempt=0;attempt<2;attempt++) {
+                        try {
+                            req.check();
+                            JSONObject fresh=syncOne(aid,req);
+                            if(!a.optString("generation").equals(fresh.optString("generation")))break;
+                            partial=fresh.optBoolean("catalogPartial");catalogCount=fresh.getJSONArray("models").length();synced=true;break;
+                        } catch(TraeAuth.Failure failure) {
+                            // Retry only read-only catalog requests, never account authorization.
+                            reason=catalogProblem(failure);
+                            if(!failure.code.matches("empty_catalog|invalid_response|network_error|http_50[234]"))break;
+                        } catch(java.net.SocketException | java.net.SocketTimeoutException | java.net.UnknownHostException offline) {
+                            reason="网络暂时不可用";
+                        }
+                        if(attempt==0)req.awaitMillis(450);
+                    }
+                } catch(InterruptedException stop) { Thread.currentThread().interrupt(); }
+                catch(Exception unavailable) { reason="模型同步超时或账号状态已变化"; }
                 live(); JSONObject safe=new JSONObject().put("id",aid).put("name",a.optString("name", ""));
                 JSONObject ret=new JSONObject().put("ok",true).put("flowId",id).put("status","ready").put("account",safe).put("keyId",aid);
                 ret.put("deviceBound",a.optBoolean("bound",false));ret.put("loginMode",a.optBoolean("bound",false)?"device":"browser");
                 String hint=a.optBoolean("bound",false)?"":"网页登录已验证；设备绑定未启用，部分功能以 Trae 实际权限为准";
-                if(!synced)hint+=(hint.isEmpty()?"":"；")+"请同步模型";
+                ret.put("modelsReady",synced).put("modelCount",catalogCount);
+                if(partial)hint="仅获取到 SOLO 目录，IDE 目录暂不可用，请稍后同步模型";
+                if(!synced) {
+                    ret.put("status","catalog-pending");
+                    hint="账号已保存，"+reason+"。请重试同步模型，无需重新登录。";
+                }
                 if(!hint.isEmpty())ret.put("hint",hint);
                 entry.response=ret; return copy(ret);
             } catch(Exception failed) {
@@ -223,17 +248,28 @@ public final class TraeControl implements AutoCloseable {
             if(ids.isEmpty()) throw new IOException("account unavailable"); return ids;
         }
     }
+    private static String catalogProblem(Exception error) {
+        if(error instanceof TraeAuth.Failure) {
+            String code=((TraeAuth.Failure)error).code;
+            if(code.matches("http_[0-9]{3}|network_error|outcome_unknown|empty_catalog|invalid_response|models_rejected|response_too_large"))
+                return "官方模型目录请求未成功（"+code+"），请检查网络和账号权限后重试";
+        }
+        if("account changed".equals(error.getMessage()))return "同步时账号已变化，请重新同步";
+        if("account save failed".equals(error.getMessage()))return "模型目录保存失败，请检查存储空间";
+        if(error instanceof IllegalStateException)return "账号暂不可用，请检查授权状态";
+        return "模型目录校验未完成，请稍后重试";
+    }
     private JSONObject sync(String id) throws Exception {
-        List<String> ids=accountIds(id); int successes=0,failed=0;
+        List<String> ids=accountIds(id); int successes=0,failed=0; String problem=""; boolean incomplete=false;
         try(RequestContext req=new RequestContext("trae-model-sync",NetworkPolicy.capture(),60000)) {
             for(String aid:ids) {
-                try { req.check(); syncOne(aid,req); successes++; }
-                catch(Exception e) { req.check(); failed++; }
+                try { req.check(); incomplete |= syncOne(aid,req).optBoolean("catalogPartial"); successes++; }
+                catch(Exception e) { req.check(); failed++; problem=catalogProblem(e); }
             }
         }
         synchronized(host.lock()) {
             live(); JSONObject p=provider(host.config()); JSONArray models=p.optJSONArray("models"); if(models==null) models=new JSONArray();
-            return new JSONObject().put("ok",successes>0).put("models",new JSONArray(models.toString())).put("count",models.length()).put("partial",failed>0).put("succeeded",successes).put("failed",failed);
+            return new JSONObject().put("ok",successes>0).put("models",new JSONArray(models.toString())).put("count",models.length()).put("partial",failed>0 || incomplete).put("error",successes==0?problem:null).put("succeeded",successes).put("failed",failed);
         }
     }
     private JSONObject checkin(String id,boolean claim) throws Exception {

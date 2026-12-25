@@ -92,6 +92,8 @@ public class WorkBuddyNativeTransportOfflineTest {
         check(opens[0]==1 && "POST".equals(nonstream.getRequestMethod()),"single POST");
         check("Bearer personal-token".equals(nonstream.getRequestProperty("Authorization")),"bearer header");
         check("text/event-stream".equals(nonstream.getRequestProperty("Accept")),"SSE accept header");
+        check(WorkBuddyPolicy.agent(false).equals(nonstream.getRequestProperty("User-Agent")),"APK-native UA");
+        check(WorkBuddyPolicy.app(false).equals(nonstream.getRequestProperty("X-IDE-Version")),"APK-native IDE version");
         check("2023-06-01".equals(nonstream.getRequestProperty("anthropic-version")),"Anthropic version header");
         check(!nonstream.getInstanceFollowRedirects(),"redirects disabled for single attempt");
         check("u1".equals(nonstream.getRequestProperty("X-User-Id")),"account header");

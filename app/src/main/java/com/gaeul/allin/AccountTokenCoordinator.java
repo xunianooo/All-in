@@ -29,7 +29,7 @@ public final class AccountTokenCoordinator {
         for (int i = 0; i < stripes.length; i++) stripes[i] = new Object();
     }
 
-    private Object stripe(String provider, String accountId) {
+    Object stripe(String provider, String accountId) {
         int hash = 31 * provider.hashCode() + accountId.hashCode();
         return stripes[(hash ^ (hash >>> 16)) & (stripes.length - 1)];
     }

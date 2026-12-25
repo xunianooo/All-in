@@ -6,6 +6,8 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.net.ssl.*;
 
 /** WorkBuddy OAuth contract aligned with community 0.2.54; never retry an ambiguous refresh POST. */
@@ -60,16 +62,70 @@ final class WorkBuddyAuth {
         if (d.isEmpty() || "tencent.sso.copilot.tencent.com".equals(d) || "tencent.sso.codebuddy.cn".equals(d)) return base;
         return CLOUD_HOSTED_DOMAIN.matcher(d).matches() ? "https://" + d : base;
     }
-    /** 识别明确的 WorkBuddy access token 失效（响应头 WWW-Authenticate 或响应体明确令牌失效词），放过无关代理裸 401。 */
-    static boolean isExplicitInvalidToken(String wwwAuthenticate, String errorBody) {
-        if (wwwAuthenticate != null && wwwAuthenticate.toLowerCase(Locale.ROOT).contains("invalid_token")) {
-            return true;
+    private static final String AUTH_TOKEN = "[!#$%&'*+.^_\\x60|~0-9A-Za-z-]+";
+    private static final Pattern BEARER_CHALLENGE = Pattern.compile("(?i)\\s*Bearer[ \\t]+");
+    private static final Pattern AUTH_PARAM = Pattern.compile(
+            "\\s*(" + AUTH_TOKEN + ")\\s*=\\s*(?:\"((?:[^\"\\\\]|\\\\.)*+)\"|(" + AUTH_TOKEN + "))\\s*(?:,|$)");
+
+    static boolean bearerInvalidToken(String challenge) {
+        return "invalid_token".equalsIgnoreCase(bearerError(challenge));
+    }
+
+    // null means an ambiguous or malformed challenge. An empty result allows a body-only error.
+    private static String bearerError(String challenge) {
+        if (challenge == null || challenge.length() > 4096) return null;
+        Matcher scheme = BEARER_CHALLENGE.matcher(challenge);
+        if (!scheme.lookingAt()) return null;
+        Matcher param = AUTH_PARAM.matcher(challenge);
+        String error = null;
+        for (int start = scheme.end(); start < challenge.length(); start = param.end()) {
+            if (!param.region(start, challenge.length()).lookingAt()) return null;
+            if (!"error".equalsIgnoreCase(param.group(1))) continue;
+            if (error != null) return null;
+            error = param.group(2) == null ? param.group(3) : param.group(2);
         }
-        if (errorBody == null || errorBody.isEmpty()) return false;
-        String low = errorBody.toLowerCase(Locale.ROOT);
-        return low.contains("invalid_token") || low.contains("invalid token")
-                || low.contains("token_expired") || low.contains("token expired")
-                || low.contains("12153");
+        return error == null ? "" : error;
+    }
+
+    private static boolean tokenError(String value) {
+        switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "invalid_token": case "invalid token": case "token_expired": case "token expired":
+            case "access token expired": case "invalid access token": case "access_token_expired":
+                return true;
+            default: return false;
+        }
+    }
+
+    // Never search free text, challenge descriptions, or request IDs for a token error.
+    static boolean isExplicitInvalidToken(String challenge, String body) {
+        if (challenge != null && !challenge.trim().isEmpty()) {
+            String error = bearerError(challenge);
+            if (error == null) return false;
+            if (!error.isEmpty()) return "invalid_token".equalsIgnoreCase(error);
+        }
+        if (body == null || body.length() > 65536) return false;
+        if (tokenError(body)) return true;
+        try {
+            new BoundedStrictJson(body).run();
+            JSONObject root = new JSONObject(body);
+            JSONObject nested = root.optJSONObject("error");
+            for (JSONObject part : new JSONObject[]{root,nested}) {
+                if (part == null) continue;
+                for (String key : new String[]{"error","code","type"}) {
+                    String tag = part.optString(key,"").trim().toLowerCase(Locale.ROOT);
+                    if ("insufficient_scope".equals(tag) || "permission_denied".equals(tag)
+                            || "rate_limit_exceeded".equals(tag) || "insufficient_quota".equals(tag)) return false;
+                }
+            }
+            if (nested == null && tokenError(root.optString("error",""))) return true;
+            for (JSONObject part : new JSONObject[]{root,nested}) {
+                if (part == null) continue;
+                String code = part.optString("code","").trim();
+                if ("12153".equals(code) || tokenError(code) || tokenError(part.optString("type",""))) return true;
+                if (tokenError(part.optString("message","")) || tokenError(part.optString("msg",""))) return true;
+            }
+        } catch (Exception ignored) { }
+        return false;
     }
     static String providerOfOrigin(String url) {
         if("https://copilot.tencent.com".equals(url))return "workbuddy";
@@ -279,6 +335,32 @@ final class WorkBuddyAuth {
         if(!enterprise.isEmpty()){headers.put("X-Enterprise-Id",enterprise);headers.put("X-Tenant-Id",enterprise);}
         return headers;
     }
+    // Only a specific denial invalidates a CN grant. Ignore arbitrary descriptions and request IDs.
+    static Failure refreshDenial(String provider,int status,JSONObject envelope) {
+        int code=envelope==null?0:envelope.optInt("code",0);
+        boolean cn="workbuddy".equals(provider);
+        boolean revoked=code==12153 || (!cn && status==401);
+        if(envelope!=null){
+            String msg=envelope.optString("msg","")+" "+envelope.optString("message","");
+            if(!cn) revoked |= "invalid_grant".equalsIgnoreCase(envelope.optString("error",""))
+                    || msg.toLowerCase(Locale.ROOT).contains("invalid_grant");
+            else for(JSONObject item:new JSONObject[]{envelope,envelope.optJSONObject("error")}){
+                if(item==null)continue;
+                if("12153".equals(item.optString("code","").trim())) {code=12153;revoked=true;}
+                for(String key:new String[]{"error","code","type","message","msg","error_description"}){
+                    Object raw=item.opt(key);
+                    if(!(raw instanceof String))continue;
+                    String value=((String)raw).trim().toLowerCase(Locale.ROOT);
+                    if(value.matches("(?:refresh token failed:.*?\\b)?invalid_grant(?:\\s*:.*)?")
+                            || (status==401 && value.matches("(?:refresh token failed:.*?\\b)?refresh token revoked(?:\\s*\\(http 401\\))?")))
+                        revoked=true;
+                }
+            }
+        }
+        if(cn && status==401 && !revoked)
+            return new Failure("refresh HTTP 401",false,status,code,false,true);
+        return new Failure("refresh HTTP "+status+(code!=0?" code "+code:""),false,status,code,revoked);
+    }
     private static JSONObject exchange(String provider,JSONObject account)throws Exception {
         URI u=URI.create(refreshOrigin(provider,account));Socket raw=null;SSLSocket tls=null;boolean sent=false;int status=0;
         long deadline=System.nanoTime()+30000000000L;
@@ -305,18 +387,11 @@ final class WorkBuddyAuth {
             String rawBody=new String(body.toByteArray(),StandardCharsets.UTF_8);
             JSONObject envelope=null;
             try{if(!rawBody.trim().isEmpty())envelope=new JSONObject(rawBody);}catch(Exception ignored){}
-            int apiCode=envelope==null?0:envelope.optInt("code",0);
-            String envError = envelope == null ? "" : envelope.optString("error", "");
-            String envMsg = envelope == null ? "" : (envelope.optString("msg", "") + " " + envelope.optString("message", ""));
-            boolean invalidGrant = status == 401 || apiCode == 12153
-                    || "invalid_grant".equalsIgnoreCase(envError)
-                    || envMsg.toLowerCase(Locale.ROOT).contains("invalid_grant");
-            if(status<200||status>=300)throw new Failure("refresh HTTP "+status+(apiCode!=0?" code "+apiCode:""),false,status,apiCode,invalidGrant);
+            Failure denial=refreshDenial(provider,status,envelope);
+            if(status<200||status>=300)throw denial;
             if(envelope==null)throw new Failure("invalid refresh JSON",false,status,0,false);
             Object code=envelope.opt("code");
-            if(invalidGrant || (code!=null && code!=JSONObject.NULL && !"0".equals(String.valueOf(code)))) {
-                throw new Failure("refresh refused"+(apiCode!=0?" ("+apiCode+")":""),false,status,apiCode,invalidGrant);
-            }
+            if(denial.refreshRefused || (code!=null && code!=JSONObject.NULL && !"0".equals(String.valueOf(code)))) throw denial;
             JSONObject data=envelope.optJSONObject("data");return data==null?envelope:data;
         }catch(Exception failure){if(failure instanceof Failure)throw failure;throw new Failure(sent?"refresh result unknown; sign in again":"refresh not sent",!sent,status,0,false,false);}
         finally{if(tls!=null)try{tls.close();}catch(Exception ignored){}else if(raw!=null)try{raw.close();}catch(Exception ignored){}}

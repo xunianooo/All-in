@@ -41,7 +41,7 @@ public final class SessionAffinityHttpTest {
         Field af=GatewayServer.class.getDeclaredField("affinity"); af.setAccessible(true); SessionAffinity a=new SessionAffinity(); af.set(g,a);
         SessionAffinity.Key key=a.key(true,"session","scope","protocol","model"); SessionAffinity.Lease lease=a.acquire(key);
         SessionAffinity.Target target=new SessionAffinity.Target("p","origin","model","cred");
-        RequestContext ctx=new RequestContext("/v1/chat/completions",NetworkPolicy.capture(),60000,null,"session","scope",0);
+        RequestContext ctx=new RequestContext("/v1/chat/completions",NetworkPolicy.capture(),60000,"session","scope",0);
         ctx.affinitySemantic.set(semantic);
         if(epochChanged) { Field epoch=GatewayServer.class.getDeclaredField("affinityEpoch");epoch.setAccessible(true);epoch.setLong(g,1); }
         if(cancelled) ctx.cancel("test");
@@ -155,9 +155,7 @@ public final class SessionAffinityHttpTest {
         stream(finish,true,false);
         stream("data: [DONE]\n\n",true,false);
         stream("data: {\"error\":{}}\n\n"+finish+"data: [DONE]\n\n",true,false);
-        check(RequestDiagnostics.Snapshot.parse(new JSONObject().put("schemaVersion",1).put("rulesVersion","made-up")).json().isNull("rulesVersion"),"reject untrusted version");
-        check("1.0.0".equals(RequestDiagnostics.Snapshot.parse(new JSONObject().put("schemaVersion",1).put("rulesVersion","1.0.0")).json().getString("rulesVersion")),"version roundtrip");
-        check(RequestDiagnostics.Snapshot.parse(new JSONObject().put("schemaVersion",1)).json().isNull("rulesVersion"),"legacy null");
+        check(!RequestDiagnostics.Snapshot.parse(new JSONObject().put("schemaVersion",1).put("rulesVersion","1.0.0")).json().has("rulesVersion"),"obsolete diagnostic ignored");
         nativeAnthropic(true,true); nativeAnthropic(false,false);
         responses("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",true);
         responses("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"}}\n\n",false);

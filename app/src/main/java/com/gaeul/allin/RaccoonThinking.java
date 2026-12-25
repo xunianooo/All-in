@@ -9,6 +9,18 @@ final class RaccoonThinking {
     private RaccoonThinking() {}
 
     static void apply(JSONObject payload,JSONObject catalog,String model) {
+        // The Raccoon chat endpoint rejects an untyped function schema, even for zero arguments.
+        JSONArray tools=payload.optJSONArray("tools");
+        for(int i=0;tools!=null && i<tools.length();i++){
+            JSONObject tool=tools.optJSONObject(i);
+            if(tool==null || !"function".equals(tool.optString("type","function"))) continue;
+            JSONObject fn=tool.optJSONObject("function");
+            JSONObject schema=fn==null?null:fn.optJSONObject("parameters");
+            if(schema==null || schema.has("type")) continue;
+            JSONObject normalized=new JSONObject(schema.toString()).put("type","object");
+            if(!normalized.has("properties")) normalized.put("properties",new JSONObject());
+            fn.put("parameters",normalized);
+        }
         if(catalog==null || model==null || !payload.has("reasoning_effort"))return;
         JSONObject entry=catalog.optJSONObject(model);
         if(entry==null)entry=catalog.optJSONObject(model.endsWith("-p")?model.substring(0,model.length()-2):model+"-p");

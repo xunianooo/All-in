@@ -22,11 +22,10 @@ public final class RequestDiagnosticsOfflineTest {
     }
     static void whitelist(JSONObject json) {
         Set<String> keys=new HashSet<>(Arrays.asList("schemaVersion","requestedModel","target","logicalDurationMs","queuedMs",
-                "patienceWaitMs","failureKind","responsePhase","executionState","deliveryConfirmed","rulesVersion"));
+                "patienceWaitMs","failureKind","responsePhase","executionState","deliveryConfirmed"));
         check(json.keySet().equals(keys),"exact diagnostics whitelist");
         String text=json.toString();
         for(String secret:new String[]{"prompt-sentinel","full-session-sentinel","secret-sentinel"}) check(!text.contains(secret),"sensitive material not copied");
-        check(json.isNull("rulesVersion"),"no fictitious rules version");
     }
     static void observations() throws Exception {
         UsageLedger.Row old=row("legacy-primitives",1,true);old.queuedMs=123;old.outboundAt=System.currentTimeMillis();

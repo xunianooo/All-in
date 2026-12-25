@@ -97,6 +97,17 @@ public final class ProviderParityWiringHttpTest {
                 check("ok".equals(body.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")),
                         "raccoon content untouched");
                 check("glm-upstream".equals(up.requests.get(0).body.optString("model")), "upstream still gets its own model");
+                JSONArray tools=new JSONArray();
+                for(JSONObject schema:new JSONObject[]{new JSONObject(),new JSONObject().put("properties",new JSONObject().put("x",new JSONObject())).put("required",new JSONArray().put("x")),new JSONObject().put("type","string")})
+                    tools.put(new JSONObject().put("type","function").put("function",new JSONObject().put("name","tool"+tools.length()).put("parameters",schema)));
+                Reply mixed=post(g,"/v1/chat/completions",chat(clientModel).put("tools",tools));
+                check(mixed.status==200,"raccoon mixed tools");
+                JSONArray wire=up.requests.get(1).body.getJSONArray("tools");
+                JSONObject empty=wire.getJSONObject(0).getJSONObject("function").getJSONObject("parameters");
+                check("object".equals(empty.getString("type")) && empty.getJSONObject("properties").length()==0,"empty tool schema");
+                JSONObject fields=wire.getJSONObject(1).getJSONObject("function").getJSONObject("parameters");
+                check("object".equals(fields.getString("type")) && fields.getJSONArray("required").length()==1 && fields.getJSONObject("properties").getJSONObject("x").length()==0,"only normalize root");
+                check("string".equals(wire.getJSONObject(2).getJSONObject("function").getJSONObject("parameters").getString("type")),"explicit type unchanged");
                 check(up.requests.get(0).path.equals("/api/web/llm/v2/chat/completions"), "raccoon chat path");
             }
         }

@@ -205,8 +205,9 @@ public class AccountAuthHardeningTest {
         check(RaccoonRefreshService.isHttpAuthExpired(400, new JSONObject().put("error", "invalid_grant")), "raccoon 400 invalid_grant expired");
     }
 
-    public void workBuddyNativeMessagesInvalidTokenRecoversOnceAndBare401DoesNot() throws Exception {
-        // 1. Explicit 401 + WWW-Authenticate: invalid_token triggers one coordinated refresh and retry
+    public void workBuddyNativeMessagesRecoversOnceAndRejectsProxy() throws Exception {
+        for(boolean empty401:new boolean[]{true,false}) {
+        // Empty and explicit token refusals both permit one coordinated renewal.
         JSONObject acc = new JSONObject()
                 .put("id", "wb-native-1").put("uid", "uid-wb-1").put("name", "WB")
                 .put("type", "oauth").put("access", "old-native-tok").put("token", "old-native-tok")
@@ -258,12 +259,12 @@ public class AccountAuthHardeningTest {
             @Override public java.util.Map<String, java.util.List<String>> getHeaderFields() {
                 java.util.Map<String, java.util.List<String>> m = new java.util.LinkedHashMap<>();
                 if (!"Bearer renewed-native-tok".equals(getRequestProperty("Authorization"))) {
-                    m.put("WWW-Authenticate", java.util.Collections.singletonList("Bearer error=\"invalid_token\""));
+                    if(!empty401)m.put("WWW-Authenticate", java.util.Collections.singletonList("Bearer error=\"invalid_token\""));
                 }
                 return m;
             }
             @Override public InputStream getInputStream() { return new ByteArrayInputStream(sseOk.getBytes(StandardCharsets.UTF_8)); }
-            @Override public InputStream getErrorStream() { return new ByteArrayInputStream("{\"error\":\"invalid_token\"}".getBytes(StandardCharsets.UTF_8)); }
+            @Override public InputStream getErrorStream() { if(empty401)return new ByteArrayInputStream(new byte[0]); return new ByteArrayInputStream("{\"error\":\"invalid_token\"}".getBytes(StandardCharsets.UTF_8)); }
         });
         String chatReq = new JSONObject().put("model", "workbuddy/claude-sonnet-4-5").put("stream", false)
                 .put("messages", new com.gaeul.allin.json.JSONArray().put(new JSONObject().put("role", "user").put("content", "hi"))).toString();
@@ -272,7 +273,7 @@ public class AccountAuthHardeningTest {
         checkEq(1, refreshes[0], "WorkBuddy native Messages refreshes exactly once");
         checkEq(2, calls[0], "WorkBuddy native Messages retries once after refresh");
 
-        // 2. Bare 401 (without WWW-Authenticate: invalid_token) must NOT refresh
+        // A named proxy rejection is not a bare upstream rejection.
         int[] bareRefreshes = {0};
         int[] bareCalls = {0};
         GatewayServer bareSrv = RoutingSetupOfflineTest.server(new JSONObject(cfg.toString()));
@@ -287,9 +288,10 @@ public class AccountAuthHardeningTest {
             @Override public InputStream getErrorStream() { return new ByteArrayInputStream("{\"error\":\"proxy_401\"}".getBytes(StandardCharsets.UTF_8)); }
         });
         fi.iki.elonen.NanoHTTPD.Response bareResp = bareSrv.serve(ResponsesGatewayOfflineTest.session(chatReq, "fixture-auth", "/v1/chat/completions"));
-        check(bareResp.getStatus().getRequestStatus() == 401, "WorkBuddy native Messages bare 401 returns 401");
-        checkEq(0, bareRefreshes[0], "WorkBuddy native Messages bare 401 must NOT trigger refresh");
-        checkEq(1, bareCalls[0], "WorkBuddy native Messages bare 401 must NOT retry");
+        check(bareResp.getStatus().getRequestStatus() == 401, "WorkBuddy native Messages proxy 401 returns 401");
+        checkEq(0, bareRefreshes[0], "WorkBuddy native Messages proxy 401 must NOT trigger refresh");
+        checkEq(1, bareCalls[0], "WorkBuddy native Messages proxy rejection must NOT retry");
+        }
     }
 
     public void codexSignInGoneSurfacesAuthExpiredHintWithoutTransientFalsePositive() throws Exception {
@@ -343,7 +345,7 @@ public class AccountAuthHardeningTest {
         t.miniMaxUnsentPostSendInvalidGrantAndRestart();
         t.workBuddyAllowanceTightensBare401();
         t.codexAndRaccoonErrorClassification();
-        t.workBuddyNativeMessagesInvalidTokenRecoversOnceAndBare401DoesNot();
+        t.workBuddyNativeMessagesRecoversOnceAndRejectsProxy();
         t.codexSignInGoneSurfacesAuthExpiredHintWithoutTransientFalsePositive();
         System.out.println("AccountAuthHardeningTest PASS checks=" + checks + " failures=0");
     }

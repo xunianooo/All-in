@@ -8,7 +8,7 @@ vm.runInContext("Date.prototype.toLocaleTimeString = function(){return '12:00:00
 vm.runInContext(html.slice(html.indexOf('    function diagnosticText('),html.indexOf('    function loadInsightAll()')),context);
 const row={timestamp:0,model:'<script>alert(1)</script>',statusCode:200,usageSource:'unknown',totalTokens:0,durationMs:1,requestId:'11111111-1111-1111-1111-111111111111',attempt:1,terminal:true};
 let text=context.renderRecentRequest(row);assert(text.includes('用量未知'));assert(text.includes('未观测'));assert(!text.includes('0 tok'));assert(!text.includes('已确认交付'));assert(!text.includes('<script>'));assert(text.includes('&lt;script&gt;'));
-row.diagnostics={schemaVersion:1,target:{provider:'fixture',model:'m'},requestedModel:'group/test',executionState:'unknown_execution',deliveryConfirmed:null,queuedMs:0,patienceWaitMs:2011,failureKind:'protocol',responsePhase:'headers',rulesVersion:null};
+row.diagnostics={schemaVersion:1,target:{provider:'fixture',model:'m'},requestedModel:'group/test',executionState:'unknown_execution',deliveryConfirmed:null,queuedMs:0,patienceWaitMs:2011,failureKind:'protocol',responsePhase:'headers'};
 text=context.renderRecentRequest(row);for(const word of ['执行结果未知','协议响应无效','0 ms','2011 ms','结算时已发响应头','fixture / m'])assert(text.includes(word),word);
 row.diagnostics.executionState='delivered';row.diagnostics.deliveryConfirmed=true;assert(context.renderRecentRequest(row).includes('完整写入已确认'));
 row.attempt=0;assert(context.renderRecentRequest(row).includes('不计尝试'));

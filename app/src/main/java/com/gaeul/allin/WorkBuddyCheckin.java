@@ -6,21 +6,28 @@ import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
-/** WorkBuddy China 0.2.34 meter contract. No AI endpoint, refresh replay or alternate claim path. */
+/** Fixed site per account. A claim is never replayed after an uncertain response. */
 final class WorkBuddyCheckin {
     static final String STATUS="/v2/billing/meter/checkin-activity-status", CLAIM="/v2/billing/meter/daily-checkin";
     private WorkBuddyCheckin() { }
     private static final class Reply { int http, code; JSONObject data; }
-    private static Reply request(JSONObject a,String path,WorkBuddyLogin.ConnectionFactory factory) throws Exception {
+    static boolean eligible(String provider,JSONObject a) {
+        if(a==null || !WorkBuddyAllowance.eligible(a) || a.optString("access",a.optString("token","")).isEmpty())return false;
+        if("workbuddy".equals(provider))return !"www.workbuddy.ai".equalsIgnoreCase(a.optString("domain"));
+        return "workbuddy-ai".equals(provider) && "oauth".equals(a.optString("type"))
+                && "www.workbuddy.ai".equalsIgnoreCase(a.optString("domain"))
+                && !WorkBuddyChatGatewayAdapter.isEnterpriseAccount(a) && a.optString("tenantId","").trim().isEmpty();
+    }
+    private static Reply request(String provider,JSONObject a,String path,WorkBuddyLogin.ConnectionFactory factory) throws Exception {
         if(STATUS.equals(path))CheckinEvidence.query();
-        String origin=WorkBuddyAuth.origin("workbuddy");
-        Map<String,String> headers=WorkBuddyPolicy.catalogHeaders("workbuddy",origin+"/v3/config",a.optString("access",a.optString("token","")),a);
+        String origin=WorkBuddyAuth.origin(provider);
+        Map<String,String> headers=WorkBuddyPolicy.catalogHeaders(provider,origin+"/v3/config",a.optString("access",a.optString("token","")),a);
         if(headers.isEmpty())throw new IOException("sign in required");
         HttpURLConnection c=factory.open(origin+path);
         try {
             c.setInstanceFollowRedirects(false);c.setRequestMethod("POST");c.setConnectTimeout(5000);c.setReadTimeout(5000);
             for(String h:new String[]{"Authorization","X-User-Id","X-Domain","X-Enterprise-Id","X-Tenant-Id","X-Product","X-IDE-Type"})if(headers.containsKey(h))c.setRequestProperty(h,headers.get(h));
-            c.setRequestProperty("User-Agent",WorkBuddyAuth.userAgent(false));c.setRequestProperty("Accept","application/json");c.setRequestProperty("Content-Type","application/json");c.setDoOutput(true);c.setFixedLengthStreamingMode(2);
+            c.setRequestProperty("User-Agent","workbuddy-ai".equals(provider)?WorkBuddyPolicy.AI_ELECTRON_UA:WorkBuddyPolicy.CN_CHECKIN_UA);c.setRequestProperty("Accept","application/json");c.setRequestProperty("Content-Type","application/json");c.setDoOutput(true);c.setFixedLengthStreamingMode(2);
             try(OutputStream o=c.getOutputStream()){if(CLAIM.equals(path))CheckinEvidence.claim();o.write(new byte[]{'{','}'});}
             Reply out=new Reply();out.http=c.getResponseCode();CheckinEvidence.reply(out.http,"");InputStream input=out.http>=200&&out.http<300?c.getInputStream():c.getErrorStream();
             if(input==null){out.code=-1;return out;}
@@ -31,9 +38,9 @@ final class WorkBuddyCheckin {
     }
     static JSONObject checkin(String provider,JSONObject a,WorkBuddyLogin.ConnectionFactory factory) {
         CheckinEvidence.prepare();
-        if(!"workbuddy".equals(provider)||!WorkBuddyAllowance.eligible(a))return new JSONObject().put("outcome","ineligible").put("message","此 WorkBuddy 版本或 API Key 不支持签到");
+        if(!eligible(provider,a))return new JSONObject().put("outcome","ineligible").put("message","此 WorkBuddy 版本或 API Key 不支持签到");
         Reply status;
-        try {status=request(a,STATUS,factory);}catch(Exception e){return CheckinEvidence.failure(e);}
+        try {status=request(provider,a,STATUS,factory);}catch(Exception e){return CheckinEvidence.failure(e);}
         if(status.http>=200&&status.http<300&&status.code==1001)return new JSONObject().put("outcome","done").put("verified",true);
         if(status.http<200||status.http>=300||status.code!=0)return new JSONObject().put("outcome",status.http==401?"ineligible":"failed").put("safeToRetry",true).put("message","签到状态查询被上游拒绝，未发送领取请求");
         JSONObject s=status.data;if(s==null||!(s.opt("active") instanceof Boolean))return new JSONObject().put("outcome","failed").put("safeToRetry",true).put("message","签到活动状态不完整，未发送领取请求");
@@ -42,7 +49,7 @@ final class WorkBuddyCheckin {
         if(!(checked instanceof Boolean))return new JSONObject().put("outcome","failed").put("safeToRetry",true).put("message","今日签到状态不完整，未发送领取请求");
         if(Boolean.TRUE.equals(checked)){JSONObject r=new JSONObject().put("outcome","done").put("verified",true);number(r,"credit",s.has("today_credit")?s.opt("today_credit"):s.opt("daily_credit"));return r;}
         // One mutation only. A lost answer is not permission to send the claim again.
-        Reply claim;try{claim=request(a,CLAIM,factory);}catch(Exception lost){return CheckinEvidence.failure(lost);}
+        Reply claim;try{claim=request(provider,a,CLAIM,factory);}catch(Exception lost){return CheckinEvidence.failure(lost);}
         if(claim.http==401)return new JSONObject().put("outcome","ineligible").put("message","WorkBuddy 拒绝当前客户端领取，请在官方客户端签到");
         if(claim.http<200||claim.http>=300)return new JSONObject().put("outcome","unknown").put("message","领取未得到可确认答复，今天不重复发送");
         if(claim.code==1001)return new JSONObject().put("outcome","done").put("verified",true);
@@ -53,9 +60,9 @@ final class WorkBuddyCheckin {
     }
     static JSONObject status(String provider,JSONObject a,WorkBuddyLogin.ConnectionFactory factory) {
         CheckinEvidence.prepare();
-        if(!"workbuddy".equals(provider)||!WorkBuddyAllowance.eligible(a))return new JSONObject().put("outcome","ineligible").put("message","此版本或凭据不支持签到");
+        if(!eligible(provider,a))return new JSONObject().put("outcome","ineligible").put("message","此版本或凭据不支持签到");
         try {
-            Reply r=request(a,STATUS,factory);
+            Reply r=request(provider,a,STATUS,factory);
             if(r.http>=200&&r.http<300&&r.code==1001)return new JSONObject().put("outcome","done").put("verified",true).put("message","今日已签到，无需重复签到");
             if(r.http<200||r.http>=300||r.code!=0)return CheckinEvidence.failure(new IOException("status refused"));
             JSONObject data=r.data;

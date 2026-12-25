@@ -196,7 +196,6 @@ public class GatewayServer extends NanoHTTPD {
             if(requestWatchdog!=null) { requestWatchdog.shutdownNow(); requestWatchdog=null; }
         }
         for(java.util.concurrent.ScheduledFuture<?> f:futures) f.cancel(false);
-        GatewayQuirksBridge bridge=quirksBridge; if(bridge!=null) bridge.close();
         if(outboundLimiter!=null) outboundLimiter.stop();
         if(heldWorkers!=null) heldWorkers.shutdownNow();
         if(catalogRefresh!=null) catalogRefresh.close();
@@ -1002,10 +1001,6 @@ public class GatewayServer extends NanoHTTPD {
     void setDeepSeekTransportForTests(DeepSeekWeb.Transport transport) { deepSeekTransport=transport; }
     private final File configFile;
     private volatile boolean backupRetired;
-    private volatile ProviderQuirks.Snapshot quirksSnapshot;
-    private volatile GatewayQuirksBridge quirksBridge;
-    private volatile String quirksUpdateUnavailable="disabled";
-    private volatile String quirksLoadError;
     private volatile SessionAffinity affinity = new SessionAffinity();
     private synchronized SessionAffinity affinity() { if(affinity==null) affinity=new SessionAffinity(); return affinity; }
     private volatile ConversationHistory historyAffinity;
@@ -2608,12 +2603,43 @@ public class GatewayServer extends NanoHTTPD {
         return "workbuddy".equals(provider) || "workbuddy-ai".equals(provider);
     }
 
+    private java.util.LinkedHashMap<String,Long> cnEdgeUntil;
+    private synchronized boolean cnEdgeWaiting(JSONObject a) {
+        if(cnEdgeUntil==null)return false;
+        Long until=cnEdgeUntil.get(workBuddyAheadKey("workbuddy",a));
+        return until!=null && until>System.currentTimeMillis();
+    }
+    private synchronized void holdCnEdge(JSONObject a) {
+        if(cnEdgeUntil==null)cnEdgeUntil=new java.util.LinkedHashMap<>();
+        cnEdgeUntil.put(workBuddyAheadKey("workbuddy",a),System.currentTimeMillis()+WorkBuddyAuth.AHEAD_RETRY_MS);
+        if(cnEdgeUntil.size()>1024)cnEdgeUntil.remove(cnEdgeUntil.keySet().iterator().next());
+    }
+
     private JSONObject ensureStoredToken(String provider, JSONObject account, String failedAccess) throws Exception {
         return ensureStoredToken(provider, account, failedAccess, null);
     }
 
+    private static final AccountTokenCoordinator CN_RENEWALS = new AccountTokenCoordinator();
     private JSONObject ensureStoredToken(String provider, JSONObject account, String failedAccess,
                                          ScheduledRefresh scheduled) throws Exception {
+        return ensureFrom(provider,account,failedAccess,scheduled,scheduled==null?
+                WorkBuddyRenewalLog.Source.REQUEST:WorkBuddyRenewalLog.Source.SCHEDULE);
+    }
+    private JSONObject ensureFrom(String provider, JSONObject account, String failedAccess,
+                                  ScheduledRefresh scheduled, WorkBuddyRenewalLog.Source source) throws Exception {
+        if ("workbuddy".equals(provider) && "oauth".equals(account.optString("type"))) {
+            String id = storedTokenIdentity(account);
+            if (id == null) throw new IOException("Missing account identity");
+            // Include recovery and ahead checks in the same critical section as exchange + commit.
+            synchronized (CN_RENEWALS.stripe(provider, id)) {
+                return ensureCoordinatedToken(provider, account, failedAccess, scheduled, source);
+            }
+        }
+        return ensureCoordinatedToken(provider, account, failedAccess, scheduled, source);
+    }
+
+    private JSONObject ensureCoordinatedToken(String provider, JSONObject account, String failedAccess,
+                                               ScheduledRefresh scheduled, WorkBuddyRenewalLog.Source source) throws Exception {
         final boolean isWorkBuddy = isWorkBuddyProvider(provider);
         if (!"github-copilot".equals(provider) && !"antigravity".equals(provider) && !isWorkBuddy)
             throw new IllegalArgumentException("unsupported token provider");
@@ -2626,7 +2652,29 @@ public class GatewayServer extends NanoHTTPD {
         final JSONObject[] workBuddyPreSnapshot = new JSONObject[1];
         long marginMs = "github-copilot".equals(provider) ? COPILOT_REFRESH_LEAD_MS
                 : (isWorkBuddy ? WorkBuddyAuth.EARLY_MS : 180000L);
-        if (isWorkBuddy && failedAccess == null) {
+        final WorkBuddyRotation journal = "workbuddy".equals(provider) && configFile != null
+                ? new WorkBuddyRotation(configFile, id) : null;
+        final File logConfig = journal==null ? null : configFile;
+        class Trace {
+            void add(WorkBuddyRenewalLog.Event event,JSONObject a,WorkBuddyAuth.Failure failure) {
+                if(logConfig!=null)WorkBuddyRenewalLog.add(logConfig,id,source,failedAccess!=null,workBuddyAheadMode[0],event,a,failure);
+            }
+        }
+        final Trace trace=new Trace();
+        if (journal != null && !hasPendingRotation(provider, id)) {
+            synchronized (this) {
+                JSONObject live = storedTokenAccount(configJson, provider, id);
+                if (live != null && !backupRetired && !stopping) {
+                    try {
+                        JSONObject recovered = journal.load(live);
+                        if (recovered != null) rememberPendingRotation(provider, id, live, recovered);
+                    } catch (Exception staleOrUnreadable) {
+                        // Never apply data from another generation. Existing spent fence remains active.
+                    }
+                }
+            }
+        }
+        if (isWorkBuddy && failedAccess == null && !hasPendingRotation(provider, id)) {
             long now = System.currentTimeMillis();
             JSONObject live;
             synchronized (this) {
@@ -2657,6 +2705,7 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
         }
+        final boolean restoringCn = journal != null && hasPendingRotation(provider, id);
         AccountTokenCoordinator.Store store = new AccountTokenCoordinator.Store() {
             public JSONObject read(String p, String key) throws Exception {
                 synchronized (GatewayServer.this) {
@@ -2675,6 +2724,7 @@ public class GatewayServer extends NanoHTTPD {
                             || storedAccess(candidate).isEmpty() || !AccountGenerations.sameState(current,expected)
                             || !key.equals(storedTokenIdentity(candidate))
                             || !jsonEquivalent(tokenNonCredentials(p,expected),tokenNonCredentials(p,candidate))) {
+                        trace.add(WorkBuddyRenewalLog.Event.CONFLICT,candidate,null);
                         // The exchange happened; only a known rotation is settled as spent.
                         settleRefreshFence(p, commitValue, rotated);
                         if (!backupRetired && !stopping && current != null && sameRefreshGeneration(p, current, expected)) {
@@ -2690,6 +2740,7 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     // 对齐 opencode-workbuddy-auth 0.2.50+ (plugins#1670)：刷新返回相同 token 时免写盘
                     if (isWorkBuddyProvider(p) && !WorkBuddyAuth.tokensChanged(expected, candidate)) {
+                        trace.add(WorkBuddyRenewalLog.Event.UNCHANGED,candidate,null);
                         settleRefreshFence(p, commitValue, false);
                         forgetPendingRotation(p, key);
                         if (scheduled != null) scheduled.unchanged = true;
@@ -2713,12 +2764,14 @@ public class GatewayServer extends NanoHTTPD {
                         settleRefreshFence(p, commitValue, rotated);
                         forgetPendingRotation(p, key);
                         publishConfig(copy);
+                        trace.add(WorkBuddyRenewalLog.Event.MEMORY_ONLY,candidate,null);
                         providerDiagnostics().recordRenewal(p, ProviderDiagnostics.Renewal.MEMORY_ONLY, FailureLayers.Kind.LOCAL_REJECTION);
                         if (scheduled != null) scheduled.persistenceUnconfirmed = true;
                         generation[0] = accountRevision(p, key);
                         return new JSONObject(dest.toString());
                     }
                     catch (Exception writeFailure) {
+                        trace.add(WorkBuddyRenewalLog.Event.WRITE_FAILED,candidate,null);
                         providerDiagnostics().recordRenewal(p, ProviderDiagnostics.Renewal.PERSIST_FAILED, FailureLayers.Kind.LOCAL_REJECTION);
                         if (scheduled != null) scheduled.persistenceUnconfirmed = true;
                         // The exchange already happened; an unchanged value stays retryable.
@@ -2732,16 +2785,21 @@ public class GatewayServer extends NanoHTTPD {
                         // WorkBuddy 方案 B：上游已返回新凭据但写盘瞬时失败时，必须保留在 pendingRotation 内存队列，
                         // 下次使用直接补写落盘而绝不重放旧凭据（对齐 magpie host.js unsaved / plugin unsavedSignIns）。
                         if (refreshValueRotatesOnExchange(p) && !isWorkBuddyProvider(p)) throw refreshOutcomeUnknown(p);
-                        // 上游给了新值、配置却写不进去：留在内存里等下次写入，绝不写到别处；
+                        // 配置写入失败时保留内存补写；国内版另有按凭据代次加密的恢复记录。
                         // 连内存快照都建不出来时如实说「没有保留」，不承诺做不到的事。
                         boolean retained = rememberPendingRotation(p, key, expected, candidate);
                         throw refreshRotationNotStored(p, retained);
                     }
                     settleRefreshFence(p, commitValue, rotated);
+                    if (durable && rotated && journal != null) journal.clear();
                     forgetPendingRotation(p, key);
                     publishConfig(copy);
-                    providerDiagnostics().recordRenewal(p, durable ? ProviderDiagnostics.Renewal.COMMITTED : ProviderDiagnostics.Renewal.PERSIST_FAILED,
+                    ProviderDiagnostics.Renewal success = restoringCn && rotated
+                            ? ProviderDiagnostics.Renewal.ROTATION_RECOVERED : ProviderDiagnostics.Renewal.COMMITTED;
+                    providerDiagnostics().recordRenewal(p, durable ? success : ProviderDiagnostics.Renewal.PERSIST_FAILED,
                             durable ? FailureLayers.Kind.NONE : FailureLayers.Kind.LOCAL_REJECTION);
+                    trace.add(!durable ? WorkBuddyRenewalLog.Event.WRITE_FAILED :
+                            restoringCn ? WorkBuddyRenewalLog.Event.RECOVERED : WorkBuddyRenewalLog.Event.SAVED,candidate,null);
                     if (scheduled != null) scheduled.recordPersistence(durable);
                     generation[0] = accountRevision(p, key);
                     return new JSONObject(dest.toString());
@@ -2781,6 +2839,10 @@ public class GatewayServer extends NanoHTTPD {
             if (scheduled != null) scheduled.requireCurrent();
             String value = snapshot.optString("refresh", "");
             FenceReservation reservation = null;
+            if(logConfig!=null && cnEdgeWaiting(snapshot)) {
+                trace.add(WorkBuddyRenewalLog.Event.BLOCKED,snapshot,null);
+                throw new RefreshBlocked("WorkBuddy refresh temporarily unavailable");
+            }
             boolean workBuddyRecoveryProbe = false;
             if (refreshValueRotatesOnExchange(provider) && !value.isEmpty()) {
                 // Fail closed on the fence, but only for the provider whose value it protects.
@@ -2800,6 +2862,7 @@ public class GatewayServer extends NanoHTTPD {
                         reservation = reserveRefreshFenceToken(provider, value);
                     }
                 } catch (RefreshUncertain uncertain) {
+                    trace.add(WorkBuddyRenewalLog.Event.BLOCKED,snapshot,null);
                     providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.OUTCOME_UNKNOWN, FailureLayers.Kind.LOCAL_REJECTION);
                     throw uncertain;
                 } catch (RefreshFenceBlocked blocked) {
@@ -2820,10 +2883,25 @@ public class GatewayServer extends NanoHTTPD {
             try {
                 // 落盘 fsync 间隙若发生断网/停服/配置变化，精准撤销本次预登记（一字节未发送）。
                 if (scheduled != null) scheduled.requireCurrent();
+                JSONObject before = journal == null ? null : new JSONObject(snapshot.toString());
+                trace.add(WorkBuddyRenewalLog.Event.START,snapshot,null);
                 JSONObject refreshedCandidate = delegate.refresh(snapshot, force);
+                if (journal != null && refreshedCandidate != null && !storedAccess(refreshedCandidate).isEmpty()
+                        && id.equals(storedTokenIdentity(refreshedCandidate))
+                        && refreshValueRotated(provider, value, refreshedCandidate.optString("refresh", ""))) {
+                    try { journal.save(before, refreshedCandidate); }
+                    catch (Exception unavailable) {
+                        // Still attempt the primary atomic write and retain the in-memory fallback.
+                        providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.PERSIST_FAILED,
+                                FailureLayers.Kind.LOCAL_REJECTION);
+                    }
+                }
                 if (refreshedCandidate != null && !refreshedCandidate.optString("refresh", "").isEmpty()
                         && refreshValueRotated(provider, value, refreshedCandidate.optString("refresh", "")))
                     noteSpentRefreshFence(provider, value);
+                if(before!=null && refreshedCandidate!=null && WorkBuddyAuth.tokensChanged(before,refreshedCandidate))
+                    trace.add(refreshValueRotated(provider,value,refreshedCandidate.optString("refresh","")) ?
+                            WorkBuddyRenewalLog.Event.ROTATED:WorkBuddyRenewalLog.Event.UPDATED,refreshedCandidate,null);
                 if (workBuddyRecoveryProbe) clearWorkBuddyUnknownProbe(provider, value);
                 return refreshedCandidate;
             } catch (TokenMaintenance.Deferred deferred) {
@@ -2834,11 +2912,19 @@ public class GatewayServer extends NanoHTTPD {
                 providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.FAILED, kind);
                 throw failure;
             } catch (WorkBuddyAuth.Failure failure) {
+                boolean edge401="workbuddy".equals(provider) && !failure.notSent && failure.status==401
+                        && !failure.refreshRefused && failure.transientEdgeRefusal;
+                if(edge401)holdCnEdge(snapshot);
+                trace.add(failure.notSent ? WorkBuddyRenewalLog.Event.NOT_SENT :
+                        failure.refreshRefused ? WorkBuddyRenewalLog.Event.REVOKED :
+                        edge401 ? WorkBuddyRenewalLog.Event.EDGE_401 :
+                        failure.transientEdgeRefusal ? WorkBuddyRenewalLog.Event.TRANSIENT :
+                        WorkBuddyRenewalLog.Event.UNKNOWN,snapshot,failure);
                 if (failure.notSent) {
                     // 零字节未发包（含本地时钟过期预检/非法头）：精准释放新预登记，绝不把账号永久写死为 SPENT(s)
                     releaseReservedRefreshFence(reservation);
                 } else if (failure.refreshRefused) {
-                    // 上游明确返回 401/12153/invalid_grant：立即升级为永久 SPENT(s)，不再浪费恢复试探
+                    // 上游明确撤销授权（国内版普通 401 单独退避）：立即升级为永久 SPENT(s)，不再浪费恢复试探
                     markWorkBuddyUnknownProbeExhausted(provider, value);
                     noteSpentRefreshFence(provider, value);
                 } else if (failure.transientEdgeRefusal) {
@@ -2851,9 +2937,19 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 FailureLayers.Kind kind = failure.refreshRefused ? FailureLayers.Kind.AUTH
                         : (failure.status > 0 ? FailureLayers.http(failure.status) : FailureLayers.transport(failure));
-                providerDiagnostics().recordRenewal(provider, ProviderDiagnostics.Renewal.FAILED, kind);
+                ProviderDiagnostics.Renewal outcome = ProviderDiagnostics.Renewal.FAILED;
+                if (journal != null && failure.notSent && failure.status == 401) {
+                    kind = FailureLayers.Kind.LOCAL_REJECTION;
+                    outcome = value.trim().isEmpty() ? ProviderDiagnostics.Renewal.REFRESH_MISSING
+                            : snapshot.optLong("refreshExpiresAt",0)>0 && snapshot.optLong("refreshExpiresAt")<=System.currentTimeMillis()
+                            ? ProviderDiagnostics.Renewal.REFRESH_EXPIRED : ProviderDiagnostics.Renewal.REFRESH_INVALID;
+                } else if (journal != null && failure.refreshRefused) {
+                    outcome = ProviderDiagnostics.Renewal.REFRESH_REFUSED;
+                }
+                providerDiagnostics().recordRenewal(provider, outcome, kind);
                 throw failure;
             } catch (IOException failure) {
+                trace.add(WorkBuddyRenewalLog.Event.UNKNOWN,snapshot,null);
                 // 只有传输层证明「一个请求字节都没写」才精准撤销本次预登记；
                 // 开始写、读完没结果、以及任何未知异常都保留围栏（恢复试探二次失败则升级为 SPENT）。
                 if (reservation != null && refreshSendProvenNotSent(provider, failure)) {
@@ -2864,6 +2960,7 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 throw failure;
             } catch (RuntimeException crash) {
+                trace.add(WorkBuddyRenewalLog.Event.UNKNOWN,snapshot,null);
                 // 崩溃不能证明厂商没收到请求：保留围栏（恢复试探崩溃升级为 SPENT）。
                 if (workBuddyRecoveryProbe) {
                     markWorkBuddyUnknownProbeExhausted(provider, value);
@@ -3999,8 +4096,8 @@ public class GatewayServer extends NanoHTTPD {
         synchronized(this){checkinNetwork=NetworkPolicy.parse(networkFromConfig(configJson));}
         try(NetworkPolicy.Scope scope=NetworkPolicy.use(checkinNetwork)) {
             String id=account.optString("id");
-            if("workbuddy".equals(provider)) {
-                JSONObject fresh=ensureStoredToken(provider,account,null);
+            if(isWorkBuddyProvider(provider)) {
+                JSONObject fresh=ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN);
                 return WorkBuddyCheckin.checkin(provider,fresh,this::openVendorConnection);
             }
             if("raccoon".equals(provider)) {
@@ -4016,6 +4113,9 @@ public class GatewayServer extends NanoHTTPD {
             }
             if("trae-cn".equals(provider)) {
                 JSONObject raw=traeControl().api("/api/trae/checkin",Collections.emptyMap(),new JSONObject().put("accountId",id));
+                if("done".equals(raw.optString("outcome")) && raw.optJSONObject("status")!=null
+                        && raw.optJSONObject("status").optBoolean("checked_in",false))
+                    traeCredits().observe(id,System.currentTimeMillis(),false);
                 // The status balance is not evidence of this attempt's newly granted reward.
                 JSONObject result=new JSONObject().put("outcome",raw.optString("outcome","unknown"));
                 if("done".equals(raw.optString("outcome"))){JSONObject status=raw.optJSONObject("status");result.put("verified",status!=null&&Boolean.TRUE.equals(status.opt("checked_in"))).put("evidenceType","official_status").put("message","今日签到状态已确认；上游未提供本次新增奖励数额");}
@@ -4044,7 +4144,7 @@ public class GatewayServer extends NanoHTTPD {
         try(NetworkPolicy.Scope scope=NetworkPolicy.use(network)){
             String id=account.optString("id");CheckinEvidence.query();
             if(QoderCheckin.PROVIDER.equals(provider))return QoderCheckin.status(account,System.currentTimeMillis(),this::openVendorConnection);
-            if("workbuddy".equals(provider))return WorkBuddyCheckin.status(provider,ensureStoredToken(provider,account,null),this::openVendorConnection);
+            if(isWorkBuddyProvider(provider))return WorkBuddyCheckin.status(provider,ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN),this::openVendorConnection);
             if("raccoon".equals(provider)){JSONObject fresh=ensureRaccoonToken(id,null,0);if(fresh==null)throw new IOException("account unavailable");return raccoonApi(id,storedAccess(fresh)).checkinStatus(System.currentTimeMillis());}
             if("trae-cn".equals(provider)){
                 JSONObject r=traeControl().api("/api/trae/checkin-status",Collections.singletonMap("accountId",id),new JSONObject()),status=r.optJSONObject("status");
@@ -4943,26 +5043,6 @@ public class GatewayServer extends NanoHTTPD {
         persistConfigStrict(copy);
     }
 
-    private synchronized void loadBuiltinQuirks() {
-        if (quirksSnapshot!=null || quirksLoadError!=null || stopping) return;
-        if (context==null) { quirksLoadError="context unavailable"; return; }
-        try (InputStream in=context.getAssets().open("default_quirks.json"); java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
-            byte[] buf=new byte[4096]; int n,total=0;
-            while((n=in.read(buf))!=-1) { total+=n; if(total>ProviderQuirks.MAX_BYTES) throw new IOException("rules too large"); out.write(buf,0,n); }
-            byte[] builtin=out.toByteArray();
-            quirksSnapshot=ProviderQuirks.parse(builtin);
-            if(android.os.Build.VERSION.SDK_INT<26) quirksUpdateUnavailable="unsupported";
-            else try { quirksBridge=GatewayQuirksBridge.create(context,builtin); }
-            catch(Exception invalid) { quirksUpdateUnavailable="configuration_invalid"; }
-        } catch(Exception e) { quirksLoadError="builtin rules unavailable or invalid"; }
-    }
-    private ProviderQuirks.Snapshot currentQuirksSnapshot() {
-        GatewayQuirksBridge bridge=quirksBridge; return bridge==null?quirksSnapshot:bridge.snapshot();
-    }
-    private JSONObject quirksUpdateStatus() throws Exception {
-        GatewayQuirksBridge bridge=quirksBridge;
-        return bridge==null?new JSONObject().put("enabled",false).put("result",quirksUpdateUnavailable):bridge.status();
-    }
     private synchronized void configChangedAffinity() { affinityEpoch++; affinity().clear(); if(historyAffinity!=null)historyAffinity.clear(); }
 
 
@@ -5623,16 +5703,51 @@ public class GatewayServer extends NanoHTTPD {
             usage = TraeAuth.request(active, "/trae/api/v2/pay/ide_user_ent_usage", "POST",
                     new JSONObject().put("require_usage", true).put("req_source", 0), context.network, context);
         }
+        synchronized(this) {
+            if(!billingAccountCurrent("trae-cn",account)) throw new IOException("Trae account changed");
+            return traeCreditSummary(id,usage,System.currentTimeMillis());
+        }
+    }
+
+    // A same-day balance reading alone never blocks inference. Require a matching 4008.
+    static final class TraeCredits {
+        private final java.util.LinkedHashMap<String,Long> records=new java.util.LinkedHashMap<>();
+        static long nextDay(long now) {
+            return ((now+28800000L)/86400000L+1)*86400000L-28800000L;
+        }
+        synchronized long observe(String id,long now,boolean empty) {
+            if(!empty) { records.remove(id); return 0; }
+            long end=nextDay(now);
+            if(!Long.valueOf(-end).equals(records.get(id))) records.put(id,end);
+            if(records.size()>1024) records.remove(records.keySet().iterator().next());
+            return end;
+        }
+        synchronized long until(String id,long now,boolean refused) {
+            Long entry=records.get(id);
+            if(entry==null) return 0;
+            long end=Math.abs(entry);
+            if(end!=nextDay(now)) { records.remove(id); return 0; }
+            if(refused) records.put(id,-end);
+            return refused || entry<0 ? end : 0;
+        }
+    }
+    private TraeCredits traeCreditState;
+    synchronized TraeCredits traeCredits(){
+        if(traeCreditState==null) traeCreditState=new TraeCredits();
+        return traeCreditState;
+    }
+    JSONObject traeCreditSummary(String id,JSONObject usage,long now) throws IOException {
         JSONArray packs=usage.optJSONArray("user_entitlement_pack_list");
         if(packs==null) throw new IOException("Trae usage response missing entitlement packs");
-        long now=System.currentTimeMillis();
+        boolean live=false, uncertain=false, positivePack=false;
         double limit=0, used=0, lapsing=0; boolean unlimited=false, knownCreditLimit=false; long soonest=0;
         for(int i=0;i<packs.length();i++) {
-            JSONObject pack=packs.optJSONObject(i); if(pack==null) continue;
+            JSONObject pack=packs.optJSONObject(i); if(pack==null) { uncertain=true; continue; }
             JSONObject base=pack.optJSONObject("entitlement_base_info"), quota=base==null?null:base.optJSONObject("quota");
             Double packLimit=traeUsageNumber(quota==null?null:quota.opt("credits_limit"));
-            if(packLimit==null) continue;
+            if(packLimit==null || packLimit<0 && packLimit!=-1d) { uncertain=true; continue; }
             knownCreditLimit=true;
+            if(packLimit>0) positivePack=true;
             long expires=base==null?0L:TraeAuth.expiry(base.opt("end_time"));
             if(expires<=0L && base!=null) expires=TraeAuth.expiry(base.opt("expire_time"));
             if(expires<=0L) expires=TraeAuth.expiry(pack.opt("end_time"));
@@ -5645,6 +5760,7 @@ public class GatewayServer extends NanoHTTPD {
             double usedVal=packUsed!=null && packUsed>0 ? packUsed : 0d;
             if(usedVal>0) { used+=usedVal; if(!Double.isFinite(used)) throw new IOException("Trae usage amount overflow"); }
             boolean hasLeft=packLimit==-1d || (packLimit>0d && usedVal<packLimit);
+            live |= hasLeft;
             if(expires>now && hasLeft) {
                 double rest=packLimit==-1d ? 0d : Math.max(0d, packLimit-usedVal);
                 if(soonest==0 || expires<soonest) { soonest=expires; lapsing=rest; }
@@ -5653,12 +5769,15 @@ public class GatewayServer extends NanoHTTPD {
         }
         JSONObject allowance=new JSONObject().put("kind","allowance").put("scope","account").put("unit","credits")
                 .put("observedAt",now).put("windows",new JSONArray());
+        boolean drained=!uncertain && !unlimited && positivePack && !live;
+        long reset=traeCredits().observe(id,now,drained);
         if(unlimited) return allowance.put("unlimited",true);
         if(limit>0) {
             double percent=Math.max(0,Math.min(100,(used/limit)*100));
             JSONObject window=new JSONObject().put("name","Credits").put("used",traeUsageRound(percent))
                     .put("amount",traeUsageRound(used)).put("limit",traeUsageRound(limit)).put("unit","credits")
                     .put("remaining",traeUsageRound(Math.max(0,limit-used))).put("total",traeUsageRound(limit));
+            if(drained) soonest=reset;
             if(soonest>0) {
                 java.text.SimpleDateFormat format=new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",java.util.Locale.US);
                 format.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
@@ -5671,6 +5790,7 @@ public class GatewayServer extends NanoHTTPD {
         } else if(knownCreditLimit) {
             // An explicit zero credit limit is known zero; an empty/feature-only pack list is unknown.
             allowance.put("remaining",0);
+            if(drained) allowance.put("resetsAt",reset);
         }
         return allowance;
     }
@@ -5785,13 +5905,13 @@ public class GatewayServer extends NanoHTTPD {
         case "workbuddy":
         case "workbuddy-ai": {
             if(!WorkBuddyAllowance.eligible(account)) throw new WorkBuddyAllowance.Failure("key_not_supported",false);
-            JSONObject fresh=ensureStoredToken(provider,account,null), result;
+            JSONObject fresh=ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.BILLING), result;
             billingAdoptWorkBuddyRefresh(account,fresh);
             try { result=WorkBuddyAllowance.fetch(provider,fresh,this::openBillingConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider)))); }
             catch(WorkBuddyAllowance.Failure refused) {
                 if(!refused.invalidToken || !"oauth".equals(fresh.optString("type")) || fresh.optString("refresh","").isEmpty())throw refused;
                 if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
-                fresh=ensureStoredToken(provider,fresh,storedAccess(fresh));
+                fresh=ensureFrom(provider,fresh,storedAccess(fresh),null,WorkBuddyRenewalLog.Source.BILLING);
                 billingAdoptWorkBuddyRefresh(account,fresh);
                 result=WorkBuddyAllowance.fetch(provider,fresh,this::openBillingConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider))));
             }
@@ -6791,8 +6911,8 @@ public class GatewayServer extends NanoHTTPD {
         GatewayService.noteStartupStep("privacy");
         initializePrivacy(context.getFilesDir());
         this.configFile = new File(context.getFilesDir(), "config.json");
-        GatewayService.noteStartupStep("quirks");
-        loadBuiltinQuirks();
+        // Discard only the obsolete signed cache. Never read it, even if deletion fails.
+        try { context.deleteFile("quirks-lkg.bin"); } catch (RuntimeException ignored) { }
         this.watchdogFile = new File(context.getFilesDir(), "watchdog.json");
         GatewayService.noteStartupStep("cred");
         GatewayAuthKeyHolder.init(context.getFilesDir());
@@ -8833,7 +8953,7 @@ public class GatewayServer extends NanoHTTPD {
             String explicitSession = pickSession(session.getHeaders());
             String presented = presentedKey(session);
             request=new RequestContext(session.getUri(),NetworkPolicy.capture(),
-                    RequestTiming.requestMillis(failover), currentQuirksSnapshot(), affinity().fingerprint(explicitSession), affinity().fingerprint(presented.isEmpty()?"local-anonymous":presented), affinityEpoch);
+                    RequestTiming.requestMillis(failover), affinity().fingerprint(explicitSession), affinity().fingerprint(presented.isEmpty()?"local-anonymous":presented), affinityEpoch);
             request.copilotConversationScope = copilotConversationScope(session, presented, explicitSession);
         } catch (RuntimeException | Error failed) {
             gate.leave();
@@ -9455,6 +9575,7 @@ public class GatewayServer extends NanoHTTPD {
                 JSONArray configProviders = configJson.optJSONArray("providers");
                 JSONObject snapshot = providerDiagnostics().snapshot(configProviders);
                 attachRefreshFenceDiagnostics(snapshot, configProviders);
+                snapshot.put("workBuddyCnRenewals",WorkBuddyRenewalLog.snapshot(configFile));
                 Response response = jsonResponse(snapshot);
                 response.addHeader("Cache-Control", "no-store");
                 return response;
@@ -9737,19 +9858,6 @@ public class GatewayServer extends NanoHTTPD {
                     try { persistConfigStrict(updated); advanceProviderStateRevision("affinity-settings"); } catch(IOException e) { return errorResponse(500,"Affinity settings save failed"); }
                     return jsonResponse(affinitySettingsResponse());
                 }
-            }
-            if("/api/quirks".equals(uri)) {
-                if(!"GET".equalsIgnoreCase(method)) return errorResponse(405,"Method not allowed");
-                loadBuiltinQuirks(); ProviderQuirks.Snapshot q=currentQuirksSnapshot();
-                return jsonResponse(new JSONObject().put("version",q==null?JSONObject.NULL:q.ruleVersion)
-                    .put("source",q==null?JSONObject.NULL:q.source).put("ruleCount",q==null?0:q.ruleCount())
-                    .put("schema",q==null?JSONObject.NULL:q.schemaVersion).put("engine",q==null?JSONObject.NULL:q.engineVersion)
-                    .put("loadError",quirksLoadError==null?JSONObject.NULL:quirksLoadError).put("update",quirksUpdateStatus()));
-            }
-            if("/api/quirks/check".equals(uri)) {
-                if(!"POST".equalsIgnoreCase(method)) return errorResponse(405,"Method not allowed");
-                loadBuiltinQuirks(); GatewayQuirksBridge bridge=quirksBridge;
-                return jsonResponse(bridge==null?quirksUpdateStatus():bridge.check());
             }
             if("/api/resilience".equals(uri)) {
                 if("GET".equalsIgnoreCase(method)) return jsonResponse(resilienceSettingsResponse());
@@ -12972,6 +13080,19 @@ public class GatewayServer extends NanoHTTPD {
                     JSONObject missing=getProviderById(pid);
                     if (missing!=null && "deepseek-web".equals(missing.optString("protocol")) && !providerHasCredential(missing))
                         return errorResponse(401,"请先添加网页账号: " + pid);
+                    if("trae-cn".equals(pid) && missing!=null && missing.optBoolean("enabled",true)) {
+                        JSONArray pool=missing.optJSONArray("accounts");
+                        boolean active=false,listed=false;
+                        String model=requestedModel.substring(requestedModel.indexOf('/')+1);
+                        for(int i=0;pool!=null && i<pool.length();i++) {
+                            JSONObject a=pool.optJSONObject(i);
+                            if(a==null || !a.optBoolean("enabled",true) || a.optString("token").isEmpty())continue;
+                            active=true;
+                            JSONArray ids=a.optJSONArray("models");
+                            for(int k=0;ids!=null && k<ids.length();k++)if(model.equals(ids.optString(k)))listed=true;
+                        }
+                        if(active && !listed)return errorResponse(400,"Trae 当前账号目录未列出此模型，请先同步官方模型，再刷新客户端模型列表并重新选择");
+                    }
                     return errorResponse(400, "No available API Key or active account for model: " + requestedModel
                             + (noRouteHint == null || noRouteHint.isEmpty() ? "" : "（" + noRouteHint + "）"));
                 }
@@ -13596,6 +13717,10 @@ public class GatewayServer extends NanoHTTPD {
                     return workBuddyLoginSaved(flow.savedId,account);
                 }
             }
+            // All login surfaces share the same cooldown inside the per-flow lock.
+            long now=System.currentTimeMillis();
+            if(now<flow.retryAt)return jsonResponse(flow.waiting(now));
+            boolean hadToken=flow.token!=null;
             try {
                 account=WorkBuddyLogin.poll(flow,workBuddyLoginApi());
                 flow.consecutiveNetworkFailures=0;
@@ -13603,6 +13728,14 @@ public class GatewayServer extends NanoHTTPD {
             catch (WorkBuddyLogin.ApiFailure answer) {
                 flow.consecutiveNetworkFailures=0;
                 boolean identity=flow.token!=null;
+                if(identity!=hadToken)flow.backoffSeconds=0;
+                if(answer.status==408 || answer.status==429) {
+                    now=System.currentTimeMillis();
+                    if(now>=flow.deadline)return errorResponse(410,"WorkBuddy 登录流程已过期，请重新发起");
+                    flow.defer(answer,now);
+                    return jsonResponse(flow.waiting(now));
+                }
+                flow.backoffSeconds=0;
                 if(answer.pending(identity))return jsonResponse(new JSONObject().put("ok",true).put("status","pending")
                         .put("phase",identity?"identity":"authorization"));
                 workBuddyFlows().remove(state,flow);
@@ -13613,12 +13746,16 @@ public class GatewayServer extends NanoHTTPD {
                 if ("workbuddy-ai".equals(flow.provider)
                         && (failed instanceof java.net.SocketTimeoutException
                             || failed instanceof java.net.UnknownHostException
-                            || failed instanceof java.net.SocketException)
+                            || failed instanceof java.net.SocketException
+                            || failed instanceof java.io.EOFException
+                            || failed instanceof WorkBuddyLogin.UnreadablePoll)
                         && ++flow.consecutiveNetworkFailures <= 2 && System.currentTimeMillis() < flow.deadline) {
                     return jsonResponse(new JSONObject().put("ok",true).put("status","pending")
-                            .put("phase",flow.token==null?"authorization":"identity"));
+                            .put("phase",flow.token==null?"authorization":"identity").put("retrying",true));
                 }
                 workBuddyFlows().remove(state,flow);
+                if(flow.consecutiveNetworkFailures>=3)return errorResponseWithDetail(502,new JSONObject()
+                        .put("type","network-failed").put("message","连续三次未收到有效响应，请检查网络后重新授权"));
                 return errorResponse(502,"WorkBuddy 官方身份确认未完成，请重新授权");
             }
             try {
@@ -13662,15 +13799,19 @@ public class GatewayServer extends NanoHTTPD {
                 if(stopping || backupRetired || !jsonEquivalent(storedTokenAccount(configJson,provider,"id:"+id),snapshot))return;
             }
             JSONObject catalog = fetchWorkBuddyAccountCatalog(provider, snapshot);
-            synchronized(this) {
-                if(stopping || backupRetired || !jsonEquivalent(storedTokenAccount(configJson,provider,"id:"+id),snapshot))return;
-                JSONObject staged = new JSONObject(configJson.toString());
-                JSONObject target = findProviderById(staged.optJSONArray("providers"), provider);
-                if (target == null || !target.optBoolean("enabled", true)) return;
-                JSONObject dest = storedTokenAccount(staged, provider, "id:"+id);
-                applyWorkBuddyAccountCatalog(dest, catalog);
-                publishWorkBuddyCatalog(target);
-                persistConfigStrict(staged);
+            // Lock only the commit, never the network. Order matches CN refresh: stripe then config.
+            Object lock="workbuddy".equals(provider)?CN_RENEWALS.stripe(provider,"id:"+id):this;
+            synchronized(lock) {
+                synchronized(this) {
+                    if(stopping || backupRetired || !jsonEquivalent(storedTokenAccount(configJson,provider,"id:"+id),snapshot))return;
+                    JSONObject staged = new JSONObject(configJson.toString());
+                    JSONObject target = findProviderById(staged.optJSONArray("providers"), provider);
+                    if (target == null || !target.optBoolean("enabled", true)) return;
+                    JSONObject dest = storedTokenAccount(staged, provider, "id:"+id);
+                    applyWorkBuddyAccountCatalog(dest, catalog);
+                    publishWorkBuddyCatalog(target);
+                    persistConfigStrict(staged);
+                }
             }
         } catch(Exception ignored) { /* Account is already durable; a failed catalog never rolls it back. */ }
     }
@@ -13707,13 +13848,21 @@ public class GatewayServer extends NanoHTTPD {
         }
         JSONObject account=new JSONObject(incoming.toString());
         account.put("id",AccountPoolPolicy.newId("wb_")).put("addedAt",System.currentTimeMillis());
-        JSONObject saved=AccountPoolPolicy.upsert(target,account,provider);
+        JSONObject saved=AccountPoolPolicy.upsertWorkBuddyLogin(target,account,provider);
         // The login Flow retains its candidate on failure; do not publish a phantom pool slot.
         GatewayAccessCatalog.preserveAccountScope(configJson,staged);
         persistConfigStrict(staged);
         String savedId = saved.optString("id", "");
+        if("workbuddy".equals(provider))WorkBuddyRenewalLog.add(configFile,storedTokenIdentity(saved),
+                WorkBuddyRenewalLog.Source.LOGIN,false,false,WorkBuddyRenewalLog.Event.LOGIN,saved,null);
         invalidateBillingDisplayName(provider, savedId);
         String refresh=saved.optString("refresh","");
+        if ("workbuddy".equals(provider) && "oauth".equals(saved.optString("type"))
+                && !WorkBuddyAuth.isRefreshable(saved,System.currentTimeMillis())) {
+            providerDiagnostics().recordRenewal(provider,refresh.trim().isEmpty()
+                    ? ProviderDiagnostics.Renewal.REFRESH_MISSING : ProviderDiagnostics.Renewal.REFRESH_EXPIRED,
+                    FailureLayers.Kind.LOCAL_REJECTION);
+        }
         if(!refresh.isEmpty())try{releaseUnknownRefreshFence(provider,refresh);}catch(Exception ignored){}
         // A slow or unavailable catalog does not change the committed account receipt.
         if ("oauth".equals(incoming.optString("type"))) {
@@ -16545,11 +16694,29 @@ public class GatewayServer extends NanoHTTPD {
         RouteTarget live=new RouteTarget();live.providerId=candidate.providerId;live.baseUrl=candidate.baseUrl;
         live.upstreamModel=candidate.upstreamModel;live.account=current;live.apiKey=storedAccess(current);
         if(!preferred.equals(affinityAccountTarget(live)))return false;
-        return accountRefusalWait(live)==0 && workBuddyQuotaReset(live,System.currentTimeMillis())==0;
+        return workBuddyAuthWait(live)==0 && accountRefusalWait(live)==0 && workBuddyQuotaReset(live,System.currentTimeMillis())==0;
     }
     private java.util.concurrent.ConcurrentHashMap<String,Long> conversationRefusals;
     private synchronized java.util.concurrent.ConcurrentHashMap<String,Long> conversationRefusals() {
         if(conversationRefusals==null)conversationRefusals=new java.util.concurrent.ConcurrentHashMap<>();return conversationRefusals;
+    }
+    // Hold just the rejected sign-in across models. A fresh login must be usable immediately.
+    private String workBuddyAuthHoldKey(RouteTarget target) {
+        String access=storedAccess(target.account);
+        if(access.isEmpty())access=target.apiKey;
+        if(access==null || access.isEmpty())return null;
+        return "wb401/"+CredentialIdentity.credential(target.providerId,target.baseUrl,null,target.account,access)
+                +"/"+CredentialIdentity.credential(target.providerId,target.baseUrl,null,null,access);
+    }
+    private long workBuddyAuthWait(RouteTarget target) {
+        if(!workBuddyPoolAccount(target))return 0;
+        String key=workBuddyAuthHoldKey(target);
+        if(key==null)return 0;
+        Long until=conversationRefusals().get(key);
+        if(until==null)return 0;
+        long left=until-System.currentTimeMillis();
+        if(left<=0)conversationRefusals().remove(key,until);
+        return Math.max(0,left);
     }
     private long accountRefusalWait(RouteTarget target) {
         long wait=preflightRateWait(target),now=System.currentTimeMillis();String key=restKeyOf(target);
@@ -16558,15 +16725,18 @@ public class GatewayServer extends NanoHTTPD {
         return Math.max(0,wait);
     }
     private void rememberAccountRefusal(RouteTarget target,Attempt attempt) {
-        if(target.account==null || (attempt.status!=429 && attempt.status!=402) || !accountSwitchAllowed(attempt))return;
+        boolean auth=attempt.workBuddyAuthRejected && attempt.status==401 && workBuddyPoolAccount(target);
+        if(target.account==null || (!auth && attempt.status!=429 && attempt.status!=402) || !accountSwitchAllowed(attempt))return;
         // These adapters own their typed cooldown and no-replay policies; do not duplicate them.
         if(java.util.Arrays.asList("trae-cn","doubao-work","qoder_cn","raccoon","loomy","cline","catpaw","github-copilot","minimax-code").contains(target.providerId))return;
         long now=System.currentTimeMillis();String hint=attempt.retryAfter;
         if(hint==null && attempt.response!=null)hint=attempt.response.getHeader("Retry-After");
-        long until=Math.min(now+CooldownFeedback.MAX_MS,CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS));
+        long until=auth ? now+REST_FAIL_MS :
+                Math.min(now+CooldownFeedback.MAX_MS,CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS));
         java.util.concurrent.ConcurrentHashMap<String,Long> holds=conversationRefusals();
         if(holds.size()>=4096)holds.entrySet().removeIf(row->row.getValue()<=now);
-        String key=restKeyOf(target);if(holds.size()<4096 || holds.containsKey(key))holds.merge(key,until,Math::max);
+        String key=auth ? workBuddyAuthHoldKey(target) : restKeyOf(target);
+        if(key!=null && (holds.size()<4096 || holds.containsKey(key)))holds.merge(key,until,Math::max);
     }
     private static SessionAffinity.Target affinityGiftTarget(RouteTarget target) {
         if (target == null || !target.zcodeGiftCandidate || !"zcode".equals(target.providerId)) return null;
@@ -16628,15 +16798,35 @@ public class GatewayServer extends NanoHTTPD {
         return target.account != null && WorkBuddyImages.isProvider(target.providerId);
     }
 
+    // Only call at the final HTTP rejection of the inference itself, never from a probe,
+    // a local refresh failure, a transport exception or an error embedded in HTTP 200.
+    private static boolean workBuddyAuthRejection(RouteTarget target,RequestContext request,Attempt out) {
+        return workBuddyAuthRejection(target,request,out,out.status);
+    }
+    private static boolean workBuddyAuthRejection(RouteTarget target,RequestContext request,Attempt out,int status) {
+        return out.sent && status==401 && workBuddyPoolAccount(target) && request!=null
+                && request.mayContinueAfterRejection() && !out.executionUnknown
+                && !out.protocolFailure && !out.localRejection && !out.redirected;
+    }
+    // A known inference rejection may allow one renewal. Never use a proxy challenge,
+    // a policy error, or an ambiguous transport failure as evidence to spend a refresh token.
+    private static boolean canRenewWorkBuddy401(RouteTarget target,RequestContext request,Attempt out,int status,
+            String challenge,String proxyChallenge,String body,boolean bare) {
+        if(!workBuddyAuthRejection(target,request,out,status) || !"oauth".equals(target.account.optString("type"))
+                || target.account.optString("refresh","").isEmpty() || target.apiKey==null
+                || target.apiKey.startsWith("ck_") || target.apiKey.startsWith("pt_")
+                || proxyChallenge!=null) return false;
+        if(WorkBuddyAuth.isExplicitInvalidToken(challenge,body))return true;
+        return bare && (challenge==null || challenge.trim().isEmpty());
+    }
     private static boolean confirmedWorkBuddyAccountRefusal(RouteTarget target, RequestContext request, int status, String body) {
         if (!workBuddyPoolAccount(target) || request == null || !request.mayContinueAfterRejection()
-                || (status != 401 && status != 402 && status != 429)
+                || (status != 402 && status != 429)
                 || body == null || body.length() > 65536) return false;
         try {
             new BoundedStrictJson(body).run();
             JSONObject root = new JSONObject(body);
             JSONObject error = root.optJSONObject("error");
-            if (status == 401) return request.accountConversation && error != null;
             String code = error == null ? root.optString("code", "") : error.optString("code", root.optString("code", ""));
             String type = error == null ? root.optString("type", "") : error.optString("type", "");
             return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type);
@@ -16671,86 +16861,6 @@ public class GatewayServer extends NanoHTTPD {
                 t.apiKey=c.secret(); t.commercialCredential=c; if(outboundReadySelected(t)) return c;
             } return null;
         } finally { t.apiKey=prior; t.commercialCredential=old; }
-    }
-    /**
-     * Compatibility headers for the domestic native Messages binding, read from the request's own
-     * snapshot ({@link RequestContext#quirks}) and matched against the exact URL this transport
-     * posts to. The protocol identity stays "anthropic" because that is the binding row the engine
-     * publishes for this destination ({@code workbuddy} / {@code anthropic} / {@code /v1/messages});
-     * a rule for the chat route cannot reach this one, and a rule for this one cannot reach chat.
-     */
-    private static java.util.Map<String,String> nativeMessagesQuirkHeaders(RequestContext request,RouteTarget target) {
-        if(request==null || request.quirks==null || target==null) return java.util.Collections.emptyMap();
-        return request.quirks.headers(target.providerId,"anthropic",WorkBuddyNativePolicy.URL);
-    }
-    /**
-     * The names a chat rule may restyle once the vendor identity is in place: the engine's chat
-     * vocabulary, which is the v1 static set ({@code User-Agent}, {@code X-Requested-With},
-     * {@code X-Product}, {@code X-Agent-Intent}, {@code X-Agent-Purpose}, {@code X-Agent-Type},
-     * {@code X-Auth-Refresh-Source}) plus the client fingerprint that {@code WorkBuddyPolicy}
-     * writes statically for this route ({@code X-IDE-Type/Name/Version}, {@code X-Agent-Runtime},
-     * the {@code X-Stainless-*} runtime block and {@code Accept}). Nothing else is reachable, so a
-     * rule applied here can never touch {@code Authorization}, {@code Proxy-Authorization},
-     * {@code Cookie}, {@code X-API-Key}, {@code X-User-Id}, {@code X-Domain},
-     * {@code X-Conversation-ID}, {@code X-Conversation-Request-ID}, {@code X-Request-ID},
-     * {@code anthropic-version}, {@code X-Forwarded-For} or the transport framing and encoding
-     * headers ({@code Host}, {@code Connection}, {@code Content-Type}, {@code Content-Length},
-     * {@code Content-Encoding}, {@code Transfer-Encoding}, {@code Accept-Encoding}).
-     *
-     * <p>{@code Accept} is in the set because the policy already writes it statically for this
-     * route ({@code application/json}) and it only states a preference about the reply; how the
-     * body itself is framed and encoded stays entirely outside the vocabulary.
-     *
-     * <p>Kept here rather than read from the snapshot so that this write is safe even if a future
-     * document is ever wider than the parser allows: the parser's allowlist is the contract, and
-     * this is the second half of it. Engine 1 documents keep the original order and therefore keep
-     * restyling only what {@code WorkBuddyPolicy} does not write; this set is the writer's ceiling
-     * for the newer order, where every name a rule omits keeps the policy value.
-     */
-    private static final java.util.Set<String> CHAT_RULE_HEADERS=java.util.Collections.unmodifiableSet(
-            new java.util.LinkedHashSet<>(java.util.Arrays.asList("accept","user-agent","x-requested-with",
-                    "x-product","x-ide-type","x-ide-name","x-ide-version","x-agent-intent","x-agent-purpose",
-                    "x-agent-type","x-agent-runtime","x-auth-refresh-source","x-stainless-retry-count",
-                    "x-stainless-timeout","x-stainless-lang","x-stainless-package-version","x-stainless-os",
-                    "x-stainless-arch","x-stainless-runtime","x-stainless-runtime-version")));
-
-    /**
-     * Whether this request's rules are applied after the vendor identity instead of before it.
-     *
-     * <p>{@code WorkBuddyPolicy} writes the whole WorkBuddy fingerprint — user agent, product,
-     * agent intent, conversation ids, credentials — for every chat request. Applying a rule before
-     * that call let the policy overwrite almost everything the rule named, so a schema 2 document
-     * could be signed, accepted, and still have no effect. Engine 2 documents are therefore applied
-     * afterwards. Engine 1 documents keep the original order deliberately: their signed meaning was
-     * "restyle what the policy does not write", and moving them would change what an already
-     * published document does.
-     * {@code minimumEngineVersion} is the discriminator because it is what the document itself
-     * declares; {@link ProviderQuirks#ENGINE_VERSION} only says what this build understands.
-     */
-    private static boolean chatRulesApplyAfterIdentity(RequestContext request,boolean isWorkBuddy) {
-        if(!isWorkBuddy || request==null || request.quirks==null) return false;
-        return request.quirks.minimumEngineVersion>=2;
-    }
-
-    /** Applies the {@link #CHAT_RULE_HEADERS} subset only; every other name is ignored. */
-    private static void applyChatRuleHeaders(HttpURLConnection conn,Map<String,String> headers) {
-        if(headers==null || headers.isEmpty()) return;
-        for(java.util.Map.Entry<String,String> h:headers.entrySet()) {
-            String name=h.getKey()==null?"":h.getKey().trim();
-            String value=h.getValue();
-            if(!CHAT_RULE_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) continue;
-            if(value==null || value.isEmpty() || value.length()>256) continue;
-            boolean printable=true;
-            for(int i=0;i<value.length();i++) { char c=value.charAt(i); if(c<0x20||c>0x7e) {printable=false;break;} }
-            if(!printable) continue;
-            conn.setRequestProperty(name,value);
-        }
-    }
-
-    private static void applyQuirkHeaders(HttpURLConnection conn, Map<String,String> headers) {
-        if(headers.isEmpty()) return;
-        conn.setInstanceFollowRedirects(false);
-        for(Map.Entry<String,String> h:headers.entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
     }
     private static boolean affinitySemanticComplete(String raw, String protocol) {
         try { JSONObject j=new JSONObject(raw); if(j.has("error") && !j.isNull("error")) return false;
@@ -17101,18 +17211,8 @@ public class GatewayServer extends NanoHTTPD {
                 || "minimax-code".equals(target.providerId));
     }
 
-    /** {@code ZCodeAnthropic.DEFAULT_MAX_TOKENS}: the one constant a signed rule may stand in for. */
     private static final int ANTHROPIC_OUTPUT_FALLBACK=16384;
 
-    /**
-     * The signed reply limit this request was admitted with, or 0 when the document names none for
-     * exactly this provider and model. The snapshot is the request's own, so a request keeps the
-     * value it started with even if a newer document is published while it is in flight.
-     */
-    private static int quirksOutputDefault(RequestContext request,RouteTarget target) {
-        if(request==null || request.quirks==null || target==null) return 0;
-        return request.quirks.outputDefault(target.providerId,target.upstreamModel);
-    }
 
     /**
      * The limit a client or the middleware named for this request, or 0 when neither named one.
@@ -17128,37 +17228,6 @@ public class GatewayServer extends NanoHTTPD {
     private static int namedOutputLimit() {
         Integer named=CLIENT_OUTPUT_LIMIT.get();
         return named==null?0:named.intValue();
-    }
-
-    /**
-     * The reply limit a signed rule may supply to an Anthropic *translation*, or 0 to leave the
-     * decision to the code that called this.
-     *
-     * <p>A rule value is a default, never an override, so every one of these must hold:
-     * <ul>
-     *   <li>{@code anthropicDestination}: the body is being translated into Anthropic Messages.
-     *       Plain ZCode chat sends {@code /chat/completions}, so there is nothing to default;</li>
-     *   <li>neither the client nor the middleware named a limit — see {@link #namedOutputLimit()}.
-     *       An existing value of exactly {@code 16384} is just as authoritative as any other, which
-     *       is why the rule never matches on the number alone;</li>
-     *   <li>the client is not already speaking Anthropic: on a native direct request the body is
-     *       the client's own Messages document, and an omitted {@code max_tokens} stays omitted
-     *       (or is filled by the catalog), never by a rule;</li>
-     *   <li>the real catalog and the verified/built-in capability tables name no limit.
-     *       {@link #catalogOutputDefault} folds all three and answers 0 only when none has one,
-     *       which is exactly the case that would otherwise fall back to the generic constant. Its
-     *       answer is passed in, so the caller and this check cannot disagree about it.</li>
-     * </ul>
-     * Guard is not consulted here: every caller applies its own cap exactly as it did before, so a
-     * rule can neither widen nor lift one.
-     */
-    private static int anthropicTranslationRuleDefault(RequestContext request,RouteTarget target,
-            boolean anthropicDestination,int catalogDefault) {
-        if(target==null || !anthropicDestination) return 0;
-        if(Boolean.TRUE.equals(NATIVE_DIRECT_ALLOWED.get()) && NATIVE_REQUEST.get()!=null) return 0;
-        if(namedOutputLimit()>0) return 0;
-        if(catalogDefault>0) return 0;
-        return quirksOutputDefault(request,target);
     }
 
     private int effectiveOutputLimit(RouteTarget target, JSONObject payload, ContextGuard.Config guard) {
@@ -17182,11 +17251,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean plainZCodeChat=zCodeRoute && !anthropicOutputRoute(target);
         int value=plainZCodeChat?0:catalogOutputDefault(target);
         if(value<=0 && anthropicOutputRoute(target)) {
-            // A signed rule stands in for the generic translation constant, and only here: a client
-            // value, the catalog, a verified/built-in capability and Guard all keep precedence, and
-            // a plain chat route never reaches this line.
-            value=anthropicTranslationRuleDefault(REQUEST_CONTEXT.get(),target,true,catalogOutputDefault(target));
-            if(value<=0) value=ANTHROPIC_OUTPUT_FALLBACK;
+            value=ANTHROPIC_OUTPUT_FALLBACK;
         }
         if(guardCap>0) value=value>0?Math.min(value,guardCap):guardCap;
         return value;
@@ -17455,6 +17520,7 @@ public class GatewayServer extends NanoHTTPD {
         RouteTarget earliestWorkBuddyTarget = null;
         boolean skippedAntigravityDisabled = false;
         RouteTarget disabledAntigravityTarget = null;
+        boolean authHeld=false;
         boolean cooled = false, exhausted = false, success = false;
         SessionAffinity.Key affinityKey=null; SessionAffinity.Lease affinityLease=null;
         boolean hadAccountBinding=request!=null && request.conversationLease!=null && request.conversationLease.state==SessionAffinity.State.BOUND;
@@ -17511,6 +17577,11 @@ public class GatewayServer extends NanoHTTPD {
                         continue;
                     }
                     if(candidate.account!=null && (workBuddyPoolAccount(candidate) || (request!=null && request.accountConversation))) {
+                        if(workBuddyAuthWait(candidate)>0) {
+                            authHeld=true; it.remove();
+                            if(!enabled) { remaining.clear(); break; }
+                            continue;
+                        }
                         long wait=accountRefusalWait(candidate);
                         if(wait>0) {cooled=true;earliest=Math.min(earliest,quotaCheckAt+wait);it.remove();continue;}
                     }
@@ -17944,7 +18015,7 @@ public class GatewayServer extends NanoHTTPD {
                     if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION) return last.response;
                     if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.PROXY && !proxyOrTlsCorruption && !preSendTransport) return last.response;
                     if (!retryable(last.status, last.body)) return last.response;
-                    if (!skipBare429Cooldown && !preSendTransport && !proxyOrTlsCorruption) rest(target, last.status);
+                    if (!last.workBuddyAuthRejected && !skipBare429Cooldown && !preSendTransport && !proxyOrTlsCorruption) rest(target, last.status);
                     if ((preSendTransport || proxyOrTlsCorruption) && target.account != null) {
                         // 订阅账号在发包前即连接/TLS 失败属于通路故障而非账号本身问题：
                         // 同请求内跳过同一上游主机+网络快照下的兄弟账号，避免手机端排队撞超时。
@@ -17995,6 +18066,11 @@ public class GatewayServer extends NanoHTTPD {
             if (exhausted) {
                 terminalStatus = 503; terminalError = "Upstream attempt budget exhausted";
                 return errorResponse(503, terminalError);
+            }
+            if(authHeld && last==null && !cooled) {
+                terminalStatus=401;
+                terminalError="WorkBuddy 账号认证失败，暂时没有可用账号，请稍后重试或重新登录";
+                return errorResponse(401,terminalError);
             }
             if (cooled && (last == null
                     || (lastTarget != null && lastTarget.commercialCandidates != null))) {
@@ -18360,10 +18436,10 @@ public class GatewayServer extends NanoHTTPD {
                         // Fixed-length HttpURLConnection may withhold a 401 body. A Bearer invalid_token
                         // challenge can authorize same-account renewal, but cannot open cross-account fallback.
                         String challenge = conn.getHeaderField("WWW-Authenticate");
-                        boolean knownTokenRefusal = !error.complete && challenge != null && challenge.length() <= 512
-                                && challenge.matches("(?i)^Bearer[ \\t]+(?:[^,]+,[ \\t]*)*error[ \\t]*=[ \\t]*\"invalid_token\"(?:[ \\t]*,.*)?$");
+                        boolean knownTokenRefusal = WorkBuddyAuth.isExplicitInvalidToken(challenge,
+                                error.complete ? error.body : null);
                         boolean canRenew = logical.attempts < maxAttempts && request.mayContinueAfterRejection()
-                                && (confirmed || knownTokenRefusal);
+                                && knownTokenRefusal;
                         if (canRenew && status == 401 && !renewed && "oauth".equals(target.account.optString("type"))
                                 && !target.account.optString("refresh", "").trim().isEmpty()) {
                             try {
@@ -19665,6 +19741,7 @@ public class GatewayServer extends NanoHTTPD {
         r.callObservation=out.callObservation;
         out.ok = r.ok;
         out.sent = r.sent; out.executionUnknown=r.executionUnknown;
+        out.workBuddyAuthRejected=r.workBuddyAuthRejected;
         out.localRejection=r.localRejection; out.protocolFailure=r.protocolFailure;out.safeZcodeRejection=r.safeZcodeRejection;out.stopFallback=r.stopFallback;
         out.zcodeModelQuota=r.zcodeModelQuota;
         out.redirected=r.redirected;
@@ -19690,22 +19767,6 @@ public class GatewayServer extends NanoHTTPD {
 
     private static void validateOutputCompatibility(JSONObject anthropic) {
         AnthropicReasoningPolicy.validateOutputCompatibility(anthropic);
-    }
-
-    /**
-     * The native Messages relay's equivalent of the ZCode translation fallback: the converted body
-     * already carries {@code 16384} when neither the client nor a catalog entry named a limit, and a
-     * signed rule may stand in for exactly that value. Guard is applied here because the conversion
-     * already finished; every other value (client, catalog, capability, Guard) is left untouched.
-     */
-    private void applyAnthropicTranslationOutputDefault(JSONObject nativeBody, RouteTarget target,
-            ContextGuard.Config guard, int catalogDefault) {
-        if(nativeBody==null || nativeBody.optInt("max_tokens",0)!=ANTHROPIC_OUTPUT_FALLBACK) return;
-        int limit=anthropicTranslationRuleDefault(REQUEST_CONTEXT.get(),target,true,catalogDefault);
-        if(limit<=0) return;
-        int guardCap=guard!=null && guard.enabled ? guard.maxOutputTokens : 0;
-        if(guardCap>0) limit=Math.min(limit,guardCap);
-        nativeBody.put("max_tokens",limit);
     }
 
     private static void applyAnthropicOutputDefault(JSONObject nativeBody, JSONObject projected, int modelDefault) {
@@ -19804,11 +19865,6 @@ public class GatewayServer extends NanoHTTPD {
         out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
         out.stopFallback=true;
         final RequestContext request=REQUEST_CONTEXT.get();
-        // The compatibility values for this destination are resolved once, from the snapshot this
-        // logical request was admitted with, before any physical send. A resend after a signature
-        // refusal therefore carries exactly the same fingerprint as the send it follows, even if a
-        // newer rules document was published in between.
-        final java.util.Map<String,String> ruleHeaders=nativeMessagesQuirkHeaders(request,target);
         WorkBuddyNativeTransport.Response transportResponse=null;
         final JSONObject metadata=WorkBuddyNativePolicy.catalogEntry(target.catalogMetadata,target.upstreamModel);
         try {
@@ -19824,10 +19880,7 @@ public class GatewayServer extends NanoHTTPD {
                 nativeBody=WorkBuddyNativePolicy.fromOpenAIChat(payload,target.upstreamModel,metadata,false,null);
             }
             applyAnthropicOutputLimit(nativeBody,effectiveOutputLimit(target,payload,guardCfg));
-            // One catalog answer for both fillers, so the rule's gate and the generic default can
-            // never disagree about whether this model already has a limit of its own.
             int nativeCatalogDefault=catalogOutputDefault(target);
-            applyAnthropicTranslationOutputDefault(nativeBody,target,guardCfg,nativeCatalogDefault);
             applyAnthropicOutputDefault(nativeBody,payload,nativeCatalogDefault);
             JSONObject middleware=configJson.optJSONObject("middleware");
             if(wantsAnthropicOut() && (Middleware.wordGuardEnabled(middleware) || Middleware.thinkTagsEnabled(middleware)))
@@ -19848,7 +19901,7 @@ public class GatewayServer extends NanoHTTPD {
                 WorkBuddyNativeTransport.Request nativeRequest=new WorkBuddyNativeTransport.Request(
                         target.providerId,target.upstreamModel,target.apiKey,target.account,U_SESSION.get(),bodyForSend,
                         metadata,true,clientWantsStream,guardCfg.connectTimeoutSeconds*1000,
-                        guardCfg.requestTimeoutSeconds*1000,result.report,NATIVE_HEADERS.get(),ruleHeaders,new WorkBuddyNativeTransport.BeforeDispatch() {
+                        guardCfg.requestTimeoutSeconds*1000,result.report,NATIVE_HEADERS.get(),new WorkBuddyNativeTransport.BeforeDispatch() {
                             @Override public void run(HttpURLConnection connection) throws IOException {
                                 prepareNativeSend(target,request,result,connection);
                             }
@@ -19862,20 +19915,28 @@ public class GatewayServer extends NanoHTTPD {
                     break;
                 }
                 Map<String,String> errHeaders=transportResponse.headers();
-                String error=transportResponse.readErrorBody();
-                // Explicit 401 invalid_token recovery (at most once; bare 401 never triggers refresh).
+                String error;
+                try { error=transportResponse.readErrorBody(); }
+                catch(WorkBuddyNativeTransport.NoReplayException unreadable) {
+                    if(out.status!=401 || unreadable.outcomeUnknown())throw unreadable;
+                    error="";
+                }
+                // Only a known rejection before output can authorize same-account recovery.
                 if (out.status == 401 && !nativeSignInRenewed
                         && target.account != null && "oauth".equals(target.account.optString("type"))
                         && !target.account.optString("refresh", "").isEmpty()
                         && (request == null || request.mayContinueAfterRejection())) {
-                    String wbChallenge = null;
+                    String wbChallenge = null, proxyChallenge = null, rejectionType = null;
                     if (errHeaders != null) {
                         for (Map.Entry<String, String> h : errHeaders.entrySet()) {
-                            if ("WWW-Authenticate".equalsIgnoreCase(h.getKey())) { wbChallenge = h.getValue(); break; }
+                            if ("WWW-Authenticate".equalsIgnoreCase(h.getKey())) wbChallenge = h.getValue();
+                            if ("Proxy-Authenticate".equalsIgnoreCase(h.getKey())) proxyChallenge = h.getValue();
+                            if ("Content-Type".equalsIgnoreCase(h.getKey())) rejectionType = h.getValue();
                         }
                     }
-                    boolean wbInvalidToken = WorkBuddyAuth.isExplicitInvalidToken(wbChallenge, error);
-                    if (wbInvalidToken) {
+                    if (canRenewWorkBuddy401(target,request,out,out.status,wbChallenge,proxyChallenge,error,
+                            (error==null || error.trim().isEmpty()) && (rejectionType==null
+                                    || rejectionType.toLowerCase(java.util.Locale.ROOT).startsWith("application/json")))) {
                         try {
                             JSONObject refreshed = ensureStoredToken(target.providerId, target.account, target.apiKey);
                             String next = storedAccess(refreshed);
@@ -19895,7 +19956,8 @@ public class GatewayServer extends NanoHTTPD {
                         ? WorkBuddyNativeSignatureRecovery.withoutThinkingBlocks(bodyForSend) : null;
                 if(reduced==null) {
                     out.ok=false;
-                    out.stopFallback=!confirmedWorkBuddyAccountRefusal(target,request,out.status,error);
+                    out.workBuddyAuthRejected=workBuddyAuthRejection(target,request,out);
+                    out.stopFallback=!(out.workBuddyAuthRejected || confirmedWorkBuddyAccountRefusal(target,request,out.status,error));
                     out.body=safeUpstreamErrorJson(error,target);
                     String wbRetry = null;
                     if (errHeaders != null) {
@@ -20935,7 +20997,6 @@ public class GatewayServer extends NanoHTTPD {
             preReadError = null;
             completeWorkBuddyRejection = false;
             raccoonError = null;
-            workBuddySignInRenewed = false;
             while (true) {
             raccoonError = null;
             workBuddyPhase = Phase.OPEN_CONNECTION;
@@ -20956,7 +21017,7 @@ public class GatewayServer extends NanoHTTPD {
 
             final String chatPassthroughAccept = (!wantsAnthropicOut() && RESP_REQUEST.get() == null) ? CLIENT_ACCEPT.get() : null;
             if (target.customProvider != null) {
-                /* CustomProvider headers & auth applied once below after quirk headers. */
+                /* CustomProvider headers & auth applied once below. */
             } else if (target.isAnthropic) {
                 conn.setRequestProperty("x-api-key", target.apiKey);
                 conn.setRequestProperty("anthropic-version", "2023-06-01");
@@ -21010,10 +21071,6 @@ public class GatewayServer extends NanoHTTPD {
             // written for engine 2 is applied *after* the vendor identity below, so the names it
             // names actually take effect; an engine 1 document is applied before, exactly as it was
             // when it shipped, because that is the order its authors signed against.
-            java.util.Map<String,String> quirkHeaders=request==null || request.quirks==null ? java.util.Collections.emptyMap()
-                    : request.quirks.headers(target.providerId, target.protocol, targetUrl);
-            final boolean rulesAfterIdentity=chatRulesApplyAfterIdentity(request,isWorkBuddy);
-            if(!rulesAfterIdentity) applyQuirkHeaders(conn,quirkHeaders);
             java.util.Map<String,String> workbuddyHeaders=WorkBuddyPolicy.headers(target.providerId,targetUrl,target.apiKey,target.account,U_SESSION.get(),
                     request==null?(LOGICAL.get()==null?null:LOGICAL.get().id):request.requestId, payload);
             if(isWorkBuddy) {
@@ -21024,18 +21081,11 @@ public class GatewayServer extends NanoHTTPD {
                 } else workbuddyHeaders.putAll(compatibilityIds);
             }
             for(java.util.Map.Entry<String,String> header:workbuddyHeaders.entrySet()) {
-                if(header.getKey().equals("User-Agent") && quirkHeaders.containsKey("User-Agent") && !quirkHeaders.get("User-Agent").startsWith("CLI/2."))continue;
                 conn.setRequestProperty(header.getKey(),header.getValue());
             }
-            // Engine 2 only: the rule wins for the names it names, every name it omits keeps the
-            // value WorkBuddyPolicy just wrote, and credentials, account identity and the dynamic
-            // conversation ids are not in the vocabulary at all.
-            if(rulesAfterIdentity) applyChatRuleHeaders(conn,quirkHeaders);
             if ("raccoon".equals(target.providerId)) {
-                if (quirkHeaders.isEmpty()) {
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-                    conn.setRequestProperty("Accept", "text/event-stream, application/json");
-                }
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+                conn.setRequestProperty("Accept", "text/event-stream, application/json");
                 conn.setRequestProperty("X-RACCOON-Call-Kind", "session_turn");
                 String racSession = raccoonSessionId(target, U_SESSION.get(), payload);
                 if (!racSession.isEmpty()) {
@@ -21226,7 +21276,8 @@ public class GatewayServer extends NanoHTTPD {
                     && (request == null || request.mayContinueAfterRejection())) {
                 String wbChallenge = conn.getHeaderField("WWW-Authenticate");
                 String wbErrText = (error.body != null && !error.body.isEmpty()) ? error.body : error.raw;
-                if (WorkBuddyAuth.isExplicitInvalidToken(wbChallenge, wbErrText)) {
+                if (canRenewWorkBuddy401(target,request,out,statusCode,wbChallenge,conn.getHeaderField("Proxy-Authenticate"),
+                        wbErrText,error.empty || error.truncated)) {
                     try {
                         // Reuses already-updated stored access first via AccountTokenCoordinator;
                         // only consumes refresh if stored access still matches the rejected token.
@@ -21438,8 +21489,11 @@ public class GatewayServer extends NanoHTTPD {
                 out.body = errBody;
                 recordCallReply(U_ROW.get(), statusCode, out.retryAfter, errBody);
                 recordRowFailureMeta(U_ROW.get(), "await_response_headers", statusCode <= 0 ? "no_http_status" : "http_rejection");
-                if (isWorkBuddy && completeWorkBuddyRejection
-                        && confirmedWorkBuddyAccountRefusal(target, request, statusCode, errBody)) out.stopFallback = false;
+                if (isWorkBuddy) {
+                    out.workBuddyAuthRejected=workBuddyAuthRejection(target,request,out);
+                    if(out.workBuddyAuthRejected || (completeWorkBuddyRejection
+                            && confirmedWorkBuddyAccountRefusal(target,request,statusCode,errBody))) out.stopFallback=false;
+                }
                 Status st = Status.lookup(statusCode);
                 Response.IStatus responseStatus = st;
                 if (responseStatus == null) { final int c = statusCode; responseStatus = new Response.IStatus() { public int getRequestStatus() { return c; } public String getDescription() { return c + " Upstream Error"; } }; }
@@ -22051,7 +22105,7 @@ public class GatewayServer extends NanoHTTPD {
             waitSec = st.retryAfterSeconds > 0 ? st.retryAfterSeconds : 30.0d;
             if (queueDiagOut != null && queueDiagOut.length > 0 && !activeType.isEmpty()) {
                 StringBuilder diag = new StringBuilder(activeType);
-                if (st.queueCount >= 0) diag.append(", ahead=").append(st.queueCount);
+                if (st.queueCount > 1) diag.append(", ahead=").append(st.queueCount - 1);
                 if (!st.subCode.isEmpty() && st.subCode.matches("[A-Za-z0-9_.-]{1,40}")) diag.append(", ").append(st.subCode);
                 queueDiagOut[0] = diag.toString();
             }
@@ -24249,6 +24303,16 @@ public class GatewayServer extends NanoHTTPD {
         return history;
     }
 
+    private void markTraeCreditLimit(Attempt out,String id,boolean refused) {
+        long now=System.currentTimeMillis();
+        long end=traeCredits().until(id,now,refused);
+        if(end==0) return;
+        out.status=429;
+        out.traeCreditReset=end;
+        out.retryAfter=Long.toString((end-now+999)/1000);
+        out.body="Trae 当前账号可用额度已耗尽（code 4008），请在北京时间次日 00:00 后签到，或补充额度后刷新余额";
+    }
+
     private void markTraeRateLimit(Attempt attempt, String account, String code) {
         if (attempt.status != 429 || account.isEmpty() || !"4011".equals(code)) return;
         long now = System.currentTimeMillis();
@@ -24261,6 +24325,9 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private Response traeErrorResponse(Attempt out, JSONArray rejections) {
+        if (out.traeCreditReset>0) return errorResponseWithDetail(429,new JSONObject()
+                .put("type","rate_limit_error").put("code","4008").put("message",out.body)
+                .put("resets_at",out.traeCreditReset/1000L));
         if (rejections.length()==0) return errorResponse(out.status,out.body);
         JSONObject detail = new JSONObject().put("message", out.body).put("type", "gateway_error")
                 .put("trae", new JSONObject().put("host", java.net.URI.create(TraeAuth.MODEL_HOST).getHost())
@@ -24281,9 +24348,20 @@ public class GatewayServer extends NanoHTTPD {
             if(rateUntil!=null && rateUntil>System.currentTimeMillis()) {
                 out.status=429;out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";out.response=errorResponse(429,out.body);out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));return out;
             }
+            markTraeCreditLimit(out,selectedAccount,false);
+            if(out.traeCreditReset>0) {
+                out.localRejection=true;
+                out.response=traeErrorResponse(out,rejections);
+                out.response.addHeader("Retry-After",out.retryAfter);
+                return out;
+            }
             JSONObject account=traeControl().lease(selectedAccount,req);
             JSONObject all=account.optJSONObject("modelMeta"); JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
-            if(meta==null) throw new IOException("account model catalog missing");
+            if(meta==null) {
+                out.status=409; out.localRejection=true;
+                out.body="Trae 当前账号缺少该模型的目录信息，请先同步模型并检查账号权限";
+                out.response=errorResponse(409,out.body);return out;
+            }
             String sid=traeSessionId(account.optString("id"),U_SESSION.get(),payload);
             if(payload.has("metadata")) { if(!(payload.opt("metadata") instanceof JSONObject))throw new IOException("invalid local metadata");payload.remove("metadata"); }
             if(payload.has("stream_options")) {JSONObject options=payload.optJSONObject("stream_options");if(options==null || (options.has("include_usage") && !options.isNull("include_usage") && !(options.opt("include_usage") instanceof Boolean)))throw new IOException("unsupported stream options");payload.remove("stream_options");}
@@ -24349,6 +24427,7 @@ public class GatewayServer extends NanoHTTPD {
                 if(call.error!=null) throw call.error;
                 if(call.stream==null) {
                     out.status=call.status; out.body=call.body;
+                    if(out.status==429 && "4008".equals(call.code)) markTraeCreditLimit(out,selectedAccount,true);
                     markTraeRateLimit(out, selectedAccount, call.code);
                     out.response=traeErrorResponse(out,rejections);
                     if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);
@@ -24392,6 +24471,8 @@ public class GatewayServer extends NanoHTTPD {
             UsageLedger.Row trRow = U_ROW.get();
             if (trRow != null && e.code != null && !e.code.isEmpty()) trRow.upstreamErrorCode = e.code;
             out.status=e.status;out.body=e.safeMessage+"（code "+e.code+"）";out.ok=false;
+            if (target.account != null && out.status==429 && "4008".equals(e.code))
+                markTraeCreditLimit(out,target.account.optString("id"),true);
             if (target.account != null) markTraeRateLimit(out, target.account.optString("id"), e.code);
         } catch(OutboundRejected e) {
             recordRowFailureMeta(U_ROW.get(), "outbound_admission", "local_rejection");
@@ -24902,8 +24983,9 @@ public class GatewayServer extends NanoHTTPD {
 
     /** 单次转发的结果：成功就直接是响应；失败带上状态码与错误体供 retryable 判定 */
     private static class Attempt {
-        long workBuddyQuotaReset;
+        long workBuddyQuotaReset, traeCreditReset;
         CallEvidence.Builder callObservation;
+        boolean workBuddyAuthRejected;
         boolean stopFallback; // Terminal adapter result; preserve affinity and do not replay.
         boolean zcodePlanDenied;
         boolean zcodePatUnavailable;
@@ -28048,7 +28130,7 @@ public class GatewayServer extends NanoHTTPD {
 
     private static final class WorkBuddyError {
         String raw, safe, body;
-        boolean complete, empty;
+        boolean complete, empty, truncated;
     }
     private WorkBuddyError readWorkBuddyError(HttpURLConnection conn, RouteTarget target, Attempt out) {
         WorkBuddyError result = new WorkBuddyError();
@@ -28068,7 +28150,12 @@ public class GatewayServer extends NanoHTTPD {
         try {
             if (expected >= 65536) return result;
             InputStream stream = conn.getErrorStream();
-            if (stream == null) return result;
+            if (stream == null) {
+                // Fixed-length uploads can hide the error body even with a known HTTP status.
+                // Keep this separate from empty: a 550 probe requires proven emptiness.
+                result.truncated=type==null || type.toLowerCase(java.util.Locale.ROOT).startsWith("application/json");
+                return result;
+            }
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (InputStream input = stream) {
                 byte[] buf = new byte[4096]; int n;
@@ -28078,7 +28165,7 @@ public class GatewayServer extends NanoHTTPD {
                     bytes.write(buf, 0, n);
                 }
             }
-            if (expected >= 0 && expected != bytes.size()) return result;
+            if (expected >= 0 && expected != bytes.size()) { result.truncated=bytes.size()<expected; return result; }
             if (bytes.size() == 0) {
                 result.empty = true;
                 return result;

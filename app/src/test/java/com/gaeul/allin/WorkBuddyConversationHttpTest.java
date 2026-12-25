@@ -108,34 +108,122 @@ public final class WorkBuddyConversationHttpTest {
         for (String model : new String[]{"claude-opus-5.5", "glm-5"}) {
             withoutIdentity(model, 429, standard, true, true, 8);
             withoutIdentity(model, 429, "{\"code\":\"requests_rate_limited\",\"msg\":\"try later\"}", true, true, 8);
+            withoutIdentity(model, 401, "", true, true, 8);
+            withoutIdentity(model, 401, "", false, false, 8);
+            withoutIdentity(model, 401, "", false, true, 1);
             withoutIdentity(model, 402, "{\"code\":14018,\"msg\":\"credits exhausted\"}", true, true, 8);
             withoutIdentity(model, 429, "{\"error\":{\"message\":\"ambiguous refusal\"}}", false, true, 8);
             withoutIdentity(model, 500, standard, false, true, 8);
             withoutIdentity(model, 429, standard, false, false, 8);
             withoutIdentity(model, 429, standard, false, true, 1);
         }
+        withoutIdentity("glm-5", 0, "", false, true, 8);
         withoutIdentity("claude-opus-5.5", 0, "", false, true, 8);
     }
 
-    private static void unreadableChatRefusalDoesNotRotate() throws Exception {
-        JSONObject cfg = config("rotate");
-        JSONObject provider = cfg.getJSONArray("providers").getJSONObject(0);
-        provider.put("models", new JSONArray().put("glm-5"));
-        try (WorkBuddyNativeGatewayHttpTest.MockUpstream upstream = new WorkBuddyNativeGatewayHttpTest.MockUpstream((request, count) ->
-                new WorkBuddyNativeGatewayHttpTest.Reply(401, "application/json", ""));
-             WorkBuddyNativeGatewayHttpTest.GatewayHarness gateway = new WorkBuddyNativeGatewayHttpTest.GatewayHarness(cfg, upstream)) {
-            JSONObject payload = new JSONObject().put("model", "workbuddy/glm-5").put("stream", false)
-                    .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "fixture")));
-            WorkBuddyNativeGatewayHttpTest.Result result = WorkBuddyNativeGatewayHttpTest.post(
-                    gateway.port(), "/v1/chat/completions", payload, "fixture-401-session");
-            check(result.status == 401 && upstream.requests.size() == 1,
-                    "unreadable bound-chat 401 must not trigger a second send: " + result.status);
+    private static void boundAuth(String variant,boolean stream) throws Exception {
+        String model="deepseek-v4.1-flash";
+        boolean ai=variant.equals("ai-ok"), twice=variant.equals("twice");
+        String site=ai?"workbuddy-ai":"workbuddy";
+        JSONObject cfg=VendorPolicyGatewayHttpTest.config(VendorPolicyGatewayHttpTest.provider(
+                site,"openai",ai?"https://www.workbuddy.ai/v2":"https://copilot.tencent.com/v2",model));
+        JSONObject provider=cfg.getJSONArray("providers").getJSONObject(0);
+        JSONArray pool=new JSONArray();
+        for(String id:new String[]{"A","B"})pool.put(MultiAccountGatewayOfflineTest.account(
+                id+UUID.randomUUID(), "owner"+id,"fixture"+id).put("domain",ai?"www.workbuddy.ai":"www.workbuddy.cn")
+                .put("type","oauth").put("refreshExpiresAt",System.currentTimeMillis()+86400000));
+        provider.put("accountRouting","pace").put("keys",new JSONArray()).put("accounts",pool);
+        StringBuilder sends=new StringBuilder();
+        String[] rejected={null};
+        java.util.concurrent.atomic.AtomicInteger renew=new java.util.concurrent.atomic.AtomicInteger();
+        boolean refreshOk=ai || variant.equals("refresh-ok") || variant.equals("bare-ok"), all=variant.equals("all");
+        boolean bound=!variant.startsWith("fresh");
+        try(VendorPolicyGatewayHttpTest.Upstream up=new VendorPolicyGatewayHttpTest.Upstream((r,n)->{
+            if(!r.path.equals("/v2/chat/completions"))return new VendorPolicyGatewayHttpTest.Reply(200,"application/json","{}");
+            String k=r.headers.get("Authorization");
+            if(rejected[0]==null)rejected[0]=k;
+            boolean bad=rejected[0].equals(k);
+            sends.append("Bearer refreshed".equals(k)?"R":bad?"A":"B");
+            if((bound && sends.length()==1) || (!bad && !all && !(twice && "Bearer refreshed".equals(k))))
+                return new VendorPolicyGatewayHttpTest.Reply(200,"text/event-stream",VendorPolicyGatewayHttpTest.SSE);
+            VendorPolicyGatewayHttpTest.Reply reply=new VendorPolicyGatewayHttpTest.Reply(401,"application/json","");
+            if(variant.contains("html")){reply.type="text/html";reply.body="<html>unauthorized</html>";}
+            if(variant.equals("json"))reply.body="{\"error\":{\"message\":\"unauthorized\"}}";
+            if(variant.equals("sse")){reply.type="text/event-stream";reply.body="data: error";}
+            if(variant.equals("short")){reply.body="{}";reply.truncated(15);}
+            if(variant.startsWith("refresh"))reply.invalidBearer();
+            return reply;
+        });VendorPolicyGatewayHttpTest.Gateway gw=new VendorPolicyGatewayHttpTest.Gateway(cfg,up,false)){
+            gw.gateway.setTokenRefreshForTests((snapshot,force)->{
+                renew.incrementAndGet();
+                if(refreshOk || twice)return WorkBuddyAuth.merge(snapshot,new JSONObject().put("accessToken","refreshed")
+                        .put("refreshToken","new-refresh").put("expiresIn",3600));
+                throw WorkBuddyAuth.refreshDenial("workbuddy",401,new JSONObject().put("code",12153));
+            });
+            String session=bound?"stable-session":null;
+            for(int i=0;i<(bound?4:3);i++){
+                VendorPolicyGatewayHttpTest.Result r=VendorPolicyGatewayHttpTest.post(gw,"/v1/chat/completions",
+                        VendorPolicyGatewayHttpTest.body(site+"/"+model,stream),session);
+                check(r.status==(all&&i>0?401:200),variant+" turn "+i+" got "+r.status+" sends="+sends);
+            }
+            String expected=twice?"AARBBB":all?"AAB":refreshOk?"AARRR":bound?"AABBB":"ABBB";
+            check(expected.equals(sends.toString()),variant+" expected "+expected+" got "+sends);
+            check(renew.get()==(all?2:variant.equals("sse")||variant.contains("html")?0:1),variant+" refresh count "+renew.get());
         }
     }
 
+    private static void setField(Object target,String name,Object value) throws Exception {
+        java.lang.reflect.Field f=target.getClass().getDeclaredField(name);
+        f.setAccessible(true);f.set(target,value);
+    }
+
+    private static void authBoundaries() throws Exception {
+        Class<?> route=Class.forName(GatewayServer.class.getName()+"$RouteTarget");
+        Class<?> attempt=Class.forName(GatewayServer.class.getName()+"$Attempt");
+        java.lang.reflect.Constructor<?> rc=route.getDeclaredConstructor(),ac=attempt.getDeclaredConstructor();
+        rc.setAccessible(true);ac.setAccessible(true);
+        Object t=rc.newInstance(),a=ac.newInstance();
+        JSONObject account=new JSONObject().put("id","fixture-id").put("access","fixture-old");
+        setField(t,"account",account);
+        setField(t,"providerId","workbuddy");
+        setField(t,"baseUrl","https://copilot.tencent.com/v2");
+        setField(a,"status",401);
+        setField(a,"sent",true);
+        java.lang.reflect.Method allowed=GatewayServer.class.getDeclaredMethod("workBuddyAuthRejection",route,RequestContext.class,attempt);
+        allowed.setAccessible(true);
+        try(RequestContext ctx=new RequestContext("chat",NetworkPolicy.capture(),30000)){
+            check((boolean)allowed.invoke(null,t,ctx,a),"known upstream 401");
+            for(String flag:new String[]{"executionUnknown","localRejection","protocolFailure","redirected"}){
+                setField(a,flag,true);
+                check(!(boolean)allowed.invoke(null,t,ctx,a),"terminal "+flag);
+                setField(a,flag,false);
+            }
+            ctx.businessWritten();
+            check(!(boolean)allowed.invoke(null,t,ctx,a),"never resend after business output");
+        }
+        GatewayServer gateway=RoutingSetupOfflineTest.server(config("pace"));
+        try {
+            setField(a,"workBuddyAuthRejected",true);
+            MultiAccountGatewayOfflineTest.invoke(gateway,"rememberAccountRefusal",new Class[]{route,attempt},t,a);
+            long wait=(Long)MultiAccountGatewayOfflineTest.invoke(gateway,"workBuddyAuthWait",new Class[]{route},t);
+            check(wait>25000 && wait<=30000,"bounded auth cooldown");
+            account.put("access","fixture-new");
+            check((Long)MultiAccountGatewayOfflineTest.invoke(gateway,"workBuddyAuthWait",new Class[]{route},t)==0L,"new login is eligible");
+            account.put("access","fixture-old");
+            java.lang.reflect.Field field=GatewayServer.class.getDeclaredField("conversationRefusals");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked") Map<String,Long> holds=(Map<String,Long>)field.get(gateway);
+            holds.replaceAll((k,v)->System.currentTimeMillis()-1);
+            check((Long)MultiAccountGatewayOfflineTest.invoke(gateway,"workBuddyAuthWait",new Class[]{route},t)==0L && holds.isEmpty(),"expiry releases account");
+        } finally { gateway.stop(); }
+    }
+
     public static void main(String[] args)throws Exception {
+        authBoundaries();
         accountRefusalsWithoutIdentity();
-        unreadableChatRefusalDoesNotRotate();
+        for(boolean stream:new boolean[]{false,true})
+            for(String variant:new String[]{"fresh-empty","fresh-html","empty","html","json","sse","short","bare-ok","ai-ok","twice","refresh-ok","refresh-fail","all"})
+                boundAuth(variant,stream);
         for(String mode:new String[]{"rotate","usage","pace"})for(String path:new String[]{"/v1/chat/completions","/v1/messages","/v1/responses"})for(boolean stream:new boolean[]{false,true})run(path,stream,mode,path.endsWith("messages"));
         System.out.println("WorkBuddyConversationHttpTest PASS: "+checks+" checks; native upstream account sends counted");
     }

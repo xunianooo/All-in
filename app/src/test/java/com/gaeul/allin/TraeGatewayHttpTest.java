@@ -536,6 +536,30 @@ public final class TraeGatewayHttpTest {
             u.mode="wrong4008";u.failFirst=1;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
             check(r.status==429&&u.count.get()==before+1,"4008 is a quota answer, not a wrong function: "+r.status+" "+(u.count.get()-before));
+            check(!r.body.contains("resets_at"),"4008 alone does not prove exhaustion");
+            long observed=System.currentTimeMillis();
+            long midnight=GatewayServer.TraeCredits.nextDay(observed);
+            check((midnight+28800000L)%86400000L==0 && midnight>observed,"Beijing midnight");
+            JSONObject pack=new JSONObject().put("entitlement_base_info",new JSONObject().put("quota",new JSONObject().put("credits_limit",10)))
+                    .put("usage",new JSONObject().put("credits_amount",10));
+            JSONArray packs=new JSONArray().put(pack);
+            JSONObject usage=new JSONObject().put("user_entitlement_pack_list",packs);
+            g.inner.traeCreditSummary("account-fixture",usage,observed);
+            check(g.inner.traeCredits().until("account-fixture",observed,false)==0,"no 4008 yet");
+            u.mode="wrong4008";u.failFirst=1;before=u.count.get();
+            r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
+            check(r.status==429 && new JSONObject(r.body).getJSONObject("error").getLong("resets_at")==midnight/1000,"4008 reset "+r.body);
+            r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
+            check(r.status==429 && u.count.get()==before+1 && r.body.contains("4008"),"no repeated outbound after exhaustion");
+            check(g.inner.traeCredits().until("other",observed,true)==0,"isolated per account");
+            pack.getJSONObject("usage").put("credits_amount",1);
+            g.inner.traeCreditSummary("account-fixture",usage,observed);
+            check(g.inner.traeCredits().until("account-fixture",observed,true)==0,"top up clears hold");
+            pack.getJSONObject("entitlement_base_info").getJSONObject("quota").put("credits_limit",-1);
+            g.inner.traeCreditSummary("account-fixture",usage,observed);
+            check(g.inner.traeCredits().until("account-fixture",observed,true)==0,"unlimited");
+            g.inner.traeCredits().observe("account-fixture",observed,true);
+            check(g.inner.traeCredits().until("account-fixture",midnight,true)==0,"new day clears evidence");
             u.mode="sse4001";u.failFirst=7;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
             check(r.status==400&&u.count.get()==before+7,"every candidate tried once, then 400: "+r.status+" "+(u.count.get()-before));
@@ -604,6 +628,7 @@ public final class TraeGatewayHttpTest {
             start=u.count.get();
             result=new JSONObject(post(g,path,new JSONObject()).body);
             check(result.optBoolean("ok")&&result.getJSONArray("models").toString().equals("[\"fixture\"]"),"optional 401 leaves the SOLO catalog: "+result);
+            check(result.optBoolean("partial"),"missing IDE catalog must be visible as partial");
             check(u.count.get()==start+2,"optional 401 does not refresh or retry");
             start=u.count.get();
             String claims=Base64.getUrlEncoder().withoutPadding().encodeToString(bytes("{\"data\":{\"scope\":\"saas\"}}"));

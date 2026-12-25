@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 
 /** In-memory observations for the current gateway instance. Only provider IDs and typed outcomes are retained. */
 final class ProviderDiagnostics {
-    enum Renewal { COMMITTED, MEMORY_ONLY, FAILED, SKIPPED, OUTCOME_UNKNOWN, PERSIST_FAILED }
+    enum Renewal { COMMITTED, MEMORY_ONLY, FAILED, SKIPPED, OUTCOME_UNKNOWN, PERSIST_FAILED, REFRESH_MISSING, REFRESH_EXPIRED, REFRESH_INVALID, REFRESH_REFUSED, ROTATION_RECOVERED }
     enum Schedule { STARTED, COMPLETED, DEFERRED, SKIPPED, NO_CANDIDATE, FAILED }
 
     private static final int MAX_PROVIDERS = 256;
@@ -222,7 +222,7 @@ final class ProviderDiagnostics {
         if (state == null) return;
         state.renewal = new Observation(outcome.name().toLowerCase(Locale.ROOT),
                 outcome == Renewal.COMMITTED ? FailureLayers.Kind.NONE : failure, System.currentTimeMillis());
-        if (outcome == Renewal.COMMITTED) state.renewalCommit = state.renewal;
+        if (outcome == Renewal.COMMITTED || outcome == Renewal.ROTATION_RECOVERED) state.renewalCommit = state.renewal;
     }
 
     synchronized void recordSchedule(String provider, Schedule outcome, FailureLayers.Kind failure) {

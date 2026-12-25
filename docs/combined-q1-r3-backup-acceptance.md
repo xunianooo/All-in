@@ -2,12 +2,6 @@
 
 Continues released 1.2.15/code21, main d320a21961ff96a940c39e2b39bf9e9e727419b6. This batch is local only, without commit, push, version change or release. Related modules were implemented together and subjected to one complete gate; subsequent changes receive affected checks only.
 
-## Offline compatibility
-
-The bundled default_quirks.json schema/engine1 and rules1.0.0 contains three exact provider/openai/HTTPS origin/path header rules for WorkBuddy, WorkBuddy AI and raccoon. Static values come from the signed APK asset; Java restricts destination tuples, header sets, grammar, size/depth/count and printable values. Credentials, interpolation, URL/framing/authorization mutation and remote downloads are unrepresentable. A request captures an immutable snapshot before held-worker handoff and retains its version across retries. Matching connections disable automatic redirects; unmatched or failed-loading paths retain existing legacy handling. WorkBuddy AI credential-derived headers remain in Java.
-
-GET /api/quirks reports limited version/source/count/error; diagnostics preserve a bounded rulesVersion. ZhipuEnvelope, SSE and payload logic are unchanged: no unproven migration, text/tool-argument/signature replacement or new fingerprint is introduced. Evidence demonstrates equivalence to the previous local implementation, not current vendor necessity. The fixed upstream mirror documents delegation; remote API lookup was limited and a candidate raw path returned404. No supplier inference was used to certify headers. This is the first offline header migration, not completion of all vendor adaptations or Q2 trusted distribution.
-
 ## Optional session affinity
 
 GET/POST /api/affinity manages default-off {enabled:false} with independent CAS and legacy config preservation. Explicit session headers and authenticated scope are process-keyed hashes; prompts are never used to infer sessions. Protocol/request model/config epoch isolate keys; actual preference includes provider/base/model/stable credential identity. In-memory storage has bounded1024 entries, 30minute binding TTL, 60second initial reservation, cancellation/deadline-aware waiting outside global locks, and capacity bypass for availability. This is a soft preference, not guaranteed cache reuse.

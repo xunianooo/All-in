@@ -6529,11 +6529,6 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         <div id="ping-test-output" style="display: none; margin-top: 12px; border-radius: 16px; padding: 12px 13px; font-size: 0.84rem;"></div>
       </div>
 
-      <details class="card home-tool-details" id="card-quirks"><summary class="card-title"><span class="ui-title-main"><span class="ui-icon-badge" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2l3 6 6 3-6 3-3 6-3-6-6-3 6-3 3-6z" fill="currentColor" fill-opacity=".14"/></svg></span><span>供应商兼容规则</span></span></summary>
-        <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:8px">更新供应商请求头与协议默认值，校验异常时自动保留现行规则。</p>
-        <div id="quirks-status" role="status" style="font-size:12px;overflow-wrap:anywhere;margin-bottom:10px">尚未读取</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-outline" onclick="loadQuirks()">读取规则状态</button><button id="quirks-check" class="btn" onclick="checkQuirks()" disabled>检查更新</button></div>
-      </details>
       <details class="card home-tool-details" id="card-backup"><summary class="card-title"><span class="ui-title-main"><span class="ui-icon-badge tone-green" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span><span>本地加密备份与恢复</span></span></summary>
         <p style="font-size:12px;color:var(--text-muted);line-height:1.65;margin-bottom:10px">备份与还原账号、密钥和路由（不含用量记录，密码请妥善保管；仅 Android 8.0+ 应用内可用）。</p>
         <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px"><button class="btn" onclick="openLocalBackup('export')">导出加密备份</button><button class="btn btn-outline" onclick="openLocalBackup('import')">导入并预览</button><button class="btn btn-outline" onclick="openLocalBackup('rollback')">恢复本机回退快照</button></div>
@@ -8812,7 +8807,6 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       if (typeof loadOutbound === 'function' && (typeof outboundDirty === 'undefined' || !outboundDirty)) loadOutbound();
       if (typeof loadResilience === 'function' && (typeof resilienceDirty === 'undefined' || !resilienceDirty)) loadResilience();
       if (typeof loadAffinity === 'function' && (typeof affinityDirty === 'undefined' || !affinityDirty)) loadAffinity();
-      if (typeof loadQuirks === 'function') loadQuirks();
       if (typeof loadRoutingState === 'function') loadRoutingState();
     }
 
@@ -10876,7 +10870,6 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         + row('耐受等待', diagnosticMillis(d.patienceWaitMs))
         + row('失败类别', failures[d.failureKind] || '未观测')
         + row('响应阶段', phases[d.responsePhase] || '未观测')
-        + row('规则版本', diagnosticText(d.rulesVersion))
         + adapterRows
         + callRows
         + '</div></details>';
@@ -10990,6 +10983,8 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
     const providerDiagnosticOutcomes = new Map([
       ['unobserved','未观测'], ['success','成功'], ['failed','失败'], ['committed','已持久化'],
       ['memory_only','仅更新内存'], ['skipped','已跳过'], ['outcome_unknown','结果未知'], ['persist_failed','持久化失败'],
+      ['refresh_missing','缺少自动续期凭据'], ['refresh_expired','本地续期凭据已过期'], ['refresh_invalid','本地续期凭据格式异常'],
+      ['refresh_refused','上游拒绝续期'], ['rotation_recovered','已恢复并保存轮换凭据'],
       ['started','已开始'], ['completed','已完成'], ['deferred','已推迟'], ['no_candidate','无可用候选']
     ]);
     const providerDiagnosticFailures = new Map([
@@ -15456,6 +15451,19 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       }
       return row;
     }
+    // Refresh the official balance once per confirmed claim. Rendering cached receipts
+    // must never send a new claim or trigger a model catalog sync.
+    let checkinBillingStamp = '';
+    function syncCheckinBalance(data) {
+      if (typeof refreshProviderBilling !== 'function') return;
+      const grants=(data.accounts||[]).filter(a=>a.provider==='workbuddy-ai' && a.supported===true &&
+        a.verified===true && a.outcome==='claimed' && a.at>0);
+      if (!grants.length) return;
+      const stamp=JSON.stringify([data.day,grants.map(a=>[a.accountId,a.at])]);
+      if (stamp===checkinBillingStamp) return;
+      checkinBillingStamp=stamp;
+      refreshProviderBilling('workbuddy-ai',true).catch(()=>{});
+    }
     function checkinRender(data) {
       checkinData=data;const daily=(Array.isArray(data.accounts)?data.accounts:[]).filter(a=>a.supported===true&&a.provider!=='zcode'&&a.provider!=='qoder_cn'),total=daily.length,complete=daily.filter(a=>a.verified===true&&['claimed','done','refreshed'].includes(a.outcome)).length,available=daily.filter(a=>a.outcome==='available').length;
       document.getElementById('checkin-day').textContent=(data.day||'今日')+' · UTC+8';document.getElementById('checkin-completed').textContent=complete;document.getElementById('checkin-supported').textContent=total;document.getElementById('checkin-available').textContent=available;document.getElementById('checkin-remaining').textContent=Math.max(0,total-complete-available);
@@ -15487,13 +15495,14 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         }
         if (rev !== checkinRevision) return;
         checkinRender(data);
+        syncCheckinBalance(data);
         checkinError('');
       }
       catch(e){if(rev===checkinRevision)checkinError('暂时无法读取签到状态，请确认网关服务正在运行。不会因此重新发送领取请求。');}
     }
     async function checkinRun(provider,accountId) {
       if(checkinActionBusy||checkinData&&checkinData.running)return;checkinActionBusy=true;const rev=++checkinRevision;if(checkinData)checkinRender(checkinData);
-      try {const d=await checkinRequest('/api/checkin/run',provider?{provider,accountId}:{});if(rev===checkinRevision){checkinRender(d);checkinError(d.accepted===false?'已有签到任务正在运行，请等待结果。':'');}}
+      try {const d=await checkinRequest('/api/checkin/run',provider?{provider,accountId}:{});if(rev===checkinRevision){checkinRender(d);syncCheckinBalance(d);checkinError(d.accepted===false?'已有签到任务正在运行，请等待结果。':'');}}
       catch(e){checkinError('任务是否提交成功尚未确认，请刷新状态查看；不会自动重发签到请求。');}
       finally{checkinActionBusy=false;if(checkinData)checkinRender(checkinData);}
     }
@@ -18196,7 +18205,7 @@ async function removeCustomProvider(id) {
     const billingCatalogPending = new Map();
     const billingCatalogAfterQuota = new Set(['workbuddy', 'workbuddy-ai']);
     const billingRequests = Object.create(null);
-    async function refreshProviderBilling(id) {
+    async function refreshProviderBilling(id, quotaOnly=false) {
       if ((billingPending.get(id) === billingRequests[id] && billingPending.has(id))
           || (billingCatalogPending.get(id) === billingRequests[id] && billingCatalogPending.has(id))) return;
       const request = billingRequests[id] = (billingRequests[id] || 0) + 1;
@@ -18228,7 +18237,7 @@ async function removeCustomProvider(id) {
       } finally {
         if (billingPending.get(id) === request) {
           billingPending.delete(id);
-          if (deferCatalog && quotaSucceeded && billingRequests[id] === request) {
+          if (!quotaOnly && deferCatalog && quotaSucceeded && billingRequests[id] === request) {
             billingCatalogPending.set(id, request);
           }
           updateBillingPanel(id);
@@ -18242,7 +18251,7 @@ async function removeCustomProvider(id) {
         }
       }
       renderAllModelsTags();
-      if (deferCatalog && quotaSucceeded && billingRequests[id] === request) {
+      if (!quotaOnly && deferCatalog && quotaSucceeded && billingRequests[id] === request) {
         try {
           const sync = await fetch(API_BASE + '/api/auth/' + encodeURIComponent(id) + '/sync-models');
           const catalog = await sync.json();
@@ -18995,14 +19004,23 @@ async function removeCustomProvider(id) {
           window.open(data.authUrl, '_blank');
 
           // 自动启动后台监听
-          let polling = false;
+          let polling = false, resumeAt = 0;
           const timer = wbScanTimer = setInterval(async () => {
-            if (polling || wbScanTimer !== timer) return;
+            if (polling || Date.now() < resumeAt || wbScanTimer !== timer) return;
             polling = true;
             try {
               const pollRes = await fetch(API_BASE + '/api/auth/workbuddy/poll-login?state=' + encodeURIComponent(data.state) + '&baseUrl=' + encodeURIComponent(data.baseUrl));
               const pollData = await pollRes.json();
               if (wbScanTimer !== timer) return;
+              if (pollData.status === 'pending' && pollData.retryAfterMs > 0) {
+                resumeAt = Date.now() + pollData.retryAfterMs;
+                tip.innerText = (pollData.retryReason === 'rate-limit' ? '官方暂时限流' : '官方响应超时') + '，稍后自动确认，无需重新登录。';
+                return;
+              }
+              if (resumeAt && pollData.status === 'pending') {
+                resumeAt = 0;
+                tip.innerText = pollData.phase === 'identity' ? '已收到授权，正在确认账号。' : '正在等待官方授权。';
+              }
               if (pollData.ok && pollData.status === 'success') {
                 clearInterval(wbScanTimer);
                 tip.style.display = 'none';
@@ -22008,34 +22026,6 @@ async function removeCustomProvider(id) {
       finally{affinityPending=false;document.getElementById('affinity-save').disabled=false;}
     }
 
-    let quirksReadRevision=0, quirksPending=false, quirksEnabled=false, quirksUnknown=false;
-    async function loadQuirks() {
-      const rev=++quirksReadRevision,node=document.getElementById('quirks-status'),button=document.getElementById('quirks-check');
-      try {
-        const r=await fetch(API_BASE+'/api/quirks'); if(!r.ok)throw Error('HTTP '+r.status);
-        const d=await r.json(); if(rev!==quirksReadRevision)return;
-        if(d.loadError || typeof d.version!=='string' || !Number.isInteger(d.ruleCount))throw Error('内置规则未加载，保留原兼容处理');
-        const update=d.update||{}, source=({'builtin':'内置','verified-cache':'已验证缓存','verified-update':'已验证更新'})[d.source]||'未知来源';
-        const results={disabled:'可信分发未激活',unsupported:'此 Android 版本不支持规则更新',configuration_invalid:'可信配置无效，更新已禁用',ready:'尚未检查',cache_restored:'已恢复缓存',cache_invalid:'缓存无效，保留内置规则',builtin_newer:'当前内置规则较新，暂无可用更新',newer_local:'当前规则较新，暂无可用更新',updated:'更新成功',unchanged:'规则无变化',http_error:'服务器拒绝或重定向，保留现有规则',invalid_response:'响应无效，保留现有规则',failed:'检查失败，保留现有规则',timeout:'检查超时，保留现有规则',interrupted:'检查被中断，保留现有规则',busy:'前次检查尚未结束',network_unavailable:'网络安全状态无法确认',retired:'服务已停止'};
-        quirksEnabled=update.enabled===true; quirksUnknown=false;
-        node.textContent=source+'版本 '+d.version+' · '+d.ruleCount+' 条精确规则 · '+(results[update.result]||'状态未知')+' · 请求期间固定快照';
-      } catch(e) { if(rev===quirksReadRevision) {quirksEnabled=false;if(node)node.textContent='读取失败：'+e.message;} }
-      finally {if(rev===quirksReadRevision && button)button.disabled=quirksPending||!quirksEnabled||quirksUnknown;}
-    }
-    async function checkQuirks() {
-      if(quirksPending || !quirksEnabled || quirksUnknown)return;
-      quirksPending=true; ++quirksReadRevision;
-      const button=document.getElementById('quirks-check'),node=document.getElementById('quirks-status');
-      if(button)button.disabled=true; if(node)node.textContent='正在检查规则更新…';
-      try {
-        const r=await fetch(API_BASE+'/api/quirks/check',{method:'POST'}); if(!r.ok)throw Error('检查未确认');
-        const d=await r.json(); if(!d || typeof d.result!=='string')throw Error('检查未确认');
-        await loadQuirks();
-      } catch(e) {
-        quirksUnknown=true;quirksEnabled=false;
-        if(node)node.textContent='检查结果未确认，请读取规则状态核对；不会自动重试。';
-      } finally {quirksPending=false;if(button)button.disabled=!quirksEnabled||quirksUnknown;}
-    }
     function openLocalBackup(action) {
       const node=document.getElementById('backup-status');
       if(!['export','import','rollback'].includes(action))return;
@@ -22053,7 +22043,6 @@ async function removeCustomProvider(id) {
       loadOutbound();
       loadResilience();
       loadAffinity();
-      loadQuirks();
       try { loadRoutingState(); } catch (e) {}
       try { loadEtaCard(); } catch (e) {}
       // 首启向导：口令 → 权限 → 保活。API 不通时自动跳过，不会把面板锁死
@@ -22133,14 +22122,23 @@ async function removeCustomProvider(id) {
           indicator.innerText = '● 正在监听登录状态，登录后将自动关闭入池...';
           indicator.style.color = '#10b981';
 
-          let polling = false;
+          let polling = false, resumeAt = 0;
           const timer = inAppPollTimer = setInterval(async () => {
-            if (polling || inAppPollTimer !== timer) return;
+            if (polling || Date.now() < resumeAt || inAppPollTimer !== timer) return;
             polling = true;
             try {
               const pollRes = await fetch(API_BASE + '/api/auth/workbuddy/poll-login?state=' + encodeURIComponent(data.state) + '&baseUrl=' + encodeURIComponent(data.baseUrl));
               const pollData = await pollRes.json();
               if (inAppPollTimer !== timer) return;
+              if (pollData.status === 'pending' && pollData.retryAfterMs > 0) {
+                resumeAt = Date.now() + pollData.retryAfterMs;
+                indicator.innerText = (pollData.retryReason === 'rate-limit' ? '官方暂时限流' : '官方响应超时') + '，稍后自动确认，无需重新登录。';
+                return;
+              }
+              if (resumeAt && pollData.status === 'pending') {
+                resumeAt = 0;
+                indicator.innerText = pollData.phase === 'identity' ? '已收到授权，正在确认账号。' : '正在等待官方授权。';
+              }
               if (pollRes.ok && pollData.ok === true && pollData.status === 'success'
                   && typeof pollData.id === 'string' && pollData.id.trim()) {
                 clearInterval(inAppPollTimer);

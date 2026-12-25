@@ -57,5 +57,25 @@ const response = data => ({ok:true,status:200,json:async()=>data});
       assert(info.textContent.includes('WorkBuddy'));
     }
   }
+  for (const [timer, startLogin, endLogin, label] of [
+    ['wbScanTimer','startAutoScanLogin','copyExtractScript','scan-poll-tip'],
+    ['inAppPollTimer','startInAppPhoneLogin','closeInAppLogin','inapp-poll-indicator']
+  ]) {
+    const nodes = {}, source = html.slice(html.indexOf('let '+timer+' = null;'),html.indexOf('function '+endLogin+'('));
+    let tick, now=0, polls=0, loaded=0;
+    const ctx = {
+      API_BASE:'', window:{open(){}}, location:{protocol:'https:'}, navigator:{userAgent:'Desktop'},
+      document:{getElementById:id=>nodes[id] ||= {style:{}}}, Date:{now:()=>now},
+      setInterval:fn=>tick=fn, clearInterval(){}, closeInAppLogin(){}, showToast(){}, loadConfig(){loaded++},
+      fetch:async url=>({ok:true,json:async()=>url.includes('init-login')?{ok:true,state:'s',authUrl:'https://example.test'}:
+        [ {status:'pending',retryAfterMs:9000,retryReason:'rate-limit'}, {status:'pending',phase:'identity'},
+          {ok:true,status:'success',id:'a'} ][polls++]})
+    };
+    await vm.runInNewContext(source+';'+startLogin+'("global")',ctx);
+    await tick(); now=8999; await tick();
+    assert.equal(polls,1); assert(nodes[label].innerText.includes('限流'));
+    now=9000; await tick(); assert(nodes[label].innerText.includes('确认账号'));
+    now=11000; await tick(); assert.equal(loaded,1);
+  }
   console.log('WorkBuddy automatic UI, legacy fields and config readback OK');
 })().catch(e=>{console.error(e);process.exitCode=1});
