@@ -1,0 +1,71 @@
+name: Release Build (unsigned)
+
+# Manual only, per project rules. Builds an unsigned release APK on GitHub
+# runners; formal signing happens locally by the maintainer. The signing key
+# never enters GitHub or Actions secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install Android SDK 37
+        run: sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0"
+      - name: Build unsigned release APK
+        run: ./gradlew :app:assembleRelease -PunsignedRelease --no-daemon
+      - name: Verify unsigned package and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          test "${#apks[@]}" -eq 1
+          apk="${apks[0]}"
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          package=$(head -n 1 "$RUNNER_TEMP/badging")
+          [[ "$package" == "package: name='com.gaeul.allin' versionCode='"* ]]
+          test -x "$tools/apksigner"
+          if "$tools/apksigner" verify "$apk" > "$RUNNER_TEMP/verify" 2>&1; then
+            echo "Unexpected signed APK" >&2
+            exit 1
+          fi
+          grep -Eqi 'Missing META-INF/MANIFEST.MF|No signatures|No JAR signatures' "$RUNNER_TEMP/verify" || { cat "$RUNNER_TEMP/verify"; exit 1; }
+          mkdir dist
+          cp "$apk" dist/
+          cd dist
+          sha256sum *.apk > SHA256SUMS.txt
+          {
+            echo "ref=$GITHUB_REF"
+            echo "commit=$GITHUB_SHA"
+            echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "$package"
+            stat -c 'file=%n bytes=%s' *.apk
+          } > BUILD-INFO.txt
+          cat BUILD-INFO.txt SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: all-in-unsigned-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
