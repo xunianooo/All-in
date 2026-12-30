@@ -59,6 +59,10 @@ final class WorkBuddyAuth {
         String base = origin(provider);
         if (!"workbuddy".equals(provider) || account == null || "key".equals(account.optString("source", ""))) return base;
         String d = account.optString("domain", "").trim().toLowerCase(Locale.ROOT);
+        // 官方 Linux 客户端由内置 CLI 刷新，主机是 www.workbuddy.cn（与 chat 同一主机）。
+        if (WorkBuddyPolicy.CN_LINUX_IDENTITY
+                && (d.isEmpty() || "www.workbuddy.cn".equals(d) || "www.codebuddy.cn".equals(d)))
+            return "https://" + WorkBuddyPolicy.CN_LINUX_HOST;
         if (d.isEmpty() || "tencent.sso.copilot.tencent.com".equals(d) || "tencent.sso.codebuddy.cn".equals(d)) return base;
         return CLOUD_HOSTED_DOMAIN.matcher(d).matches() ? "https://" + d : base;
     }
@@ -321,13 +325,14 @@ final class WorkBuddyAuth {
     static boolean definitelyNotSent(Throwable failure){return failure instanceof Failure&&((Failure)failure).notSent;}
     static Map<String,String> refreshHeaders(String host,JSONObject account)throws IOException {
         boolean ai="www.workbuddy.ai".equalsIgnoreCase(host);
+        boolean linux=!ai && WorkBuddyPolicy.CN_LINUX_IDENTITY;
         Map<String,String> headers=new LinkedHashMap<>();
         headers.put("Host",host);
         headers.put("Connection","close");
         headers.put("Content-Type","application/json");
         headers.put("Accept","application/json, text/plain, */*");
         headers.put("Accept-Encoding","identity");
-        headers.put("User-Agent",WorkBuddyPolicy.daemonUserAgent(ai));
+        headers.put("User-Agent",linux?WorkBuddyPolicy.CN_LINUX_UA:WorkBuddyPolicy.daemonUserAgent(ai));
         headers.put("Content-Length","2");
         headers.put("X-Request-ID",UUID.randomUUID().toString().replace("-",""));
         headers.put("X-Requested-With","XMLHttpRequest");
@@ -340,12 +345,17 @@ final class WorkBuddyAuth {
         headers.put("X-Auth-Refresh-Source","plugin");
         String domain=account==null?"":account.optString("domain","").trim();
         headers.put("X-Domain",ai?"www.workbuddy.ai":(domain.isEmpty()?"www.workbuddy.cn":domain));
-        headers.put("X-Client-Version",WorkBuddyPolicy.app(ai));
-        headers.put("X-Client-Platform",WorkBuddyPolicy.CLIENT_PLATFORM);
+        headers.put("X-Client-Version",linux?WorkBuddyPolicy.CN_LINUX_APP:WorkBuddyPolicy.app(ai));
+        headers.put("X-Client-Platform",linux?"linux":WorkBuddyPolicy.CLIENT_PLATFORM);
         headers.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
-        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) headers.put("X-Device-Token",dev); }
+        if(!ai) {
+            String dev=WorkBuddyPolicy.deviceToken(account);
+            if(!dev.isEmpty()) headers.put("X-Device-Token",dev);
+            else if(linux) headers.put("X-Device-Token-Error",WorkBuddyPolicy.CN_LINUX_DEVICE_ERROR);
+        }
         String enterprise=WorkBuddyLogin.enterpriseValue(account);
         if(!enterprise.isEmpty()){headers.put("X-Enterprise-Id",enterprise);headers.put("X-Tenant-Id",enterprise);}
+        if(linux) return headers; // 官方 Linux CLI 刷新不带 trace 头族。
         String trace=UUID.randomUUID().toString().replace("-",""),span=trace.substring(0,16);
         headers.put("X-Trace-ID",trace);
         headers.put("X-B3-TraceId",trace);

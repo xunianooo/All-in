@@ -38,7 +38,6 @@ public final class TraeV5 {
     static final String VERSION_CODE = "20261216";
     static final String MCP_SERVER = "codex";
     static final String MCP_PREFIX = "mcp_codex_";
-    private static final String[] REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash"};
 
     private TraeV5() {}
 
@@ -92,8 +91,8 @@ public final class TraeV5 {
     }
 
     static String agentType(String modelKey) {
-        for (String m : REMOTE_AGENT_MODELS) if (m.equals(modelKey)) return "solo_agent_remote";
-        return "solo_agent_lite";
+        // Upstream currently rejects solo_agent_lite with HTTP 403 / 4011 U002 across models.
+        return "solo_agent_remote";
     }
 
     static String effortOf(JSONObject payload) {
@@ -653,6 +652,7 @@ public final class TraeV5 {
             append(("event: " + event + "\ndata: " + data.toString() + "\n\n").getBytes(StandardCharsets.UTF_8));
         }
 
+        java.util.function.Consumer<JSONObject> upstreamErrorObserver;
         EventStream onQueueListener(java.util.function.BiConsumer<Integer, Boolean> listener) {
             this.queueListener = listener;
             return this;
@@ -941,7 +941,10 @@ public final class TraeV5 {
                     if (u != null) { usage = u; emitEvent("token_usage", new JSONObject().put("usage", u)); }
                     continue;
                 }
-                if ("error".equals(ev)) { emitEvent("error", d); ended = true; continue; }
+                if ("error".equals(ev)) {
+                    if (upstreamErrorObserver != null) upstreamErrorObserver.accept(d);
+                    emitEvent("error", d); ended = true; continue;
+                }
                 if ("request_completion".equals(ev)) {
                     String st = d.optString("status", "").trim().toLowerCase(Locale.ROOT);
                     String frRaw = d.optString("finish_reason", "");
@@ -950,6 +953,7 @@ public final class TraeV5 {
                             || st.equals("aborted") || frLow.equals("failed") || frLow.equals("error")
                             || (d.has("error") && d.opt("error") != JSONObject.NULL);
                     if (failed) {
+                        if (upstreamErrorObserver != null) upstreamErrorObserver.accept(d);
                         int codeNum = d.optInt("code", 50200);
                         if (codeNum <= 0) codeNum = 50200;
                         String msg = d.optString("message", d.optString("msg", "")).trim();

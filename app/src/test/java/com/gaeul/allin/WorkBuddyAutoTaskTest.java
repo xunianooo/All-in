@@ -626,8 +626,8 @@ public class WorkBuddyAutoTaskTest {
         hdrClient.listTasks(acc, false);
         hdrClient.listTasks(acc, true);
         checkEq(2, conns.size(), "two list requests");
-        checkEq("5.13.2", conns.get(0).getRequestProperty("X-Client-Version"), "desktop X-Client-Version");
-        checkEq("macos", conns.get(0).getRequestProperty("X-Client-Platform"), "desktop X-Client-Platform");
+        checkEq("5.11.8", conns.get(0).getRequestProperty("X-Client-Version"), "desktop X-Client-Version");
+        checkEq("linux", conns.get(0).getRequestProperty("X-Client-Platform"), "desktop X-Client-Platform");
         checkEq("WorkBuddy", conns.get(0).getRequestProperty("X-Client-Product"), "desktop X-Client-Product");
         checkEq("miniprogram", conns.get(1).getRequestProperty("X-Client-Platform"), "mp X-Client-Platform");
         check(conns.get(1).getRequestProperty("X-Client-Version") == null && conns.get(1).getRequestProperty("X-Client-Product") == null,
@@ -697,8 +697,8 @@ public class WorkBuddyAutoTaskTest {
         JSONObject res2 = WorkBuddyAutoTask.runSingleTask(c2, acc, task2, false, false);
         checkEq("done", res2.optString("status"), "Sequential_Tasks_2 completes");
         checkEq(1, expertConns.size(), "marketExpertList called once");
-        checkEq("copilot.tencent.com", expertConns.get(0).getRequestProperty("X-Domain"), "marketExpertList uses bare X-Domain hostname");
-        checkEq("5.13.2", expertConns.get(0).getRequestProperty("X-Client-Version"), "marketExpertList sends X-Client-Version");
+        checkEq("www.workbuddy.cn", expertConns.get(0).getRequestProperty("X-Domain"), "marketExpertList uses Linux official X-Domain hostname");
+        checkEq("5.11.8", expertConns.get(0).getRequestProperty("X-Client-Version"), "marketExpertList sends Linux X-Client-Version");
     }
 
     public static void main(String[] args) throws Exception {

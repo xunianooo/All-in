@@ -18,11 +18,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class TraeMaxUsageGatewayHttpTest {
     private static final String AUTH="fixture-gateway-key";
     private static final String TOKEN="synthetic-trae-account-token";
-    private static final String CHAT_PATH="/api/agent/v3/llm_utils_chat";
+    private static final String CHAT_PATH="/api/agent/v5/generate";
     private static final String USAGE_PATH="/trae/api/v2/pay/ide_user_ent_usage";
-    private static final String CHAT_SSE="event: output\ndata: {\"response\":\"fixture answer\"}\n\n"
-            +"event: token_usage\ndata: {\"input_tokens\":5,\"output_tokens\":2}\n\n"
-            +"event: done\ndata: {\"finish_reason\":\"stop\"}\n\n";
+    private static final String CHAT_SSE="event: output_text_delta\ndata: {\"delta\":\"fixture answer\"}\n\n"
+            +"event: token_usage\ndata: {\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}\n\n"
+            +"event: request_completion\ndata: {\"status\":\"completed\"}\n\n";
 
     private static void check(boolean ok,String message) { if(!ok) throw new AssertionError(message); }
     private static byte[] bytes(String text) { return text.getBytes(StandardCharsets.UTF_8); }
@@ -35,6 +35,7 @@ public final class TraeMaxUsageGatewayHttpTest {
         volatile String usageOverride;
         volatile long lastFutureSec;
         final boolean usage;
+        volatile int rejectStatus;
 
         TraeFixture(boolean usage) throws Exception {
             super("127.0.0.1",0); this.usage=usage;
@@ -48,6 +49,12 @@ public final class TraeMaxUsageGatewayHttpTest {
                 Map<String,String> files=new HashMap<>();
                 if(session.getMethod()==Method.POST) session.parseBody(files);
                 requestBody=files.getOrDefault("postData",""); calls.incrementAndGet();
+                if(rejectStatus>0 && CHAT_PATH.equals(path)) {
+                    String err="{\"code\":4011,\"message\":\"access_rejected [U002]\",\"detail\":\"private-fixture-text\"}";
+                    if(rejectStatus==200)return newFixedLengthResponse(Response.Status.OK,"text/event-stream","event: error\ndata: "+err+"\n\n");
+                    if(rejectStatus==429)err="{\"error\":{\"code\":4011,\"message\":\"private-fixture-text\"}}";
+                    return newFixedLengthResponse(Response.Status.lookup(rejectStatus),"application/json",err);
+                }
                 if(usage && USAGE_PATH.equals(path)) {
                     if(usageOverride!=null)return newFixedLengthResponse(Response.Status.OK,"application/json; charset=UTF-8",usageOverride);
                     long futureSec=(System.currentTimeMillis()/1000L)+86400L*30L;
@@ -141,18 +148,17 @@ public final class TraeMaxUsageGatewayHttpTest {
                         .put("messages",new JSONArray().put(new JSONObject().put("role","user").put("content","hello")));
                 Result result=http(gateway,"/v1/chat/completions","POST",request);
                 check(result.status==200&&result.body.contains("fixture answer"),
-                        "Max must pass baseModel/contextWindow/maxMode to TraeProtocol.request's ten-argument adapter; got HTTP "+result.status+" "+result.body);
+                        "Max must complete via v5; got HTTP "+result.status+" "+result.body);
                 check(upstream.calls.get()==1&&CHAT_PATH.equals(upstream.path),"Trae Max must reach only the mocked chat endpoint");
                 check(("Cloud-IDE-JWT "+TOKEN).equals(upstream.authorization),"Trae account authorization header");
                 JSONObject wire=new JSONObject(upstream.requestBody);
-                check("solo_agent".equals(wire.optString("function")),"Max function from account model metadata");
-                check("fixture".equals(wire.optString("config_name"))&&"fixture".equals(wire.optString("model")),"Max uses its base config name");
-                check("fixture__max".equals(wire.optString("model_name")),"Max keeps the upstream variant name");
-                check(wire.optInt("max_tokens",-1)==64,"requested output budget is retained");
-                JSONObject context=wire.optJSONObject("user_message_context");
-                JSONObject modelInfo=context==null?null:context.optJSONObject("model_info");
-                check(modelInfo!=null&&modelInfo.optInt("prompt_max_tokens",-1)==999936,
-                        "Max context budget is passed using the ten-argument TraeProtocol contract");
+                JSONObject agent=wire.getJSONObject("run_context").getJSONObject("agent");
+                check("solo_agent_remote".equals(agent.getString("agent_type")),"Max agent for fixture");
+                check("fixture".equals(agent.getString("config_name")),"Max uses its base config name");
+                check("fixture__max".equals(agent.getString("model_name")),"Max keeps the upstream variant name");
+                check(agent.getInt("mode_type")==2,"Max mode enabled");
+                JSONObject usage=new JSONObject(result.body).getJSONObject("usage");
+                check(usage.getInt("prompt_tokens")==5 && usage.getInt("completion_tokens")==2 && usage.getInt("total_tokens")==7,"Max token accounting");
                 check(upstream.failure==null,"mock chat fixture");
             }
         }
@@ -217,12 +223,32 @@ public final class TraeMaxUsageGatewayHttpTest {
         }
     }
 
+    public static final class V5Evidence {
+        public static void main(String[] args) throws Exception {
+            Path root=Files.createTempDirectory("trae-evidence");
+            UsageLedger.init(root.toFile());
+            try(TraeFixture upstream=new TraeFixture(false); Gateway gateway=new Gateway(config(upstream),root,upstream)) {
+                upstream.rejectStatus=Integer.parseInt(args[0]);
+                JSONObject request=new JSONObject().put("model","trae-cn/fixture-max").put("stream",false)
+                        .put("messages",new JSONArray().put(new JSONObject().put("role","user").put("content","hello")));
+                Result result=http(gateway,"/v1/chat/completions","POST",request);
+                String recent=UsageLedger.recentRequests(3).toString();
+                int expectedCalls=upstream.rejectStatus==429?1:3;
+                check(result.status==429 && upstream.calls.get()==expectedCalls && recent.contains("\"upstreamStatus\":"+upstream.rejectStatus)
+                    && recent.contains("\"upstreamErrorCode\":\"4011\"") && recent.contains("\"physicalSends\":"+expectedCalls)
+                    && recent.contains("access_rejected_u002")== (upstream.rejectStatus!=429)
+                    && !recent.contains("private-fixture-text") && !result.body.contains("private-fixture-text"),result.status+" "+recent);
+                Result blocked=http(gateway,"/v1/chat/completions","POST",request);
+                check(blocked.status==429 && upstream.calls.get()==expectedCalls,"4011 cooldown blocks repeat without network: "+blocked.status);
+                System.out.println("v5 evidence OK "+args[0]);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Path root=Files.createTempDirectory("trae-max-usage-gateway-http");
-        java.util.List<String> failures=new java.util.ArrayList<>();
-        try { maxThroughGateway(root); } catch(Throwable e) { failures.add("Trae Max: "+e.getMessage()); }
-        try { usageThroughGateway(root); } catch(Throwable e) { failures.add("Trae usage: "+e.getMessage()); }
-        if(!failures.isEmpty()) throw new AssertionError("Expected pending GatewayServer wiring:\n - "+String.join("\n - ",failures));
+        maxThroughGateway(root);
+        usageThroughGateway(root);
         System.out.println("TraeMaxUsageGatewayHttpTest OK");
     }
 }

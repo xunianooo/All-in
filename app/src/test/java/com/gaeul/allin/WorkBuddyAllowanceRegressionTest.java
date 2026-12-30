@@ -76,10 +76,10 @@ public final class WorkBuddyAllowanceRegressionTest {
             public String getHeaderField(String k){return "Bearer error=invalid_token";}
         };}catch(Exception e){throw new IOException(e);}});
         JSONObject renewed=ask(renew,"workbuddy");
-        check(reads[0]==2 && exchanges[0]==1,"one coordinated renewal and one read retry: reads="+reads[0]+", exchanges="+exchanges[0]+", result="+renewed);
-        check(renewed.getJSONArray("accounts").length()==1 && renewed.getJSONArray("accounts").getJSONObject(0).getJSONObject("allowance").getDouble("remaining")==8,"renewed account snapshot not discarded");
+        check(reads[0]==1 && exchanges[0]==0,"billing 401 skips forced renewal and retry: reads="+reads[0]+", exchanges="+exchanges[0]+", result="+renewed);
+        check(renewed.getJSONArray("accounts").length()==1 && "auth".equals(renewed.getJSONArray("accounts").getJSONObject(0).optString("failureKind")),"refused account reported with auth failure kind");
         renewed=ask(renew,"workbuddy");
-        check(exchanges[0]==1 && renewed.getJSONArray("accounts").length()==1,"renewal persisted, no repeated exchange");
+        check(exchanges[0]==0 && renewed.getJSONArray("accounts").length()==1,"still no forced exchange on later billing read");
 
         // Regression 1: billingBusy is per-GatewayServer instance (stopped old instance's stuck worker must NOT block new instance)
         testBillingBusyIsolatedAcrossInstances();

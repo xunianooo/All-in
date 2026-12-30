@@ -57,6 +57,12 @@ public final class RaccoonAccountServiceOfflineTest {
         m=new Mock().add("{\"data\":{\"granted\":true,\"popup\":{\"points\":30}}}");
         r=new RaccoonAccountService(m).claimDesktopOnboarding();
         ok(r.optBoolean("settled") && r.optLong("credit")==30 && m.desktop && m.last.startsWith("POST "));
+        m=new Mock().add("{\"code\":1000204}");
+        r=new RaccoonAccountService(m).claimDesktopOnboarding();
+        ok(r.optBoolean("settled") && !r.optBoolean("granted") && "1000204".equals(r.optString("code")));
+        m=new Mock().add("{\"code\":200001}");
+        try { new RaccoonAccountService(m).claimDesktopOnboarding(); throw new AssertionError(); }
+        catch(RaccoonAccountService.Failure e) { ok(e.expired && m.calls==1); }
         StringBuilder page=new StringBuilder();
         for(int i=0;i<20;i++) { if(i>0) page.append(','); page.append("{\"bill_id\":\"").append(i).append("\"}"); }
         m=new Mock().add("{\"data\":{\"items\":["+page+"]}}").add("{\"data\":{\"items\":["+page+"]}}");

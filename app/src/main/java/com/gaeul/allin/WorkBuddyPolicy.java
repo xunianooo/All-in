@@ -26,6 +26,34 @@ public final class WorkBuddyPolicy {
     static final String STAINLESS_OS="MacOS";
     static final String STAINLESS_ARCH="arm64";
     static final String STAINLESS_RUNTIME_VERSION="v22.21.1";
+    // ===== 国内版官方 Linux 客户端身份（WorkBuddy 5.11.8 / CLI 2.176.0）=====
+    // 官方 Linux 版没有图灵盾设备令牌（SDK 只编译 macOS/Windows），上游靠
+    // X-Client-Platform: linux + SDK 报错原文识别这类客户端。继续自称 macOS 5.13.2
+    // 却不带设备令牌，就是「设备令牌丢失的可疑桌面端」。可在
+    // providers[workbuddy].clientPlatform="macos" 关掉这项实验。
+    static volatile boolean CN_LINUX_IDENTITY = true;
+    static final String CN_LINUX_APP="5.11.8", CN_LINUX_CLI="2.176.0";
+    static final String CN_LINUX_UA="WorkBuddy/"+CN_LINUX_APP+" WorkBuddy/"+CN_LINUX_APP+" CLI/"+CN_LINUX_CLI;
+    static final String CN_LINUX_DEVICE_ERROR="Turing SDK is only supported on desktop macOS and Windows (curre";
+    static final String CN_LINUX_HOST="www.workbuddy.cn";
+    static final String CN_LINUX_SDK_VERSION="6.25.0";
+    static final String CN_LINUX_STAINLESS_OS="Linux", CN_LINUX_STAINLESS_ARCH="x64";
+    static void setCnLinuxIdentity(boolean on) { CN_LINUX_IDENTITY = on; }
+    /** 官方 agent-harness 的 acp-connection-id：进程内固定的一条 UUIDv7 连接标识。 */
+    static final String ACP_CONNECTION_ID = uuidV7();
+    static String uuidV7() {
+        long ms = System.currentTimeMillis();
+        byte[] b = new byte[16]; new SecureRandom().nextBytes(b);
+        b[0]=(byte)(ms>>>40); b[1]=(byte)(ms>>>32); b[2]=(byte)(ms>>>24);
+        b[3]=(byte)(ms>>>16); b[4]=(byte)(ms>>>8); b[5]=(byte)ms;
+        b[6]=(byte)((b[6]&0x0f)|0x70); b[8]=(byte)((b[8]&0x3f)|0x80);
+        StringBuilder s=new StringBuilder(36);
+        for(int i=0;i<16;i++) {
+            if(i==4||i==6||i==8||i==10) s.append('-');
+            s.append(String.format(Locale.ROOT,"%02x",b[i]&255));
+        }
+        return s.toString();
+    }
     static final String CN_CHECKIN_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/"+CN_APP+" Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
     static final String AI_ELECTRON_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
     static String app(boolean ai) { return ai ? AI_APP : CN_APP; }
@@ -93,10 +121,15 @@ public final class WorkBuddyPolicy {
         catch(IOException invalid){return Collections.emptyMap();}
         String domain=ai?"www.workbuddy.ai":accountHeaderValue(account,"domain");
         if(!domain.isEmpty())out.put("X-Domain",domain);
-        out.put("X-Client-Version",app(ai));
-        out.put("X-Client-Platform",CLIENT_PLATFORM);
+        boolean linux=!ai && CN_LINUX_IDENTITY;
+        out.put("X-Client-Version",linux?CN_LINUX_APP:app(ai));
+        out.put("X-Client-Platform",linux?"linux":CLIENT_PLATFORM);
         out.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
-        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) out.put("X-Device-Token",dev); }
+        if(!ai) {
+            String dev=WorkBuddyPolicy.deviceToken(account);
+            if(!dev.isEmpty()) out.put("X-Device-Token",dev);
+            else if(linux) out.put("X-Device-Token-Error",CN_LINUX_DEVICE_ERROR);
+        }
         return out;
     }
 
@@ -117,18 +150,24 @@ public final class WorkBuddyPolicy {
         boolean oauth=account!=null && "oauth".equals(account.optString("type"));
         boolean api=(ai && !oauth) || (account!=null && "api".equals(account.optString("type"))) || key.startsWith("ck_") || key.startsWith("pt_");
         Map<String,String> out=new LinkedHashMap<>();out.put("Authorization","Bearer "+key);
+        boolean linux=!ai && CN_LINUX_IDENTITY;
         if(api){out.put("X-API-Key",key);if(uid.isEmpty())uid="anonymous_"+key.substring(Math.max(0,key.length()-8));}
         else out.put("X-Domain",domain.isEmpty()?host:domain);
         if(!uid.isEmpty())out.put("X-User-Id",uid);
         try {String enterprise=WorkBuddyLogin.enterpriseValue(account);if(!enterprise.isEmpty()){out.put("X-Enterprise-Id",enterprise);out.put("X-Tenant-Id",enterprise);}}
         catch(java.io.IOException invalid){throw new IllegalArgumentException("Invalid WorkBuddy enterprise identity");}
-        out.put("User-Agent",agent(ai));
+        out.put("User-Agent",linux?CN_LINUX_UA:agent(ai));
         if(ai)out.put("Accept-Language","en");
-        out.put("X-Client-Version",app(ai));
-        out.put("X-Client-Platform",CLIENT_PLATFORM);
+        out.put("X-Client-Version",linux?CN_LINUX_APP:app(ai));
+        out.put("X-Client-Platform",linux?"linux":CLIENT_PLATFORM);
         out.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
+        if(!ai) {
+            String dev=deviceToken(account);
+            if(!dev.isEmpty()) out.put("X-Device-Token",dev);
+            else if(linux) out.put("X-Device-Token-Error",CN_LINUX_DEVICE_ERROR);
+        }
         out.put("X-Requested-With","XMLHttpRequest");out.put("X-Product","SaaS");out.put("X-IDE-Type","WorkBuddy");
-        out.put("X-IDE-Name","WorkBuddy");out.put("X-IDE-Version",app(ai));out.put("X-Agent-Intent","craft");
+        out.put("X-IDE-Name","WorkBuddy");out.put("X-IDE-Version",linux?CN_LINUX_APP:app(ai));out.put("X-Agent-Intent","craft");
         out.put("X-Agent-Purpose","conversation");out.put("X-Agent-Type","main");out.put("X-Auth-Refresh-Source","workbuddy");
         out.put("Accept","application/json");out.put("Accept-Encoding","identity");
         return out;
@@ -175,6 +214,7 @@ public final class WorkBuddyPolicy {
             JSONObject account, String explicitSession, JSONObject outboundPayload, boolean nativeMessages, boolean imageRoute) {
         boolean ai = "workbuddy-ai".equals(provider);
         if ((!ai && !"workbuddy".equals(provider)) || (nativeMessages && ai)) return Collections.emptyMap();
+        boolean linux = !ai && CN_LINUX_IDENTITY && !imageRoute && !nativeMessages;
         String expectedHost = ai ? "www.workbuddy.ai" : "copilot.tencent.com";
         try {
             URI u = new URI(url);
@@ -182,7 +222,9 @@ public final class WorkBuddyPolicy {
             boolean validPath = imageRoute
                     ? (WorkBuddyImages.GENERATIONS_PATH.equals(path) || WorkBuddyImages.EDITS_PATH.equals(path))
                     : (nativeMessages ? "/v1/messages" : "/v2/chat/completions").equals(path);
-            if (!"https".equalsIgnoreCase(u.getScheme()) || !expectedHost.equalsIgnoreCase(u.getHost())
+            boolean hostOk = expectedHost.equalsIgnoreCase(u.getHost())
+                    || (linux && CN_LINUX_HOST.equalsIgnoreCase(u.getHost()));
+            if (!"https".equalsIgnoreCase(u.getScheme()) || !hostOk
                     || u.getRawUserInfo() != null || u.getPort() != -1 || u.getRawQuery() != null
                     || u.getRawFragment() != null || !validPath)
                 return Collections.emptyMap();
@@ -216,22 +258,27 @@ public final class WorkBuddyPolicy {
         } else if (imageRoute) {
             h.put("X-Domain", expectedHost);
         }
+        if (linux && !h.containsKey("X-Domain")) h.put("X-Domain", CN_LINUX_HOST);
         if (!uid.isEmpty()) h.put("X-User-Id", uid);
-        h.put("User-Agent", imageRoute && ai ? AI_ELECTRON_UA : agent(ai));
+        h.put("User-Agent", imageRoute && ai ? AI_ELECTRON_UA : linux ? CN_LINUX_UA : agent(ai));
         if(ai){h.put("Accept-Language","en");h.put("X-Client-Commit",AI_BUILD_COMMIT);h.put("X-Client-Release-Date",AI_BUILD_DATE);}
-        h.put("X-Client-Version", app(ai));
-        h.put("X-Client-Platform", CLIENT_PLATFORM);
+        h.put("X-Client-Version", linux ? CN_LINUX_APP : app(ai));
+        h.put("X-Client-Platform", linux ? "linux" : CLIENT_PLATFORM);
         h.put("X-Client-Product", ai?"workbuddy-ai":"WorkBuddy");
-        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) h.put("X-Device-Token",dev); }
+        if(!ai) {
+            String dev=WorkBuddyPolicy.deviceToken(account);
+            if(!dev.isEmpty()) h.put("X-Device-Token",dev);
+            else if(linux) h.put("X-Device-Token-Error",CN_LINUX_DEVICE_ERROR);
+        }
         h.put("X-Requested-With", "XMLHttpRequest");
         h.put("X-Product", "SaaS");
         h.put("X-IDE-Type", "WorkBuddy");
         h.put("X-IDE-Name", "WorkBuddy");
-        h.put("X-IDE-Version", app(ai));
+        h.put("X-IDE-Version", linux ? CN_LINUX_APP : app(ai));
         String model = outboundPayload == null ? "" : outboundPayload.optString("model","");
         boolean custom = model.startsWith("custom:") || model.startsWith("custom-local:");
         if (imageRoute || !custom) h.put("X-Agent-Intent", "craft");
-        if (!imageRoute && !custom) h.put("X-Private-Data", "true");
+        if (!imageRoute && !custom) h.put("X-Private-Data", linux ? "false" : "true");
         h.put("X-Agent-Purpose", "conversation");
         h.put("X-Agent-Type", "main");
         h.put("X-Agent-Runtime", "local-agent");
@@ -241,9 +288,9 @@ public final class WorkBuddyPolicy {
         h.put("X-Stainless-Retry-Count", "0");
         h.put("X-Stainless-Timeout", "1200");
         h.put("X-Stainless-Lang", "js");
-        h.put("X-Stainless-Package-Version", imageRoute ? "6.25.0" : "7.39.0");
-        h.put("X-Stainless-OS", STAINLESS_OS);
-        h.put("X-Stainless-Arch", "arm64");
+        h.put("X-Stainless-Package-Version", linux ? CN_LINUX_SDK_VERSION : imageRoute ? "6.25.0" : "7.39.0");
+        h.put("X-Stainless-OS", linux ? CN_LINUX_STAINLESS_OS : STAINLESS_OS);
+        h.put("X-Stainless-Arch", linux ? CN_LINUX_STAINLESS_ARCH : "arm64");
         h.put("X-Stainless-Runtime", "node");
         h.put("X-Stainless-Runtime-Version", STAINLESS_RUNTIME_VERSION);
         String session = explicitSession == null ? "" : explicitSession.trim();
@@ -271,7 +318,19 @@ public final class WorkBuddyPolicy {
         h.put("X-B3-SpanId", span);
         h.put("X-B3-Sampled", "1");
         h.put("traceparent", "00-"+trace+"-"+span+"-01");
-        h.put("b3", trace+"-"+span+"-1");
+        if (linux) {
+            // 官方 Linux CLI 的模型调用是会话 span 的子 span，并带 ACP 连接与 baggage。
+            String parent = trace.length() >= 16 ? trace.substring(0, 16) : trace;
+            h.put("X-B3-ParentSpanId", parent);
+            h.put("b3", trace+"-"+span+"-1-"+parent);
+            h.put("X-Root-Request-ID", turn);
+            h.put("acp-connection-id", ACP_CONNECTION_ID);
+            h.put("x-codebuddy-request", "1");
+            h.put("baggage", "buddyId=,buddyName=,codebuddy.session_id="+id
+                    +",codebuddy.conversation_request_id="+turn);
+        } else {
+            h.put("b3", trace+"-"+span+"-1");
+        }
         return h;
     }
 

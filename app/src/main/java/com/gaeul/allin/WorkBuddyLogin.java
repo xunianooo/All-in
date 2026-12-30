@@ -81,7 +81,10 @@ final class WorkBuddyLogin {
             String key=URLDecoder.decode(part.split("=",2)[0],"UTF-8");
             if(!"version".equals(key) && !"loginSessionId".equals(key))query.add(part);
         }
-        query.add("version="+WorkBuddyPolicy.app("workbuddy-ai".equals(provider))); query.add("loginSessionId="+UUID.randomUUID().toString().replace("-",""));
+        boolean loginAi="workbuddy-ai".equals(provider);
+        query.add("version="+((!loginAi && WorkBuddyPolicy.CN_LINUX_IDENTITY)
+                ? WorkBuddyPolicy.CN_LINUX_APP : WorkBuddyPolicy.app(loginAi)));
+        query.add("loginSessionId="+UUID.randomUUID().toString().replace("-",""));
         StringBuilder encoded=new StringBuilder();
         for(String part:query){if(encoded.length()>0)encoded.append('&');encoded.append(part);}
         return new Flow(provider,state,base+"?"+encoded+fragment);
@@ -151,14 +154,16 @@ final class WorkBuddyLogin {
             conn.setInstanceFollowRedirects(false);conn.setRequestMethod(method);
             conn.setConnectTimeout(10000);conn.setReadTimeout(15000);
             boolean ai="workbuddy-ai".equals(provider);
+            boolean linux=!ai && WorkBuddyPolicy.CN_LINUX_IDENTITY;
             conn.setRequestProperty("Accept","application/json, text/plain, */*");conn.setRequestProperty("Accept-Encoding","identity");
-            conn.setRequestProperty("User-Agent",WorkBuddyPolicy.daemonUserAgent(ai));
+            conn.setRequestProperty("User-Agent",linux?WorkBuddyPolicy.CN_LINUX_UA:WorkBuddyPolicy.daemonUserAgent(ai));
             conn.setRequestProperty("X-Requested-With","XMLHttpRequest");
             conn.setRequestProperty("X-Request-ID",UUID.randomUUID().toString().replace("-",""));
             conn.setRequestProperty("X-Product","SaaS");
-            conn.setRequestProperty("X-Client-Version",WorkBuddyPolicy.app(ai));
-            conn.setRequestProperty("X-Client-Platform",WorkBuddyPolicy.CLIENT_PLATFORM);
+            conn.setRequestProperty("X-Client-Version",linux?WorkBuddyPolicy.CN_LINUX_APP:WorkBuddyPolicy.app(ai));
+            conn.setRequestProperty("X-Client-Platform",linux?"linux":WorkBuddyPolicy.CLIENT_PLATFORM);
             conn.setRequestProperty("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
+            if(linux) conn.setRequestProperty("X-Device-Token-Error",WorkBuddyPolicy.CN_LINUX_DEVICE_ERROR);
             for(Map.Entry<String,String> header:headers.entrySet()) {
                 if(!safe(header.getValue()))throw new IOException("Invalid WorkBuddy account header");
                 conn.setRequestProperty(header.getKey(),header.getValue());

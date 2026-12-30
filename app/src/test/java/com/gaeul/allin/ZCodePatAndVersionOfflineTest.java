@@ -38,8 +38,8 @@ public final class ZCodePatAndVersionOfflineTest {
     }
 
     private static void testVersionAndEnvelope() {
-        check("4.0.0".equals(ZCodeAuth.APP_VERSION), "ZCodeAuth.APP_VERSION bumped to 4.0.0");
-        check("4.0.0".equals(ZCodeGift.APP_VERSION), "ZCodeGift.APP_VERSION stays synced to 4.0.0");
+        check("4.2.0".equals(ZCodeAuth.APP_VERSION), "ZCodeAuth.APP_VERSION bumped to 4.2.0");
+        check("4.2.0".equals(ZCodeGift.APP_VERSION), "ZCodeGift.APP_VERSION stays synced to 4.2.0");
         check(ZCodeAuth.CODING_PLAN_SCENE == 1, "CODING_PLAN_SCENE is 1");
 
         check(ZCodeGift.isRefusedVersionEnvelope("{\"code\":0,\"msg\":\"\",\"logid\":\"abc\"}"),
@@ -106,8 +106,8 @@ public final class ZCodePatAndVersionOfflineTest {
         check(seenUrl[0].endsWith("/organization/org-1/projects/proj-1/api_keys/key-id-9/access_tokens"),
                 "PAT URL matches ZCode 4.0 endpoint: " + seenUrl[0]);
         check("Bearer raw-biz-tok".equals(seenAuth[0]), "PAT auth normalizes single Bearer prefix: " + seenAuth[0]);
-        check("zcode".equals(seenBody[0].optString("clientType")) && "4.0.0".equals(seenBody[0].optString("clientVersion")),
-                "PAT body carries clientType=zcode and clientVersion=4.0.0");
+        check("zcode".equals(seenBody[0].optString("clientType")) && "4.2.0".equals(seenBody[0].optString("clientVersion")),
+                "PAT body carries clientType=zcode and clientVersion=4.2.0");
 
         // Cache hit before renewAt (exp = baseNow + 600s, renewAt = baseNow + 480s).
         String kCached = ZCodeAuth.resolveAccountKey(acc, baseNow + 400_000L, okTransport);

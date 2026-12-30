@@ -263,12 +263,21 @@ public final class RaccoonAccountService {
         String id=item.optString("bill_id", ""); if (id.isEmpty()) id=item.optString("biz_id", "");
         return id.isEmpty() ? item.optString("created_at", "") + ":" + item.optString("points", "") + ":" + item.optString("event_name", "") : id;
     }
-    /** Explicit opt-in: the POST may claim a one-time reward. Persist settlement per account. */
+    /** One-time desktop onboarding reward: POST /api/web/desktop/v1/login/points/grant (not the daily claim). */
     public JSONObject claimDesktopOnboarding() throws IOException {
-        JSONObject data=get("POST", "/api/web/desktop/v1/login/points/grant", true);
-        if (!(data.opt("granted") instanceof Boolean)) return new JSONObject().put("settled", false);
-        boolean granted=data.optBoolean("granted"); JSONObject result=new JSONObject().put("settled", true).put("granted", granted);
-        if (granted) { JSONObject popup=data.optJSONObject("popup"); if (popup != null && popup.optLong("points",0)>0) result.put("credit",popup.optLong("points")); }
-        return result;
+        try {
+            JSONObject data=get("POST", "/api/web/desktop/v1/login/points/grant", true);
+            if (!(data.opt("granted") instanceof Boolean)) return new JSONObject().put("settled", false);
+            boolean granted=data.optBoolean("granted"); JSONObject result=new JSONObject().put("settled", true).put("granted", granted);
+            if (granted) { JSONObject popup=data.optJSONObject("popup"); if (popup != null && popup.optLong("points",0)>0) result.put("credit",popup.optLong("points")); }
+            return result;
+        } catch(Failure failure) {
+            // A non-auth business error (e.g. already claimed today) is a settled outcome,
+            // not a reason to fall back to the web captcha flow.
+            if(!failure.expired && failure.getMessage()!=null && failure.getMessage().startsWith("Raccoon API error "))
+                return new JSONObject().put("settled", true).put("granted", false)
+                        .put("code", failure.getMessage().substring("Raccoon API error ".length()));
+            throw failure;
+        }
     }
 }

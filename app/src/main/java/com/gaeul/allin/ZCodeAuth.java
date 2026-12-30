@@ -49,9 +49,11 @@ public class ZCodeAuth {
      *
      * 上游 packages/zcode 0.1.74+（plugins#1639）已升级至 4.0.0：过旧版本在 Start Plan 通道会
      * 收到空 200 {"code":0,"msg":""}；且 BigModel 自 12-03 起关闭 /api_keys/copy（403），
-     * ZCode 4.0 改用 POST /api_keys/{id}/access_tokens 短期 PAT，携带 clientVersion = 4.0.0。
+     * ZCode 4.0 改用 POST /api_keys/{id}/access_tokens 短期 PAT，携带 clientVersion。
+     * 上游社区插件 12-21 已把 FALLBACK_APP_VERSION 升到 4.2.0（zcode.z.ai 不再服务 4.0.0，
+     * 会回空 200 {"code":0,"msg":"","logid":...}）。
      */
-    public static final String APP_VERSION = "4.0.0";
+    public static final String APP_VERSION = "4.2.0";
     public static final String UA = "ZCode/" + APP_VERSION;
     /** 建 Key 时的 usageScene：1 = GLM Coding Plan（对齐 ZCode 4.0 CODING_PLAN_SCENE） */
     public static final int CODING_PLAN_SCENE = 1;

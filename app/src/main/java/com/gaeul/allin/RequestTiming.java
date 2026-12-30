@@ -41,7 +41,7 @@ final class RequestTiming {
         JSONObject out = stored == null ? new JSONObject() : new JSONObject(stored.toString());
         out.remove("resting"); // Runtime status is never persisted as configuration.
         if (!out.has("enabled")) out.put("enabled", true);
-        if (!out.has("maxTargets")) out.put("maxTargets", 3);
+        if (!out.has("maxTargets")) out.put("maxTargets", 9);
         if (!out.has("targets")) out.put("targets", new com.gaeul.allin.json.JSONArray());
         return out;
     }

@@ -3,7 +3,7 @@ const html=fs.readFileSync('app/src/main/assets/dashboard.html','utf8');
 for(const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g))new vm.Script(m[1]);
 const elements={'recent-sessions':{innerHTML:''},'recent-sessions-status':{textContent:''}};
 const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let queue=[];const context=vm.createContext({document:{getElementById:id=>elements[id]},API_BASE:'',esc:escape,fmtTok:n=>String(n),fetch:()=>new Promise(r=>queue.push(r)),console});
+let queue=[];const context=vm.createContext({window:{},document:{getElementById:id=>elements[id]},API_BASE:'',esc:escape,fmtTok:n=>String(n),fetch:()=>new Promise(r=>queue.push(r)),console});
 vm.runInContext("Date.prototype.toLocaleTimeString = function(){return '12:00:00'}",context);
 vm.runInContext(html.slice(html.indexOf('    function diagnosticText('),html.indexOf('    function loadInsightAll()')),context);
 const row={timestamp:0,model:'<script>alert(1)</script>',statusCode:200,usageSource:'unknown',totalTokens:0,durationMs:1,requestId:'11111111-1111-1111-1111-111111111111',attempt:1,terminal:true};

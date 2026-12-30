@@ -141,6 +141,81 @@ public final class ForkMainBugfixRegressionTest {
 
     // ================= 3. Qoder cross-day fence & legacy false success =================
 
+    private static long dayStart(long now) {
+        Calendar c = Calendar.getInstance(TimeZone.getTimeZone("GMT+08:00"));
+        c.setTimeInMillis(now);
+        c.set(Calendar.HOUR_OF_DAY, 0);
+        c.set(Calendar.MINUTE, 0);
+        c.set(Calendar.SECOND, 0);
+        c.set(Calendar.MILLISECOND, 0);
+        return c.getTimeInMillis();
+    }
+
+    private static void qoderLegacyAndCrossDay() throws Exception {
+        for (int http : new int[]{200, 409}) {
+            final String responseBody = http == 200 ? "{}" : "{\"failureCode\":\"CAMPAIGN_NOT_ACTIVE\"}";
+            GatewayServer.VendorConnectionFactory factory = url -> new HttpURLConnection(new URL(url)) {
+                @Override public void disconnect() { }
+                @Override public boolean usingProxy() { return false; }
+                @Override public void connect() { }
+                @Override public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+                @Override public int getResponseCode() { return http; }
+                @Override public InputStream getInputStream() { return new java.io.ByteArrayInputStream(bytes(responseBody)); }
+                @Override public InputStream getErrorStream() { return new java.io.ByteArrayInputStream(bytes(responseBody)); }
+            };
+            JSONObject acct = new JSONObject().put("id", "q").put("deviceToken", "dev-token");
+            boolean threw = false;
+            try {
+                QoderCheckin.claim(acct, QoderCheckin.LEGACY_CAMPAIGN_ID, factory);
+            } catch (IOException expected) {
+                threw = true;
+            }
+            check(threw, "legacy claim rejects false success for HTTP " + http);
+        }
+        GatewayServer.VendorConnectionFactory alreadyFactory = url -> new HttpURLConnection(new URL(url)) {
+            @Override public void disconnect() { }
+            @Override public boolean usingProxy() { return false; }
+            @Override public void connect() { }
+            @Override public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+            @Override public int getResponseCode() { return 409; }
+            @Override public InputStream getInputStream() { return new java.io.ByteArrayInputStream(bytes("{\"result\":\"ALREADY_CLAIMED\"}")); }
+            @Override public InputStream getErrorStream() { return new java.io.ByteArrayInputStream(bytes("{\"result\":\"ALREADY_CLAIMED\"}")); }
+        };
+        JSONObject already = QoderCheckin.claim(new JSONObject().put("deviceToken", "dev-token"), QoderCheckin.LEGACY_CAMPAIGN_ID, alreadyFactory);
+        check("done".equals(already.optString("outcome")) && already.optBoolean("verified"), "ALREADY 409 still reports done");
+
+        JSONObject account = new JSONObject().put("id", "q1").put("deviceToken", "dev-token").put("enabled", true);
+        CheckinCenterRegressionTest.Host host = new CheckinCenterRegressionTest.Host(
+                new JSONObject().put("providers", new JSONArray().put(new JSONObject().put("id", "qoder_cn").put("enabled", true).put("accounts", new JSONArray().put(account)))));
+        long day1Noon = dayStart(1794564000000L) + 12 * 3600_000L;
+        long[] clock = {day1Noon};
+        AtomicInteger claims = new AtomicInteger();
+        CheckinCenter.Transport transport = new CheckinCenter.Transport() {
+            @Override public JSONObject checkin(String provider, JSONObject a) { throw new IllegalStateException("not used"); }
+            @Override public JSONObject status(String provider, JSONObject a) {
+                long start = dayStart(clock[0]), end = CheckinCenter.nextDay(clock[0]);
+                return new JSONObject().put("outcome", "claimable").put("claimPossible", true).put("verified", false)
+                        .put("campaignId", QoderCheckin.LEGACY_CAMPAIGN_ID).put("campaignStart", start).put("campaignEnd", end);
+            }
+            @Override public JSONObject claimQoder(JSONObject a, String campaign) {
+                claims.incrementAndGet();
+                return new JSONObject().put("outcome", "claimed").put("verified", true).put("credit", 100);
+            }
+        };
+        try (CheckinCenter center = new CheckinCenter(host, transport, () -> clock[0])) {
+            center.qoderCampaign("q1", null);
+            center.qoderCampaign("q1", QoderCheckin.LEGACY_CAMPAIGN_ID);
+            check(claims.get() == 1, "day 1 legacy claim executed");
+            clock[0] = CheckinCenter.nextDay(day1Noon) + 3600_000L;
+            center.qoderCampaign("q1", null);
+            JSONObject row = center.snapshot().getJSONArray("accounts").getJSONObject(0);
+            check("claimable".equals(row.optString("outcome")) && row.optBoolean("claimPossible") && !row.optBoolean("retryBlocked"),
+                    "next day status is claimable, not locked by previous day's constant fenceId: " + row);
+            center.qoderCampaign("q1", QoderCheckin.LEGACY_CAMPAIGN_ID);
+            check(claims.get() == 2, "next day legacy claim is not permanently blocked");
+        }
+    }
+
     // ================= 4. Gateway instance: WorkBuddy re-login demote & Trae 4008 clear =================
 
     private static void demoteLifecycle() throws Exception {
@@ -651,6 +726,7 @@ public final class ForkMainBugfixRegressionTest {
     public static void main(String[] args) throws Exception {
         priorityDoesNotInvalidateRefresh();
         doubaoRetryBlockedAndDoneNote();
+        qoderLegacyAndCrossDay();
         demoteLifecycle();
         traeV5EndToEnd();
         System.out.println("ForkMainBugfixRegressionTest PASS: " + checks + " checks");

@@ -269,9 +269,9 @@ public class AccountAuthHardeningTest {
         String chatReq = new JSONObject().put("model", "workbuddy/claude-sonnet-4-5").put("stream", false)
                 .put("messages", new com.gaeul.allin.json.JSONArray().put(new JSONObject().put("role", "user").put("content", "hi"))).toString();
         fi.iki.elonen.NanoHTTPD.Response resp = srv.serve(ResponsesGatewayOfflineTest.session(chatReq, "fixture-auth", "/v1/chat/completions"));
-        check(resp.getStatus().getRequestStatus() == 200, "WorkBuddy native Messages recovers after explicit invalid_token: " + resp.getStatus());
-        checkEq(1, refreshes[0], "WorkBuddy native Messages refreshes exactly once");
-        checkEq(2, calls[0], "WorkBuddy native Messages retries once after refresh");
+        check(resp.getStatus().getRequestStatus() == 401, "WorkBuddy native Messages returns 401 without forced refresh: " + resp.getStatus());
+        checkEq(0, refreshes[0], "WorkBuddy native Messages does not force refresh on 401");
+        checkEq(1, calls[0], "WorkBuddy native Messages does not replay after 401");
 
         // A named proxy rejection is not a bare upstream rejection.
         int[] bareRefreshes = {0};

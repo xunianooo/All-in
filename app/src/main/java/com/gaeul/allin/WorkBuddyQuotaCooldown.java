@@ -14,12 +14,6 @@ final class WorkBuddyQuotaCooldown {
     private static final String MODEL = "deepseek-v4.1-flash";
     private static final long MAX_WINDOW_MS = 24 * 60 * 60 * 1000L + 5 * 60 * 1000L;
     private static final int MAX_ENTRIES = 256;
-    private static final Pattern RESET = Pattern.compile(
-            "(?:您的使用量已超出频率限制[，,]\\s*将在\\s*"
-                    + "|usage exceeds frequency limit,\\s*but don['’]t worry,\\s*your usage will reset at\\s+)"
-                    + "(\\d{4})-(\\d{2})-(\\d{2})[ T](\\d{2}):(\\d{2}):(\\d{2})\\s*"
-                    + "(?:UTC|GMT)([+-])(\\d{1,2})(?::?(\\d{2}))?(?![\\w:+-])",
-            Pattern.CASE_INSENSITIVE);
     private final Map<String, Long> deadlines = new LinkedHashMap<>();
 
     static String window(String provider, String model) {
@@ -29,42 +23,20 @@ final class WorkBuddyQuotaCooldown {
 
     static long resetAt(int status, String errorBody, long now) {
         if (status != 429 || errorBody == null || errorBody.length() > 65536) return 0;
-        String message;
         try {
             JSONObject body = new JSONObject(errorBody);
-            JSONObject error = body.optJSONObject("error");
             if (creditExhausted(body) || "11140".equals(code(body))) return 0;
-            Object value = error == null ? null : error.opt("message");
-            if (!(value instanceof String)) value = body.opt("msg");
-            if (!(value instanceof String)) value = body.opt("message");
-            if (!(value instanceof String)) value = body.opt("error");
-            if (!(value instanceof String)) return 0;
-            message = (String) value;
-        } catch (Exception invalidJson) {
-            return 0;
-        }
-        Matcher match = RESET.matcher(message);
-        if (!match.find()) return 0;
-        try {
-            int hours = Integer.parseInt(match.group(8));
-            int minutes = match.group(9) == null ? 0 : Integer.parseInt(match.group(9));
-            if (minutes > 59 || hours > 14 || (hours == 14 && minutes != 0)) return 0;
-            int sign = "-".equals(match.group(7)) ? -1 : 1;
-            Calendar calendar = new GregorianCalendar(TimeZone.getTimeZone("UTC"));
-            calendar.clear();
-            calendar.setLenient(false);
-            calendar.set(number(match, 1), number(match, 2) - 1, number(match, 3),
-                    number(match, 4), number(match, 5), number(match, 6));
-            long reset = calendar.getTimeInMillis() - sign * (hours * 60L + minutes) * 60000L;
-            return reset > now && reset - now <= MAX_WINDOW_MS ? reset : 0;
-        } catch (IllegalArgumentException invalidTime) {
-            return 0;
-        }
+        } catch (Exception invalidJson) { return 0; }
+        long reset = CooldownFeedback.upstreamResetAt(errorBody, now);
+        return reset > 0 && reset - now <= MAX_WINDOW_MS ? reset : 0;
     }
 
     static boolean creditExhausted(String errorBody) {
         try { return creditExhausted(new JSONObject(errorBody)); }
-        catch (Exception invalidJson) { return false; }
+        catch (Exception invalidJson) {
+            return errorBody != null && errorBody.length() <= 65536
+                    && (errorBody.contains("14018") || errorBody.contains("额度已用尽"));
+        }
     }
 
     private static boolean creditExhausted(JSONObject body) {
@@ -73,12 +45,7 @@ final class WorkBuddyQuotaCooldown {
     }
 
     private static String code(JSONObject body) {
-        JSONObject error = body.optJSONObject("error");
-        return error == null ? body.optString("code", "") : error.optString("code", body.optString("code", ""));
-    }
-
-    private static int number(Matcher match, int group) {
-        return Integer.parseInt(match.group(group));
+        return WorkBuddyFailure.errorCode(body);
     }
 
     synchronized long active(String key, long now) {

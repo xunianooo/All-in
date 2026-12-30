@@ -40,8 +40,8 @@ public class TraeV5OfflineTest {
         ok("你好".equals(b1.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0).getString("text_content")));
         JSONObject a1 = b1.getJSONObject("run_context").getJSONObject("agent");
         ok("solo_agent_remote".equals(a1.getString("agent_type")) && "Doubao-Seed-Code".equals(a1.getString("config_name")));
-        ok("solo_agent_lite".equals(TraeV5.agentType("Kimi-K2")));
-        ok("solo_agent_lite".equals(TraeV5.agentType("qwen4-max")));
+        ok("solo_agent_remote".equals(TraeV5.agentType("Kimi-K2")));
+        ok("solo_agent_remote".equals(TraeV5.agentType("qwen4-max")));
         TraeV5.Prepared po = TraeV5.prepare(simple, account, "qwen4-max", "qwen4-max", "solo_agent_remote");
         ok("solo_agent_remote".equals(po.body.getJSONObject("run_context").getJSONObject("agent").getString("agent_type")));
         // -max variant: config_name is the base model + mode_type 2
@@ -62,7 +62,8 @@ public class TraeV5OfflineTest {
         TraeV5.Prepared p2 = TraeV5.prepare(multi, account, "Kimi-K2", "");
         JSONObject rc = p2.body.getJSONObject("run_context");
         JSONArray rules = rc.getJSONObject("base_render_context").getJSONArray("raw_rules");
-        ok(rules.length()==1 && "SYS".equals(rules.getJSONObject(0).getString("content")));
+        ok(rules.length()==2 && "SYS".equals(rules.getJSONObject(0).getString("content"))
+                && "TOOL_ROUTING.md".equals(rules.getJSONObject(1).getString("file_path")));
         JSONObject caps = rc.getJSONObject("capabilities");
         ok(caps.getJSONArray("available_tool_list").length()==3);
         ok("mcp_codex_get_weather".equals(caps.getJSONArray("available_tool_list").getString(0)));

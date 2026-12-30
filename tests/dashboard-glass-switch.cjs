@@ -17,7 +17,7 @@ const providerRendering = piece('    function providerCounts(', '    const provi
 const providers = JSON.parse(fs.readFileSync(path.join(__dirname, '../app/src/main/assets/default_config.json'), 'utf8')).providers
   .map(({id, name}, index) => ({id, name, enabled: index % 2 === 0, accounts: [{token: 'fixture'}]}));
 const controls = source.match(/<input[^>]*class="glass-switch"[^>]*>/g);
-assert.equal(controls.length, 9);
+assert.equal(controls.length, 10);
 const scenario = `
   Element.prototype.setPointerCapture = () => {};
   let pending = new Map(), identifier = 0, clock = 0;
@@ -54,7 +54,7 @@ function exercise() {
     Math.abs(center() - (checked ? 32 : 14)) < .1 && trackColor() === Number(checked);
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   try {
-    check(document.querySelectorAll('.glass-switch-shell').length === 9, 'switch coverage');
+    check(document.querySelectorAll('.glass-switch-shell').length === 10, 'switch coverage');
     check(isResting(false), 'initial closed appearance');
     pointer('pointerdown', 14); advance(32);
     if (!reduce) {

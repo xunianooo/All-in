@@ -47,11 +47,8 @@ final class WorkBuddyAutoTask {
     private static final String MARKET_EXPERT_LIST_PATH = "/portal/operation-platform/market/expert/list";
     private static final String CHAT_COMPLETIONS_PATH = "/v2/chat/completions";
 
-    private static final String DESKTOP_VERSION_CN = WorkBuddyPolicy.CN_APP;
     private static final String DESKTOP_COMMIT_CN = "ecace0f7028166695994300182295329b8b95449";
     private static final long DESKTOP_RELEASE_DATE_CN = 1794502169764L;
-    private static final String DESKTOP_UA_CN = WorkBuddyPolicy.agent(false);
-    private static final String DESKTOP_CLIENT_PLATFORM = WorkBuddyPolicy.CLIENT_PLATFORM;
     private static final String DESKTOP_CLIENT_PRODUCT = "WorkBuddy";
     private static final String MP_PLATFORM = "miniprogram";
     private static final String LIGHTHOUSE_EXPERT_ID = "ex_2cvvUZQhDyeJ";
@@ -337,8 +334,18 @@ final class WorkBuddyAutoTask {
             return n.isEmpty() ? account.optString("name", "").trim() : n;
         }
 
+        private boolean cnLinux() { return WorkBuddyPolicy.CN_LINUX_IDENTITY; }
+        private String desktopUa() { return cnLinux() ? WorkBuddyPolicy.CN_LINUX_UA : WorkBuddyPolicy.agent(false); }
+        private String desktopVersion() { return cnLinux() ? WorkBuddyPolicy.CN_LINUX_APP : WorkBuddyPolicy.CN_APP; }
+        private String desktopPlatform() { return cnLinux() ? "linux" : WorkBuddyPolicy.CLIENT_PLATFORM; }
+        private String desktopOrigin() { return cnLinux() ? "https://" + WorkBuddyPolicy.CN_LINUX_HOST : ORIGIN_CHAT; }
+        private void putDeviceError(HttpURLConnection conn) {
+            if (cnLinux()) conn.setRequestProperty("X-Device-Token-Error", WorkBuddyPolicy.CN_LINUX_DEVICE_ERROR);
+        }
+
         private String domainOf(JSONObject account) {
             String d = account == null ? "" : account.optString("domain", "").trim();
+            if (cnLinux()) return WorkBuddyPolicy.CN_LINUX_HOST;
             return d.isEmpty() ? "copilot.tencent.com" : d;
         }
 
@@ -349,15 +356,16 @@ final class WorkBuddyAutoTask {
             conn.setRequestProperty("Accept", "application/json, text/plain, */*");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Accept-Encoding", "identity");
-            conn.setRequestProperty("User-Agent", DESKTOP_UA_CN);
+            conn.setRequestProperty("User-Agent", desktopUa());
             conn.setRequestProperty("X-Product", "SaaS");
             conn.setRequestProperty("X-Domain", domainOf(account));
             if (!uid.isEmpty()) conn.setRequestProperty("X-User-Id", uid);
             if (mp) {
                 conn.setRequestProperty("X-Client-Platform", MP_PLATFORM);
             } else {
-                conn.setRequestProperty("X-Client-Version", DESKTOP_VERSION_CN);
-                conn.setRequestProperty("X-Client-Platform", DESKTOP_CLIENT_PLATFORM);
+                putDeviceError(conn);
+                conn.setRequestProperty("X-Client-Version", desktopVersion());
+                conn.setRequestProperty("X-Client-Platform", desktopPlatform());
                 conn.setRequestProperty("X-Client-Product", DESKTOP_CLIENT_PRODUCT);
             }
         }
@@ -445,7 +453,7 @@ final class WorkBuddyAutoTask {
         }
 
         List<JSONObject> listTasks(JSONObject account, boolean mp) throws IOException {
-            HttpURLConnection conn = openChecked(ORIGIN_CHAT + TASKS_LIST_PATH);
+            HttpURLConnection conn = openChecked((mp ? ORIGIN_CHAT : desktopOrigin()) + TASKS_LIST_PATH);
             applyBillingHeaders(conn, account, mp);
             JSONObject env = doJson(conn, "GET", null, 10000);
             JSONObject data = env.optJSONObject("data");
@@ -481,7 +489,7 @@ final class WorkBuddyAutoTask {
             JSONArray arr = new JSONArray();
             for (String c : codes) arr.put(c);
             byte[] payload = new JSONObject().put("task_codes", arr).toString().getBytes(StandardCharsets.UTF_8);
-            HttpURLConnection conn = openCheckedForWrite(ORIGIN_CHAT + TASKS_ACCEPT_PATH);
+            HttpURLConnection conn = openCheckedForWrite((mp ? ORIGIN_CHAT : desktopOrigin()) + TASKS_ACCEPT_PATH);
             applyBillingHeaders(conn, account, mp);
             doJson(conn, "POST", payload, 10000);
         }
@@ -498,7 +506,8 @@ final class WorkBuddyAutoTask {
             conn.setRequestProperty("Origin", ORIGIN_WEB);
             conn.setRequestProperty("Referer", ORIGIN_WEB + "/profile/growth-center");
             conn.setRequestProperty("x-client-platform", "web");
-            conn.setRequestProperty("User-Agent", DESKTOP_UA_CN);
+            conn.setRequestProperty("User-Agent", desktopUa());
+            putDeviceError(conn);
             conn.setRequestProperty("X-Domain", domainOf(account));
             if (!uid.isEmpty()) conn.setRequestProperty("X-User-Id", uid);
             JSONObject env = doJson(conn, "POST", "{}".getBytes(StandardCharsets.UTF_8), 10000);
@@ -603,18 +612,19 @@ final class WorkBuddyAutoTask {
                 arr.put(merged);
             }
             byte[] payload = arr.toString().getBytes(StandardCharsets.UTF_8);
-            HttpURLConnection conn = openCheckedForWrite(ORIGIN_CHAT + REPORT_PATH);
+            HttpURLConnection conn = openCheckedForWrite(desktopOrigin() + REPORT_PATH);
             String key = tokenOf(account);
             String uid = uidOf(account);
             conn.setRequestProperty("Authorization", "Bearer " + key);
             conn.setRequestProperty("Accept", "application/json, text/plain, */*");
             conn.setRequestProperty("Content-Type", "application/json;charset=UTF-8");
             conn.setRequestProperty("Accept-Encoding", "identity");
-            conn.setRequestProperty("User-Agent", DESKTOP_UA_CN);
+            conn.setRequestProperty("User-Agent", desktopUa());
             conn.setRequestProperty("X-Domain", domainOf(account));
             conn.setRequestProperty("X-Product", "SaaS");
-            conn.setRequestProperty("X-Client-Version", DESKTOP_VERSION_CN);
-            conn.setRequestProperty("X-Client-Platform", DESKTOP_CLIENT_PLATFORM);
+            conn.setRequestProperty("X-Client-Version", desktopVersion());
+            conn.setRequestProperty("X-Client-Platform", desktopPlatform());
+            putDeviceError(conn);
             conn.setRequestProperty("X-Client-Product", DESKTOP_CLIENT_PRODUCT);
             conn.setRequestProperty("X-Request-ID", newHex32());
             if (!uid.isEmpty()) conn.setRequestProperty("X-User-Id", uid);
@@ -668,10 +678,10 @@ final class WorkBuddyAutoTask {
                     .put("pageURL", pageUrl)
                     .put("elementId", elementId)
                     .put("elementName", elementName)
-                    .put("os", "Win32")
+                    .put("os", cnLinux() ? "Linux" : "Win32")
                     .put("arch", "")
                     .put("osVersion", "10.0")
-                    .put("userAgent", DESKTOP_UA_CN)
+                    .put("userAgent", desktopUa())
                     .put("machineId", deriveHex36(uid, "webmachine"))
                     .put("userId", uid)
                     .put("userNickname", nicknameOf(account))
@@ -682,7 +692,8 @@ final class WorkBuddyAutoTask {
             conn.setRequestProperty("Accept", "application/json, text/plain, */*");
             conn.setRequestProperty("Content-Type", "application/json;charset=UTF-8");
             conn.setRequestProperty("Accept-Encoding", "identity");
-            conn.setRequestProperty("User-Agent", DESKTOP_UA_CN);
+            conn.setRequestProperty("User-Agent", desktopUa());
+            putDeviceError(conn);
             conn.setRequestProperty("X-Request-ID", newHex32());
             conn.setRequestProperty("X-Product", "SaaS");
             conn.setRequestProperty("X-Domain", "www.workbuddy.cn");
@@ -742,17 +753,18 @@ final class WorkBuddyAutoTask {
                 reqBody.put("expert_type", expertType);
             }
             byte[] payload = reqBody.toString().getBytes(StandardCharsets.UTF_8);
-            HttpURLConnection conn = openChecked(ORIGIN_CHAT + MARKET_EXPERT_LIST_PATH);
+            HttpURLConnection conn = openChecked(desktopOrigin() + MARKET_EXPERT_LIST_PATH);
             String uid = uidOf(account);
             conn.setRequestProperty("Authorization", "Bearer " + tokenOf(account));
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Accept-Encoding", "identity");
-            conn.setRequestProperty("User-Agent", DESKTOP_UA_CN);
+            conn.setRequestProperty("User-Agent", desktopUa());
             conn.setRequestProperty("X-Domain", domainOf(account));
             conn.setRequestProperty("X-Product", "SaaS");
-            conn.setRequestProperty("X-Client-Version", DESKTOP_VERSION_CN);
-            conn.setRequestProperty("X-Client-Platform", DESKTOP_CLIENT_PLATFORM);
+            conn.setRequestProperty("X-Client-Version", desktopVersion());
+            conn.setRequestProperty("X-Client-Platform", desktopPlatform());
+            putDeviceError(conn);
             conn.setRequestProperty("X-Client-Product", DESKTOP_CLIENT_PRODUCT);
             if (!uid.isEmpty()) conn.setRequestProperty("X-User-Id", uid);
             JSONObject env = doJson(conn, "POST", payload, 10000, false);
@@ -794,7 +806,8 @@ final class WorkBuddyAutoTask {
                     .put("stream", true)
                     .put("stream_options", new JSONObject().put("include_usage", true));
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-            String url = ORIGIN_CHAT + CHAT_COMPLETIONS_PATH;
+            String url = (WorkBuddyPolicy.CN_LINUX_IDENTITY
+                    ? "https://" + WorkBuddyPolicy.CN_LINUX_HOST : ORIGIN_CHAT) + CHAT_COMPLETIONS_PATH;
             Map<String, String> headers = WorkBuddyPolicy.headers(
                     "workbuddy", url, tokenOf(account), account, conversationId, null, body);
             if (headers.isEmpty()) throw new IOException("无法构造对话鉴权头");
@@ -892,13 +905,13 @@ final class WorkBuddyAutoTask {
                     .put("commit", DESKTOP_COMMIT_CN)
                     .put("ideName", "WorkBuddy")
                     .put("ideType", "WorkBuddy")
-                    .put("ideVersion", DESKTOP_VERSION_CN)
+                    .put("ideVersion", desktopVersion())
                     .put("machineId", deriveHex36(uid, "machine"))
                     .put("sessionId", deriveHex36(uid, "session"))
                     .put("qimei36", deriveHex36(uid, "qimei"))
                     .put("extName", "workbuddy-desktop")
-                    .put("extVersion", WorkBuddyPolicy.CN_CLI)
-                    .put("os", "win32")
+                    .put("extVersion", cnLinux() ? WorkBuddyPolicy.CN_LINUX_CLI : WorkBuddyPolicy.CN_CLI)
+                    .put("os", cnLinux() ? "linux" : "win32")
                     .put("arch", "x64")
                     .put("osVersion", "10.0.28000")
                     .put("cpuModel", "11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz")

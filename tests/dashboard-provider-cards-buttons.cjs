@@ -694,8 +694,8 @@ const driverScript = `<pre id="test-result" hidden>WAIT</pre>
       check(getComputedStyle(r).borderTopWidth === '0px', 'priv row #' + idx + ' zero border');
     });
     const privTab = document.getElementById('tab-privacy');
-    const privSwitches = Array.from(privTab.querySelectorAll('input.glass-switch'));
-    check(privSwitches.length === 7, 'expected 7 glass-switches in privacy tab, got ' + privSwitches.length);
+    const privSwitches = Array.from(privTab.querySelectorAll('input.glass-switch')).filter((sw) => sw.id !== 'capture-enabled');
+    check(privSwitches.length === 7, 'expected 7 privacy API glass-switches in privacy tab, got ' + privSwitches.length);
     for (const sw of privSwitches) {
       const beforePriv = state.fetches.length;
       const prevVal = sw.checked;
@@ -704,6 +704,16 @@ const driverScript = `<pre id="test-result" hidden>WAIT</pre>
       const req = state.fetches.slice(beforePriv).find((f) => f.url === '/api/privacy' && f.method === 'POST');
       check(req && req.body && req.body.privacy, 'privacy switch ' + sw.id + ' did not trigger POST /api/privacy');
       check(sw.checked === !prevVal, 'privacy switch ' + sw.id + ' state did not flip');
+    }
+    // Local upstream capture switch talks to its own endpoint, not /api/privacy
+    const capSw = document.getElementById('capture-enabled');
+    check(!!capSw, 'capture switch present in privacy tab');
+    if (capSw) {
+      const beforeCap = state.fetches.length;
+      capSw.click();
+      await sleep(35);
+      const capReq = state.fetches.slice(beforeCap).find((f) => f.url === '/api/privacy/capture' && f.method === 'POST');
+      check(capReq, 'capture switch triggers POST /api/workbuddy-capture');
     }
     // Re-enable master switch and verify shield reflects enabled
     const masterSw = document.getElementById('privacy-enabled');

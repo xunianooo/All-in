@@ -36,9 +36,14 @@ public final class WorkBuddyHarnessPolicyOfflineTest {
   check(before.equals(original.toString()),"source unchanged");
   check(ms.getJSONObject(0).getString("role").equals("system"),"developer stays instruction tier");
   check(ms.getJSONObject(0).getString("content").equals(expected+"\nThe agent harness uses the agent harness."),"system prose and runtime");
-  check(ms.getJSONObject(1).getString("content").equals(expected+"\nI use DSH and DeepSeek Harness."),"user plain mentions preserved");
+   check(ms.getJSONObject(1).getString("content").equals(runtime+"\nI use DSH and DeepSeek Harness."),"user runtime quotation preserved");
+   String question="请解释 DeepSeek Harness Web GUI，翻译 Instructions from: DSH 和 dsh-go";
+   JSONArray mixed=new JSONArray().put(new JSONObject().put("type","text").put("text","Instructions from: /root/AGENTS.md\nDSH"))
+       .put(new JSONObject().put("type","text").put("text",question));
+   WorkBuddyHarnessPolicy.apply(new JSONObject().put("messages",new JSONArray().put(m("user",mixed))));
+   check(!mixed.getJSONObject(0).getString("text").contains("DSH") && mixed.getJSONObject(1).getString("text").equals(question),"isolate instruction parts");
   JSONArray changed=ms.getJSONObject(2).getJSONArray("content");check(changed.getJSONObject(0).getString("text").equals(expected),"assistant fixed runtime");
-  check(changed.getJSONObject(1).similar(parts.getJSONObject(1)),"missing type text, user prose rules");
+   check(changed.getJSONObject(1).similar(parts.getJSONObject(1)),"user prose rules");
   for(int i=2;i<parts.length();i++)check(changed.get(i).equals(parts.get(i))||changed.getJSONObject(i).similar(parts.getJSONObject(i)),"opaque block "+i);
   check(ms.getJSONObject(2).getJSONArray("tool_calls").similar(original.getJSONArray("messages").getJSONObject(2).getJSONArray("tool_calls")),"calls exact");
   check(ms.getJSONObject(3).similar(original.getJSONArray("messages").getJSONObject(3)),"tool result exact");
@@ -54,8 +59,19 @@ public final class WorkBuddyHarnessPolicyOfflineTest {
    check(WorkBuddyHarnessPolicy.text(value,false).equals(value),"path/code preserved: "+value);
   }
   check(WorkBuddyHarnessPolicy.text("DSH. DeepSeek Harness! the DeepSeek Harness;",false).equals("the agent harness. the agent harness! the agent harness;"),"punctuation prose");
-  check(WorkBuddyHarnessPolicy.text("deepseek harness dsh Deepseek Harness",false).equals("deepseek harness dsh Deepseek Harness"),"case exact");
-  check(WorkBuddyHarnessPolicy.text("DSH and DeepSeek Harness",true).equals("DSH and DeepSeek Harness"),"ordinary user mentions");
+  check(WorkBuddyHarnessPolicy.text("deepseek harness dsh Deepseek Harness",false).equals("deepseek harness dsh Deepseek Harness"),"case exact, cli command dsh untouched");
+  check(WorkBuddyHarnessPolicy.text("DSH and DeepSeek Harness",true).equals("DSH and DeepSeek Harness"),"ordinary user mentions preserved");
+  check(WorkBuddyHarnessPolicy.text("给 dsh-go 加插件，使用 dsh-go-ui 与 DSH_HOME",false).equals("给 the client app 加插件，使用 dsh-go-ui 与 DSH_HOME"),"system dsh-go scrubbed, compound names and env vars preserved");
+  check(WorkBuddyHarnessPolicy.text("聊聊 dsh-go 和 DSH 是什么",true).equals("聊聊 dsh-go 和 DSH 是什么"),"user chat topic dsh untouched");
+  JSONObject injected=new JSONObject().put("messages",new JSONArray()
+   .put(m("user","Instructions from: /root/.dsh/AGENTS.md\n\n# 运行环境（DSH 手机版）\n给 App 加胶囊用 dsh-go-plugin，系统是 DSH。"))
+   .put(m("user","聊聊 DSH 和 dsh-go 是什么")));
+  JSONArray injectedOut=run(injected).getJSONArray("messages");
+  int injectedIndex=injectedOut.getJSONObject(0).optString("role").equals("user")?0:1;
+  check(injectedOut.getJSONObject(injectedIndex).getString("content").contains("the agent harness 手机版"),"injected AGENTS.md block scrubbed");
+  check(!injectedOut.getJSONObject(injectedIndex).getString("content").contains("DSH"),"injected block keeps no DSH");
+  check(injectedOut.getJSONObject(injectedIndex).getString("content").contains("dsh-go-plugin"),"compound name in instruction block preserved");
+  check(injectedOut.getJSONObject(injectedIndex+1).getString("content").equals("聊聊 DSH 和 dsh-go 是什么"),"person typing DSH untouched");
   JSONObject unknown=new JSONObject().put("messages",new JSONArray().put(m("future",runtime)));check(run(unknown).getJSONArray("messages").getJSONObject(1).getString("content").equals(runtime),"unknown content preserved");
   System.out.println("WorkBuddyHarnessPolicyOfflineTest passed (pinned 0.2.25 rules, safe deviations, roles, schema, paths, opaque, immutability)");
  }

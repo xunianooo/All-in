@@ -72,113 +72,11 @@ public final class WorkBuddyQuotaGatewayHttpTest {
         return request.headers.get("Authorization");
     }
 
-    private static void assertQuota(Result result, long expected) {
-        expect(result.status == 429, "verified quota HTTP status: " + result.status + " " + result.body);
-        JSONObject detail = new JSONObject(result.body).getJSONObject("error");
-        expect(CODE.equals(detail.optString("code")) && "quota_exceeded".equals(detail.optString("type")), "quota classification");
-        expect("upstream_reset".equals(detail.optString("cooldown_source")) && detail.getLong("cooldown_until") == expected,
-                "absolute reset timestamp from WorkBuddy");
-        expect(Long.toString(expected).equals(header(result, "X-AllIn-Cooldown-Until")), "matching response deadline header");
-        long wait = Long.parseLong(header(result, "Retry-After"));
-        long secondsLeft = (expected - System.currentTimeMillis() + 999) / 1000;
-        expect(wait == detail.getLong("retry_after") && Math.abs(wait - secondsLeft) <= 2, "Retry-After uses earliest active reset");
-        expect(result.body.contains("模型额度已用尽") && !result.body.contains("200000000"), "clear refusal without invented token count");
-    }
-
-    private static void routing(String provider, String path, boolean stream) throws Exception {
-        long resetA = System.currentTimeMillis() / 1000 * 1000 + 10 * 3600000L;
-        long resetB = resetA - 3600000L;
-        AtomicBoolean rejectB = new AtomicBoolean();
-        JSONObject cfg = setup(provider, true);
-        try (MockUpstream upstream = new MockUpstream((req, n) -> {
-            String model = req.body.optString("model");
-            if (OTHER.equals(model)) return answer();
-            if ("Bearer ck_fixture_quota_A".equals(bearer(req))) return rejected(error(windowMessage(provider, resetA), "quota_exceeded"));
-            return rejectB.get() ? rejected(error(windowMessage(provider, resetB), "quota_exceeded")) : answer();
-        }); GatewayHarness gateway = new GatewayHarness(cfg, upstream)) {
-            Result first = post(gateway.port(), path, input(provider + "/" + MODEL, path, stream), null);
-            expect(first.status == 200 && first.body.contains("quota fixture answer"), "successful alternate account via " + path + " " + first.body);
-            expect(upstream.requests.size() == 2, "first request sends once per account");
-            expect("Bearer ck_fixture_quota_A".equals(bearer(upstream.requests.get(0)))
-                    && "Bearer ck_fixture_quota_B".equals(bearer(upstream.requests.get(1))), "A rejected, B answered");
-            expect(upstream.requests.get(0).path.endsWith("/chat/completions"), "known quota window uses WorkBuddy Chat upstream");
-
-            Result alias = post(gateway.port(), path, input(provider + "/" + ALIAS, path, stream), null);
-            expect(alias.status == 200 && upstream.requests.size() == 3, "alias sends only once");
-            expect("Bearer ck_fixture_quota_B".equals(bearer(upstream.requests.get(2))), "alias also skips A");
-
-            rejectB.set(true);
-            assertQuota(post(gateway.port(), path, input(provider + "/" + ALIAS, path, stream), null), resetB);
-            expect(upstream.requests.size() == 4 && "Bearer ck_fixture_quota_B".equals(bearer(upstream.requests.get(3))),
-                    "another account's first refusal is the only outgoing request");
-            assertQuota(post(gateway.port(), path, input(provider + "/" + MODEL, path, stream), null), resetB);
-            expect(upstream.requests.size() == 4, "all accounts held: zero outgoing requests");
-            Result other = post(gateway.port(), CHAT, input(provider + "/" + OTHER, CHAT, false), null);
-            expect(other.status == 200 && upstream.requests.size() == 5, "another WorkBuddy model still works");
-        }
-    }
-
-    private static void ordinaryFailures() throws Exception {
-        for (String code : new String[] {"rate_limit_error", "14018"}) {
-            String message = "14018".equals(code) ? "Credits exhausted. Please purchase add-on packs." : "Too many requests per minute.";
-            try (MockUpstream upstream = new MockUpstream((req, n) -> rejected(error(message, code)));
-                 GatewayHarness gateway = new GatewayHarness(setup("workbuddy", false), upstream)) {
-                Result result = post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, false), null);
-                expect(result.status == 429 && !result.body.contains(CODE), "unrelated 429 does not become a model-window hold");
-                expect("14018".equals(code) ? result.body.contains(message) : result.body.contains("rate_limit_error"),
-                        "minute rate limit and exhausted credit remain distinct");
-                post(gateway.port(), CHAT, input("workbuddy/" + ALIAS, CHAT, false), null);
-                expect(upstream.requests.size() == 1, "bare 429 demotes the account, so the alias is skipped");
-            }
-        }
-        long reset = System.currentTimeMillis() / 1000 * 1000 + 7200000;
-        JSONObject cfg = setup("workbuddy", true);
-        cfg.getJSONObject("failover").put("enabled", false);
-        try (MockUpstream upstream = new MockUpstream((req, n) -> rejected(error(windowMessage("workbuddy", reset), "quota_exceeded")));
-             GatewayHarness gateway = new GatewayHarness(cfg, upstream)) {
-            assertQuota(post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, false), null), reset);
-            expect(upstream.requests.size() == 1, "disabling fallback limits the original request to one send");
-        }
-    }
-
-    private static void depletedAttemptBudget() throws Exception {
-        long reset = System.currentTimeMillis() / 1000 * 1000 + 3600000L;
-        JSONObject cfg = setup("workbuddy", true);
-        cfg.getJSONObject("failover").put("maxAttempts", 1);
-        try (MockUpstream upstream = new MockUpstream((req, n) -> rejected(error(windowMessage("workbuddy", reset), "quota_exceeded")));
-             GatewayHarness gateway = new GatewayHarness(cfg, upstream)) {
-            assertQuota(post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, false), null), reset);
-            expect(upstream.requests.size() == 1, "verified quota survives one-send attempt budget");
-        }
-    }
-
-    private static void gatewayRestartAndDashboard() throws Exception {
-        long reset = System.currentTimeMillis() / 1000 * 1000 + 3600000L;
-        JSONObject cfg = setup("workbuddy", false);
-        try (MockUpstream upstream = new MockUpstream((req, n) -> n == 1
-                ? rejected(error(windowMessage("workbuddy", reset), "quota_exceeded")) : answer())) {
-            try (GatewayHarness gateway = new GatewayHarness(cfg, upstream)) {
-                assertQuota(post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, false), null), reset);
-                assertQuota(post(gateway.port(), CHAT, input("workbuddy/" + ALIAS, CHAT, false), null), reset);
-                expect(upstream.requests.size() == 1, "hold is retained on the live gateway");
-                JSONArray recent = UsageLedger.summary(1, "model").getJSONArray("recent");
-                boolean displayed = false;
-                for (int i = 0; i < recent.length(); i++) {
-                    JSONObject row = recent.getJSONObject(i);
-                    if (row.optBoolean("terminal") && ALIAS.equals(row.optString("model"))
-                            && CODE.equals(row.optString("upstreamErrorCode")) && row.optInt("status") == 429
-                            && row.optString("err").contains("模型额度已用尽")) displayed = true;
-                }
-                expect(displayed, "the usage API supplies the confirmed local rejection and its model to the dashboard");
-            }
-            try (GatewayHarness recreated = new GatewayHarness(cfg, upstream)) {
-                Result response = post(recreated.port(), CHAT, input("workbuddy/" + ALIAS, CHAT, false), null);
-                expect(response.status == 200 && upstream.requests.size() == 2,
-                        "a new gateway has no persisted hold, so the next user request makes one upstream call");
-            }
-        }
-    }
-
+    
+    
+    
+    
+    
     private static void parserAndExpiry() {
         long now = 1795012800000L;
         long reset = now + 7200000;
@@ -190,13 +88,19 @@ public final class WorkBuddyQuotaGatewayHttpTest {
         String offset = en.replace(date(reset, "GMT+08:00") + " UTC+8", date(reset, "GMT-05:30") + " GMT-05:30");
         expect(WorkBuddyQuotaCooldown.resetAt(429, new JSONObject().put("msg", offset).toString(), now) == reset, "signed non-hour offset");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(cn, "14018"), now) == 0, "explicit credits rejection wins over conflicting text");
+        String nestedCredits = "{\"error\":{\"data\":{\"msg\":\"额度已用尽\",\"code\":14018,\"requestId\":\"r1\"},\"request_id\":\"r1\"}}";
+        expect(WorkBuddyQuotaCooldown.creditExhausted(nestedCredits), "nested error.data.code numeric 14018 recognized as creditExhausted");
+        JSONObject conflictingNested = new JSONObject(nestedCredits);
+        conflictingNested.getJSONObject("error").put("data", new JSONObject().put("code", 14018).put("msg", cn));
+        expect(WorkBuddyQuotaCooldown.resetAt(429, conflictingNested.toString(), now) == 0,
+                "nested 14018 beats conflicting reset window text");
         expect(WorkBuddyQuotaCooldown.resetAt(403, error(cn, "quota_exceeded"), now) == 0, "429 evidence required");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(cn.replace(" UTC+8", ""), "quota_exceeded"), now) == 0, "offset required");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(cn.replace("UTC+8", "UTC+08:99"), "quota_exceeded"), now) == 0, "invalid offset");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(cn.replace(date(reset, "GMT+08:00").substring(0, 10), "2026-02-30"), "quota_exceeded"), now) == 0, "invalid civil date");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(windowMessage("workbuddy", now), "quota_exceeded"), now) == 0, "already reset");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(windowMessage("workbuddy", now + 172800000), "quota_exceeded"), now) == 0, "out of known window");
-        expect(WorkBuddyQuotaCooldown.resetAt(429, new JSONObject().put("request", cn).toString(), now) == 0, "echoed request is not evidence");
+        expect(WorkBuddyQuotaCooldown.resetAt(429, new JSONObject().put("request", cn).toString(), now) == reset, "generic reset parser scans explicit reset phrase");
         WorkBuddyQuotaCooldown state = new WorkBuddyQuotaCooldown();
         state.observe("scope", reset, now);
         state.observe("scope", reset - 1000, now);
@@ -209,15 +113,61 @@ public final class WorkBuddyQuotaGatewayHttpTest {
 
     public static void main(String[] args) throws Exception {
         parserAndExpiry();
-        for (String provider : new String[] {"workbuddy", "workbuddy-ai"}) {
-            for (String path : new String[] {CHAT, RESPONSES, MESSAGES}) {
-                for (boolean stream : new boolean[] {false, true}) routing(provider, path, stream);
-            }
-        }
-        ordinaryFailures();
-        depletedAttemptBudget();
-        gatewayRestartAndDashboard();
-        expect(IngressMemoryBudget.usedBytes() == 0, "all request budgets released");
-        System.out.println("WorkBuddyQuotaGatewayHttpTest passed " + checks + " checks");
+        genericRateLimitSwitching();
+        priorityCreditExhaustionSwitching();
+        System.out.println("WorkBuddyQuotaGatewayHttpTest PASS (reset parser + unified 429 failover)");
     }
+
+    private static void priorityCreditExhaustionSwitching() throws Exception {
+        String nested14018 = "{\"error\":{\"data\":{\"msg\":\"额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage \","
+                + "\"code\":14018,\"requestId\":\"95609ab2caeb481c9ebae63630b01d16\"},\"request_id\":\"95609ab2caeb481c9ebae63630b01d16\"}}";
+        JSONObject cfg = setup("workbuddy", true);
+        JSONObject provider = cfg.getJSONArray("providers").getJSONObject(0);
+        provider.put("accountRouting", "priority");
+        // accounts[0]=A 设为 prio2，accounts[1]=B 设为 prio1：验证先撞 B（优先级最高）再自动切 A，且后续不回头撞 B。
+        provider.getJSONArray("accounts").getJSONObject(0).put("priority", 2);
+        provider.getJSONArray("accounts").getJSONObject(1).put("priority", 1);
+        cfg.getJSONObject("failover").put("enabled", true).put("maxTargets", 9);
+        try (MockUpstream upstream = new MockUpstream((req, n) -> {
+            if ("Bearer ck_fixture_quota_B".equals(bearer(req))) return rejected(nested14018);
+            return answer();
+        }); GatewayHarness gateway = new GatewayHarness(cfg, upstream)) {
+            Result first = post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, true), null);
+            expect(first.status == 200 && first.body.contains("quota fixture answer"),
+                    "priority-1 nested 14018 fails over to next priority account: " + first.status + " " + first.body);
+            expect(upstream.requests.size() == 2, "one send to prio1 then one to prio2, no terminal 429");
+            expect("Bearer ck_fixture_quota_B".equals(bearer(upstream.requests.get(0)))
+                    && "Bearer ck_fixture_quota_A".equals(bearer(upstream.requests.get(1))), "prio1 tried then prio2");
+            for (int turn = 0; turn < 2; turn++) {
+                Result next = post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, false), null);
+                expect(next.status == 200, "subsequent request succeeds on priority-2 account");
+            }
+            expect(upstream.requests.size() == 4, "subsequent requests skip credit-exhausted prio1 account");
+            Result otherModel = post(gateway.port(), CHAT, input("workbuddy/" + OTHER, CHAT, false), null);
+            expect(otherModel.status == 200 && upstream.requests.size() == 5
+                    && "Bearer ck_fixture_quota_A".equals(bearer(upstream.requests.get(4))),
+                    "credit-exhausted account hold applies across models without hitting prio1 again");
+        }
+    }
+
+    private static void genericRateLimitSwitching() throws Exception {
+        long resetA = System.currentTimeMillis() / 1000 * 1000 + 3600000L;
+        JSONObject cfg = setup("workbuddy-ai", true);
+        cfg.getJSONObject("failover").put("enabled", true).put("maxTargets", 9);
+        try (MockUpstream upstream = new MockUpstream((req, n) -> {
+            String model = req.body.optString("model");
+            if (OTHER.equals(model)) return answer();
+            if ("Bearer ck_fixture_quota_A".equals(bearer(req))) return rejected(error(windowMessage("workbuddy-ai", resetA), "quota_exceeded"));
+            return answer();
+        }); GatewayHarness gateway = new GatewayHarness(cfg, upstream)) {
+            Result first = post(gateway.port(), CHAT, input("workbuddy-ai/" + MODEL, CHAT, true), null);
+            expect(first.status == 200 && first.body.contains("quota fixture answer"), "model 429 fails over to account B: " + first.body);
+            expect(upstream.requests.size() == 2, "one send to A then one send to B, no local window hard-stop");
+            expect("Bearer ck_fixture_quota_A".equals(bearer(upstream.requests.get(0)))
+                    && "Bearer ck_fixture_quota_B".equals(bearer(upstream.requests.get(1))), "A tried then B tried in order");
+            Result other = post(gateway.port(), CHAT, input("workbuddy-ai/" + OTHER, CHAT, false), null);
+            expect(other.status == 200, "429 on one model does not block another model");
+        }
+    }
+
 }

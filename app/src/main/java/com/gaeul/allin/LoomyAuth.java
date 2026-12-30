@@ -130,6 +130,35 @@ public final class LoomyAuth {
     }
 
     /** 构造 Loomy 2.0.0 聊天或生图请求所需的客户端指纹与链路追踪头（不影响账号域签名）。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String,String> LOOMY_LONE_CHATS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static String uuidOf(String s, String who) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(("loomy chat\0" + who + "\0" + s).getBytes(StandardCharsets.UTF_8));
+            byte[] b = Arrays.copyOf(d, 16);
+            b[6] = (byte) ((b[6] & 0x0f) | 0x40);
+            b[8] = (byte) ((b[8] & 0x3f) | 0x80);
+            StringBuilder h = new StringBuilder();
+            for (byte x : b) h.append(String.format(Locale.US, "%02x", x & 0xff));
+            String x = h.toString();
+            return x.substring(0,8)+"-"+x.substring(8,12)+"-"+x.substring(12,16)+"-"+x.substring(16,20)+"-"+x.substring(20);
+        } catch (Exception e) { return UUID.randomUUID().toString(); }
+    }
+    /** Loomy 2.0.2 聊天头：chatid 同一对话不变，msgid 每条回复新（与官方客户端一致）。 */
+    public static Map<String,String> chatHeaders(JSONObject account, String session) {
+        String who = account==null?"":account.optString("userId","").trim();
+        if (who.isEmpty() && account!=null) who = account.optString("uid","").trim();
+        if (who.isEmpty() && account!=null) who = account.optString("accountId","").trim();
+        if (who.isEmpty() && account!=null) who = account.optString("id","").trim();
+        if (who.isEmpty() && account!=null) who = account.optString("access","").trim();
+        String named = session==null?"":session.trim();
+        String chatid = !named.isEmpty() ? uuidOf(named, who)
+                : LOOMY_LONE_CHATS.computeIfAbsent(who, k -> UUID.randomUUID().toString());
+        Map<String,String> out = new LinkedHashMap<String,String>();
+        out.put("chatid", chatid);
+        out.put("msgid", UUID.randomUUID().toString());
+        return out;
+    }
+
     public static Map<String, String> clientHeaders(JSONObject account, boolean isImage) {
         Map<String, String> headers = new LinkedHashMap<String, String>();
         headers.put("X-Loomy-Client", "loomy-desktop/" + CLIENT_VERSION);

@@ -267,10 +267,14 @@ final class CheckinCenter implements AutoCloseable {
         return end>0 ? now<end : day(now).equals(record.optString("day"));
     }
 
-    private static boolean qoderBlocked(JSONObject record, JSONObject activity) {
+    private static boolean qoderBlocked(JSONObject record, JSONObject activity, long now) {
         if (record == null || !record.has("fenceId")) return false;
+        // 围栏只在当前领取窗口内有效；legacy_daily_checkin / pro_upgrade 是固定伪 ID，
+        // 过了 fenceEnd（如次日 00:00）后不能再按同名 campaignId 跨日锁死。
+        long fenceEnd = record.optLong("fenceEnd");
+        if (fenceEnd <= now) return false;
         return record.optString("fenceId").equals(activity.optString("campaignId"))
-                || activity.optLong("campaignStart") < record.optLong("fenceEnd");
+                || activity.optLong("campaignStart") < fenceEnd;
     }
 
     private void saveQoder(String key, JSONObject account, long epoch, JSONObject state) throws IOException {
@@ -308,7 +312,7 @@ final class CheckinCenter implements AutoCloseable {
                 if (previous != null && !fingerprint(account).equals(previous.optString("fingerprint"))) previous = null;
                 if (requestedCampaign != null && (previous == null || !"claimable".equals(previous.optString("outcome"))
                         || !requestedCampaign.equals(previous.optString("campaignId")) || !qoderVisible(previous,clock.now())
-                        || qoderBlocked(previous,previous))) throw new IllegalArgumentException("Refresh Qoder campaign first");
+                        || qoderBlocked(previous,previous,clock.now()))) throw new IllegalArgumentException("Refresh Qoder campaign first");
             }
             JSONObject status;
             try {
@@ -317,11 +321,12 @@ final class CheckinCenter implements AutoCloseable {
                 status = QoderCheckin.state("failed","Qoder CN 活动查询失败，请稍后再查");
             }
             String campaign = status.optString("campaignId");
-            boolean blocked = qoderBlocked(previous, status);
-            if (previous != null && previous.has("fenceId")) {
+            long nowMs = clock.now();
+            boolean blocked = qoderBlocked(previous, status, nowMs);
+            if (previous != null && previous.has("fenceId") && previous.optLong("fenceEnd") > nowMs) {
                 status.put("fenceId",previous.optString("fenceId")).put("fenceEnd",previous.optLong("fenceEnd"));
                 if (blocked && !"done".equals(status.optString("outcome"))) {
-                    if (confirmed(previous) && qoderVisible(previous,clock.now())) {
+                    if (confirmed(previous) && qoderVisible(previous,nowMs)) {
                         status = copy(previous).put("message","本轮已确认领取，保留此前的官方结果");
                     } else {
                         status.put("outcome","unknown").put("claimPossible",false).put("retryBlocked",true)

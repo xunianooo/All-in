@@ -47,10 +47,12 @@ public final class VendorPolicyGatewayHttpTest {
     static final String CHAT="{\"id\":\"x\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
     static final String ANTH="{\"id\":\"x\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
     static void workbuddy()throws Exception{for(String id:new String[]{"workbuddy","workbuddy-ai"})try(Upstream u=new Upstream((r,n)->new Reply(200,"text/event-stream",SSE))){String host=id.equals("workbuddy")?"https://copilot.tencent.com/v2":"https://www.workbuddy.ai/v2";JSONObject cfg=config(provider(id,"openai",host,"model"));try(Gateway g=new Gateway(cfg,u,true)){
-        Result r=post(g,"/v1/chat/completions",body(id+"/model",false));check(r.status==200,"workbuddy aggregated status "+id+" "+r.body);check(u.requests.size()==1,"one upstream "+id);Request sent=u.requests.get(0);check(sent.body.optBoolean("stream"),"forced upstream stream "+id);check(sent.path.equals("/v2/chat/completions"),"official path");String version=id.equals("workbuddy")?"5.13.2":"5.12.5";
+        Result r=post(g,"/v1/chat/completions",body(id+"/model",false));check(r.status==200,"workbuddy aggregated status "+id+" "+r.body);check(u.requests.size()==1,"one upstream "+id);Request sent=u.requests.get(0);check(sent.body.optBoolean("stream"),"forced upstream stream "+id);check(sent.path.equals("/v2/chat/completions"),"official path");boolean cn=id.equals("workbuddy");
+        String version=cn?"5.11.8":"5.12.5";
         check(version.equals(sent.headers.get("X-IDE-Version")),"APK IDE version");
-        check(WorkBuddyPolicy.agent(id.equals("workbuddy-ai")).equals(sent.headers.get("User-Agent")),"only package policy sets user-agent");
-        check("true".equals(sent.headers.get("X-Private-Data")) && "7.39.0".equals(sent.headers.get("X-Stainless-Package-Version")),"private ordinary model and current SDK");
+        check((cn?WorkBuddyPolicy.CN_LINUX_UA:WorkBuddyPolicy.agent(true)).equals(sent.headers.get("User-Agent")),"only package policy sets user-agent");
+        check((cn?"false":"true").equals(sent.headers.get("X-Private-Data")) && (cn?"6.25.0":"7.39.0").equals(sent.headers.get("X-Stainless-Package-Version")),"private ordinary model and current SDK");
+        if(cn)check("linux".equals(sent.headers.get("X-Client-Platform")) && sent.headers.get("X-Device-Token-Error")!=null,"CN Linux client identity");
         for(String model:new String[]{"custom:private","custom-local:private"}){
             Map<String,String> h=WorkBuddyPolicy.headers(id,host+"/chat/completions",KEY,null,null,null,new JSONObject().put("model",model));
             check(!h.isEmpty()&&!h.containsKey("X-Private-Data")&&!h.containsKey("X-Agent-Intent"),"custom model header isolation");

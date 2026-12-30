@@ -20,7 +20,7 @@ public class WorkBuddyPolicyOfflineTest {
     public static void main(String[] args) throws Exception {
         JSONObject a = new JSONObject().put("uid", "uid1").put("domain", "tenant");
         Map<String,String> x = h("workbuddy",CN,"ck_secret123",a,"session one", "r1");
-        check("ck_secret123".equals(x.get("X-API-Key")) && !x.containsKey("X-Domain"));
+        check("ck_secret123".equals(x.get("X-API-Key")));
         String id=x.get("X-Conversation-ID");
         check(id.equals(h("workbuddy",CN,"ck_secret123",a,"session one","r2").get("X-Conversation-ID")));
         check(!id.equals(h("workbuddy",CN,"ck_secret123",a,"session two","r1").get("X-Conversation-ID")));

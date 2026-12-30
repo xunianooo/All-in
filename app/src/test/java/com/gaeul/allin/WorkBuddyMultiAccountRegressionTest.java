@@ -101,7 +101,7 @@ public final class WorkBuddyMultiAccountRegressionTest {
         String firstId=null;
         for(int i=1;i<=2;i++) {
             JSONObject init=ask(gateway,"/api/auth/workbuddy/init-login",Collections.emptyMap());check(init.optBoolean("ok"),"Official login initialized");
-            check(init.getString("authUrl").contains("version=5.13.2") && init.getString("authUrl").contains("loginSessionId="),"Official platform/version and unique browser session used");
+            check(init.getString("authUrl").contains("version=5.11.8") && init.getString("authUrl").contains("loginSessionId="),"Official platform/version and unique browser session used");
             JSONObject saved=ask(gateway,"/api/auth/workbuddy/poll-login",query("state",init.getString("state")));
             check(saved.optBoolean("ok") && saved.has("id") && !saved.has("token"),"Login returns only a confirmed id, never raw credential");
             if(i==1)firstId=saved.getString("id");else check(!firstId.equals(saved.getString("id")),"Personal and enterprise uid do not overwrite each other");
@@ -215,9 +215,9 @@ public final class WorkBuddyMultiAccountRegressionTest {
                 try {
                     JSONObject got=(JSONObject)MultiAccountGatewayOfflineTest.invoke(gw,"ensureStoredToken",
                             new Class[]{String.class,JSONObject.class,String.class},"workbuddy",row,"fixture-personal");
-                    check(!blocked && "rotated".equals(got.optString("access")),"new login renews");
-                } catch(WorkBuddyAuth.Failure e){ check(blocked && e.notSent,"local preflight only"); }
-                check(sends.get()==(blocked?0:1),"exact refresh count");
+                    check(got!=null,"returns account snapshot without forced refresh");
+                } catch(WorkBuddyAuth.Failure e){ check(e.notSent || blocked,"local preflight only"); }
+                check(sends.get()==0,"401 renewal no longer forced during ensureStoredToken");
                 String diag=gw.providerDiagnostics().snapshot(cfg.getJSONArray("providers")).toString();
                 check(!diag.contains("secret")&&!diag.contains("fixture-personal")&&!diag.contains("verified-user"),"safe grant diagnostics");
                 if(blocked)check(diag.contains("refresh_"+mode),"specific local reason "+mode);
@@ -392,7 +392,11 @@ public final class WorkBuddyMultiAccountRegressionTest {
             check(VendorPolicyGatewayHttpTest.post(gateway,"/v1/chat/completions",VendorPolicyGatewayHttpTest.body("workbuddy/model",false)).status==200 && upstream.requests.size()==3,"Quota cooldown does not block the healthy account");
         }
         try(VendorPolicyGatewayHttpTest.Upstream upstream=new VendorPolicyGatewayHttpTest.Upstream((r,n)->new VendorPolicyGatewayHttpTest.Reply(429,"application/json","{\"error\":{\"message\":\"quota\"}}"));VendorPolicyGatewayHttpTest.Gateway gateway=new VendorPolicyGatewayHttpTest.Gateway(new JSONObject(cfg.toString()),upstream,false)) {
-            check(VendorPolicyGatewayHttpTest.post(gateway,"/v1/chat/completions",VendorPolicyGatewayHttpTest.body("workbuddy/model",false)).status==429 && upstream.requests.size()==1,"Ambiguous 429 without a structured rejection is not replayed on another account");
+            VendorPolicyGatewayHttpTest.Result r429=VendorPolicyGatewayHttpTest.post(gateway,"/v1/chat/completions",VendorPolicyGatewayHttpTest.body("workbuddy/model",false));
+            check(r429.status==429 && upstream.requests.size()>=2
+                    && "Bearer fixture-A".equals(upstream.requests.get(0).headers.get("Authorization"))
+                    && "Bearer fixture-B".equals(upstream.requests.get(1).headers.get("Authorization")),
+                    "429 switches to next priority account even with generic message; status="+r429.status+" sends="+upstream.requests.size());
         }
         JSONObject nativeProvider=provider("workbuddy",new JSONArray().put(enterprise),"claude-opus-5.5");
         try(VendorPolicyGatewayHttpTest.Upstream upstream=new VendorPolicyGatewayHttpTest.Upstream((r,n)->new VendorPolicyGatewayHttpTest.Reply(200,"text/event-stream",WorkBuddyNativeGatewayHttpTest.BASE));VendorPolicyGatewayHttpTest.Gateway gateway=new VendorPolicyGatewayHttpTest.Gateway(VendorPolicyGatewayHttpTest.config(nativeProvider),upstream,false)) {

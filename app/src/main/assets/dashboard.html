@@ -8293,8 +8293,125 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
           </div>
         </div>
       </details>
+      <div class="card" id="upstream-capture-card">
+        <div class="priv-card-head" style="margin-bottom:6px;">
+          <div class="priv-card-title">上游抓包（本地调试）</div>
+          <input type="checkbox" role="switch" id="capture-enabled" class="glass-switch" onchange="toggleUpstreamCapture()">
+        </div>
+        <div class="priv-sub-note" style="line-height:1.6;margin-bottom:10px;">
+          仅记录 WorkBuddy 最终发出的 JSON 与请求头（已自动隐藏 Authorization / Token）。<br>
+          <b>只存在内存里</b>（不落盘、最多保留最新 5 条），关掉开关或退出 App 立即清空。
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <button type="button" class="priv-pill-btn" onclick="loadUpstreamCapture(false)">刷新</button>
+          <button type="button" class="priv-pill-btn" onclick="copyUpstreamCapture()">复制全部</button>
+          <button type="button" class="priv-pill-btn" onclick="downloadUpstreamCapture()">下载 JSON</button>
+          <button type="button" class="priv-pill-btn" onclick="clearUpstreamCapture()">清空记录</button>
+        </div>
+        <div id="capture-summary" class="priv-sub-note" style="margin-bottom:8px;">开关未开启</div>
+        <div id="capture-list"></div>
+      </div>
     </section>
   </main>
+
+  <script>
+    let _captureCache = { enabled: false, items: [] };
+    function _escCapture(s) {
+      return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+    function _countOcc(hay, needle) {
+      if (!hay) return 0;
+      let c = 0, i = 0;
+      while ((i = hay.indexOf(needle, i)) !== -1) { c++; i += needle.length; }
+      return c;
+    }
+    function renderUpstreamCapture(data) {
+      _captureCache = data || { enabled: false, items: [] };
+      const cb = document.getElementById('capture-enabled');
+      if (cb) cb.checked = !!_captureCache.enabled;
+      const items = _captureCache.items || [];
+      const sum = document.getElementById('capture-summary');
+      const list = document.getElementById('capture-list');
+      if (!sum || !list) return;
+      sum.textContent = _captureCache.enabled
+        ? ('抓包已开启 · 当前内存中保留 ' + items.length + ' / 5 条（最新在最上面）')
+        : '抓包已关闭（缓存已清空）';
+      list.innerHTML = items.map((it, idx) => {
+        let pretty = it.body || '';
+        try { pretty = JSON.stringify(JSON.parse(it.body), null, 2); } catch (_) {}
+        const dshLeft = _countOcc(it.body, 'DSH') + _countOcc(it.body, 'dsh-go') + _countOcc(it.body, 'DeepSeek Harness');
+        const phCount = _countOcc(it.body, '{{MASK_');
+        return '<div style="border:1px solid rgba(128,128,128,0.2);border-radius:12px;padding:10px;margin-bottom:10px;">'
+          + '<div style="font-weight:600;font-size:13px;margin-bottom:4px;">' + _escCapture(it.time) + ' · ' + _escCapture(it.model) + '</div>'
+          + '<div class="priv-sub-note" style="margin-bottom:8px;">' + _escCapture(it.provider) + ' · ' + _escCapture(it.account) + ' · ' + Math.round((it.bodyLength||0)/1024) + ' KB'
+          + '<br>残留关键词(DSH/dsh-go/DeepSeek Harness)：' + dshLeft + ' 处 · 占位符 {{MASK_ 数：' + phCount + ' 个' + (it.truncated ? ' · <b>超长已截断</b>' : '') + '</div>'
+          + '<details style="margin-bottom:6px;"><summary style="cursor:pointer;font-size:13px;padding:4px 0;">请求体完整 JSON（点击展开）</summary>'
+          + '<pre style="white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:420px;overflow:auto;background:rgba(128,128,128,0.08);padding:8px;border-radius:8px;">' + _escCapture(pretty) + '</pre></details>'
+          + '<details><summary style="cursor:pointer;font-size:13px;padding:4px 0;">URL 与请求头（已隐藏密钥）</summary>'
+          + '<pre style="white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:240px;overflow:auto;background:rgba(128,128,128,0.08);padding:8px;border-radius:8px;">' + _escCapture(it.url + '\n' + JSON.stringify(it.headers, null, 2)) + '</pre></details>'
+          + '</div>';
+      }).join('');
+    }
+    async function loadUpstreamCapture(silent) {
+      try {
+        if (silent) {
+          const box = document.getElementById('capture-list');
+          if (box && box.querySelector('details[open]')) return;
+        }
+        const r = await fetch(API_BASE + '/api/privacy/capture');
+        if (r.ok) renderUpstreamCapture(await r.json());
+      } catch (e) { if (!silent) showToast('获取抓包失败: ' + e.message); }
+    }
+    async function toggleUpstreamCapture() {
+      const cb = document.getElementById('capture-enabled');
+      const want = !!(cb && cb.checked);
+      try {
+        const r = await fetch(API_BASE + '/api/privacy/capture', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: want })
+        });
+        if (r.ok) { renderUpstreamCapture(await r.json()); showToast(want ? '已开启抓包，请正常发消息' : '已关闭抓包并清空缓存'); }
+      } catch (e) { showToast('切换失败: ' + e.message); }
+    }
+    async function clearUpstreamCapture() {
+      try {
+        const r = await fetch(API_BASE + '/api/privacy/capture', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clear: true })
+        });
+        if (r.ok) { renderUpstreamCapture(await r.json()); showToast('抓包记录已清空'); }
+      } catch (e) { showToast('清空失败: ' + e.message); }
+    }
+    function _rawCaptureText() {
+      return JSON.stringify((_captureCache.items || []).map(it => ({
+        time: it.time, provider: it.provider, model: it.model, account: it.account, url: it.url,
+        headers: it.headers, body: (() => { try { return JSON.parse(it.body); } catch (_) { return it.body; } })()
+      })), null, 2);
+    }
+    async function copyUpstreamCapture() {
+      const txt = _rawCaptureText();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(txt);
+        else { const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
+        showToast('已复制全部抓包全文到剪贴板');
+      } catch (e) { showToast('复制失败，可用下方「下载 JSON」'); }
+    }
+    function downloadUpstreamCapture() {
+      try {
+        const blob = new Blob([_rawCaptureText()], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'AllIn-WorkBuddy-抓包-' + new Date().toISOString().replace(/[:.]/g,'-') + '.json';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        showToast('已触发下载');
+      } catch (e) { showToast('下载失败，请用「复制全部」'); }
+    }
+    setInterval(() => {
+      const tab = document.getElementById('tab-privacy');
+      if (_captureCache.enabled && tab && tab.classList.contains('active')) loadUpstreamCapture(true);
+    }, 3000);
+  </script>
 
   <div id="toast" class="toast">已复制</div>
 

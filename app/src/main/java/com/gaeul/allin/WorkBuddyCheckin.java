@@ -26,8 +26,9 @@ final class WorkBuddyCheckin {
         HttpURLConnection c=factory.open(origin+path);
         try {
             c.setInstanceFollowRedirects(false);c.setRequestMethod("POST");c.setConnectTimeout(5000);c.setReadTimeout(5000);
-            for(String h:new String[]{"Authorization","X-User-Id","X-Domain","X-Enterprise-Id","X-Tenant-Id","X-Product","X-IDE-Type"})if(headers.containsKey(h))c.setRequestProperty(h,headers.get(h));
-            c.setRequestProperty("User-Agent","workbuddy-ai".equals(provider)?WorkBuddyPolicy.AI_ELECTRON_UA:WorkBuddyPolicy.CN_CHECKIN_UA);c.setRequestProperty("Accept","application/json");c.setRequestProperty("Content-Type","application/json");c.setDoOutput(true);c.setFixedLengthStreamingMode(2);
+            for(String h:new String[]{"Authorization","X-User-Id","X-Domain","X-Enterprise-Id","X-Tenant-Id","X-Product","X-IDE-Type","X-Client-Version","X-Client-Platform","X-Client-Product","X-IDE-Name","X-IDE-Version","X-Device-Token","X-Device-Token-Error"})if(headers.containsKey(h))c.setRequestProperty(h,headers.get(h));
+            boolean linux="workbuddy".equals(provider) && WorkBuddyPolicy.CN_LINUX_IDENTITY;
+            c.setRequestProperty("User-Agent",linux?WorkBuddyPolicy.CN_LINUX_UA:"workbuddy-ai".equals(provider)?WorkBuddyPolicy.AI_ELECTRON_UA:WorkBuddyPolicy.CN_CHECKIN_UA);c.setRequestProperty("Accept","application/json");c.setRequestProperty("Content-Type","application/json");c.setDoOutput(true);c.setFixedLengthStreamingMode(2);
             try(OutputStream o=c.getOutputStream()){if(CLAIM.equals(path))CheckinEvidence.claim();o.write(new byte[]{'{','}'});}
             Reply out=new Reply();out.http=c.getResponseCode();CheckinEvidence.reply(out.http,"");InputStream input=out.http>=200&&out.http<300?c.getInputStream():c.getErrorStream();
             if(input==null){out.code=-1;return out;}

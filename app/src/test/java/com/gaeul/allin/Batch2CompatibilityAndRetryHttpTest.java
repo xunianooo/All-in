@@ -677,7 +677,7 @@ public final class Batch2CompatibilityAndRetryHttpTest {
         GatewayServer gw = RoutingSetupOfflineTest.server(cfg);
         gw.setVendorConnectionsForTests(u -> {
             if (u.contains("badp.example.invalid")) badModelCalls.incrementAndGet();
-            else if (u.contains("copilot.tencent.com")) wbChatCalls.incrementAndGet();
+            else if (u.contains("copilot.tencent.com") || u.contains("www.workbuddy.cn")) wbChatCalls.incrementAndGet();
             else goodChatCalls.incrementAndGet();
             return new HttpURLConnection(new URL(u)) {
                 final ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -687,7 +687,7 @@ public final class Batch2CompatibilityAndRetryHttpTest {
                 @Override public OutputStream getOutputStream() { return out; }
                 @Override public int getResponseCode() {
                     if (u.contains("badp.example.invalid")) return 400;
-                    if (u.contains("copilot.tencent.com")) return 500;
+                    if (u.contains("copilot.tencent.com") || u.contains("www.workbuddy.cn")) return 500;
                     return 200;
                 }
                 @Override public String getContentType() { return "application/json"; }

@@ -175,6 +175,46 @@ final class WorkBuddyFailure {
         return "";
     }
 
+    /** WorkBuddy 业务错误码可能在 error.code、error.data.code 或顶层 code，数字或字符串均可。 */
+    static String errorCode(JSONObject body) {
+        if (body == null) return "";
+        JSONObject error = body.optJSONObject("error");
+        if (error != null) {
+            Object direct = error.opt("code");
+            if (direct instanceof String || direct instanceof Number) {
+                String s = String.valueOf(direct).trim();
+                if (!s.isEmpty()) return s;
+            }
+            JSONObject data = error.optJSONObject("data");
+            if (data != null) {
+                Object nested = data.opt("code");
+                if (nested instanceof String || nested instanceof Number) {
+                    String s = String.valueOf(nested).trim();
+                    if (!s.isEmpty()) return s;
+                }
+            }
+        }
+        Object top = body.opt("code");
+        return (top instanceof String || top instanceof Number) ? String.valueOf(top).trim() : "";
+    }
+
+    /** WorkBuddy 业务错误文案可能在 error.message、error.msg、error.data.msg 或顶层 msg。 */
+    static String errorMessage(JSONObject body) {
+        if (body == null) return "";
+        JSONObject error = body.optJSONObject("error");
+        JSONObject data = error == null ? null : error.optJSONObject("data");
+        String[] values = {
+                error == null ? null : error.optString("message", ""),
+                error == null ? null : error.optString("msg", ""),
+                data == null ? null : data.optString("message", ""),
+                data == null ? null : data.optString("msg", ""),
+                body.optString("message", ""),
+                body.optString("msg", "")
+        };
+        for (String v : values) if (v != null && !v.trim().isEmpty()) return v;
+        return "";
+    }
+
     /** 对已脱敏的 WorkBuddy 错误 JSON 补齐 extError 详情到 msg，并统一保留 request_id。 */
     static JSONObject enrichErrorEnvelope(JSONObject safeEnvelope) {
         if (safeEnvelope == null) return null;

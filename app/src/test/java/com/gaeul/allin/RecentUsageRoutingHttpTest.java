@@ -494,6 +494,49 @@ public final class RecentUsageRoutingHttpTest {
         }
     }
 
+    private static void saveGroups(Fixture f, int expected, JSONObject... groups) throws Exception {
+        JSONArray payload = new JSONArray();
+        for (JSONObject group : groups) payload.put(group);
+        Result result = http(f.gateway, "/api/groups", "POST", new JSONObject().put("groups", payload).toString());
+        check(result.status == expected, "expected groups HTTP " + expected + ", got " + result.status + " " + result.body);
+    }
+
+    private static void deletedCustomProviderTargets() throws Exception {
+        try (Fixture f = new Fixture((k,m,n) -> new Reply(openai("{}")), (k,m,n) -> new Reply(openai("{}")), "openai", false)) {
+            String a = "custom-deleted/codex/a", b = "custom-deleted/codex/b";
+            JSONObject g = group("order", a, b);
+            g.getJSONArray("targets").put(f.ra);
+            JSONObject other = group("order", f.ra, f.rb).put("id", "other");
+            f.cfg.put("groups", new JSONArray().put(g).put(other));
+            // HTTP bodies must not mutate the gateway's persisted fixture before validation.
+            g = new JSONObject(g.toString());
+            other = new JSONObject(other.toString());
+            other.getJSONArray("targets").remove(0);
+            saveGroups(f, 200, g, other);
+            g.put("strategy", "rotate").put("targets", new JSONArray().put(b).put(f.rb).put(a));
+            saveGroups(f, 200, g, other);
+            JSONArray targets = g.getJSONArray("targets");
+            targets.remove(2);
+            saveGroups(f, 200, g, other);
+            for (String invalid : new String[]{a, b, "custom-deleted/codex/new", "badformat"}) {
+                targets.put(invalid);
+                saveGroups(f, 400, g, other);
+                targets.remove(2);
+            }
+            other.getJSONArray("targets").put(b);
+            saveGroups(f, 400, g, other);
+            other.getJSONArray("targets").remove(1);
+            g.put("previousId", "g").put("id", "renamed");
+            saveGroups(f, 200, g, other);
+            g.remove("previousId");
+            targets.remove(0);
+            saveGroups(f, 200, g, other);
+            JSONArray saved = new JSONObject(http(f.gateway, "/api/groups", "GET", null).body).getJSONArray("groups");
+            check(saved.length() == 2 && saved.getJSONObject(0).getJSONArray("targets").toString().equals(targets.toString())
+                    && !saved.toString().contains("custom-deleted"), "removed both stale targets: " + saved);
+        }
+    }
+
     private static void customGroupNameSyncAndExposure() throws Exception {
         check(GatewayServer.isValidGroupId("主力编程"), "Chinese group id allowed");
         check(GatewayServer.isValidGroupId("coding-pro_1.2"), "ASCII group id with dot/hyphen/underscore allowed");
@@ -551,6 +594,7 @@ public final class RecentUsageRoutingHttpTest {
         Field field=GatewayServer.class.getDeclaredField("RECENT_USAGE"); field.setAccessible(true); scheduler=(RecentUsageScheduler)field.get(null);
         try {
             UsageLedger.init(directory.toFile());
+            deletedCustomProviderTargets();
             apiAndOrdering(); accounting(); concurrentStreams(); nativeAndTruncated(); convertedAnthropic(); convertedResponses(); cancellationAndNeverSent(); bufferedStreamDelivery(); repeatedCallback(); concurrentRotation(); configuredTiesAndKeys(); capacityCompatibility();
             groupProbes();
             customGroupNameSyncAndExposure();

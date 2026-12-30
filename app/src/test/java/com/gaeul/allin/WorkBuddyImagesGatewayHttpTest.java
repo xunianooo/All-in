@@ -412,8 +412,8 @@ public final class WorkBuddyImagesGatewayHttpTest {
                         "/v1/images/generations", new JSONObject()
                                 .put("model", "workbuddy/hunyuan-image-alpha")
                                 .put("prompt", "prompt-401-refresh"));
-                check(refreshed.status == 200 && auth401Stage.get() == 2 && refreshed.body.contains("refreshed.png"),
-                        "OAuth 401 triggers single token refresh and retry: " + refreshed.status + " " + refreshed.body);
+                check(refreshed.status == 401 && auth401Stage.get() == 1 && refreshed.body.contains("401"),
+                        "OAuth 401 skips forced refresh and does not replay: " + refreshed.status + " " + refreshed.body);
 
                 JSONObject beforeSwitch = usageTotals();
                 VendorPolicyGatewayHttpTest.Result failover = VendorPolicyGatewayHttpTest.post(gateway,

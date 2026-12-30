@@ -30,7 +30,7 @@ public final class PatiencePolicy {
         try { JSONObject j=new JSONObject(body),e=j.optJSONObject("error"); if(e==null)return false; code=e.optString("code","");type=e.optString("type",""); } catch(Exception invalid) { return false; }
         // Both structured fields must agree with the rejection family. An unknown or
         // contradictory nonempty field is not evidence that replay is safe.
-        if(status==429) return (code.isEmpty() || Arrays.asList("rate_limit","rate_limit_error","rate_limit_exceeded","requests_rate_limited").contains(code))
+        if(status==429) return (code.isEmpty() || "6004".equals(code) || Arrays.asList("rate_limit","rate_limit_error","rate_limit_exceeded","requests_rate_limited").contains(code))
                 && (type.isEmpty() || "rate_limit_error".equals(type))
                 && (!code.isEmpty() || !type.isEmpty());
         return (code.isEmpty() || "overloaded_error".equals(code))
